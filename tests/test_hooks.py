@@ -71,6 +71,20 @@ class RoleName(HookTest):
         self.transcript(self.sid).write_text(json.dumps({"type": "custom-title", "customTitle": "z"}) + "\n")
         self.assertEqual(hooks.role_of(self.sid), "z")
 
+    def test_parallel_hooks_of_one_tool_call(self):
+        # The PreToolUse hooks of one tool call run at the same time, and each of them updates the name cache. With one
+        # shared temporary file all but the first lost the rename (FileNotFoundError): the guard failed and the tool call
+        # was blocked — a named session could not post at all.
+        code = ("import sys\nfrom aimost import hooks\nsid, path, role = sys.argv[1:4]\nfor _ in range(40):\n"
+                "    with open(path, 'a') as f:\n        f.write('{\"type\":\"user\",\"message\":\"x\"}\\n')\n"
+                "    assert hooks.role_of(sid) == role, hooks.role_of(sid)\n")
+        procs = [subprocess.Popen([sys.executable, "-c", code, self.sid, str(self.transcript(self.sid)), self.ROLE],
+                                  env=dict(os.environ, PYTHONPATH=SRC), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                  text=True) for _ in range(8)]
+        failed = [err for err, p in ((p.communicate()[1], p) for p in procs) if p.returncode]
+        self.assertEqual(failed[:1], [])
+        self.assertEqual(list((paths.inbox_dir() / ".names").glob("*.tmp")), [], "no temporary file is left behind")
+
 
 # ── peer guard ─────────────────────────────────────────────────────────────────────────────────────────────────────────
 class PeerGuard(HookTest):
