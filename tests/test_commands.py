@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import json
 import time
+import types
 import urllib.parse
 
 from fakemm import FakeMM
 from helpers import IsolatedTest
 
-from aimost import commands, edgecmds, heartbeat
+from aimost import commands, edgecmds, heartbeat, hours, paths
 from aimost import edge as edgemod
+from aimost import link as linkmod
 
 H = 3600
 
@@ -61,7 +63,7 @@ class Registry(Base):
         got = {(n, s): c.kind for n in commands.names() for s, c in commands.subcommands(n).items()}
         self.assertEqual(got, {("unfollow", ""): "edge", ("bot-token", ""): "edge", ("agent", "status"): "edge",
                                ("agent", "who"): "edge", ("agent", "waiting"): "bridge", ("agent", "mute"): "bridge",
-                               ("agent", "follow"): "bridge", ("agent", "mode"): "bridge",
+                               ("agent", "follow"): "bridge", ("agent", "mode"): "bridge", ("agent", "hours"): "bridge",
                                ("agent", "ask"): "session"})
 
     def test_help_lists_only_what_the_caller_may_use(self):
@@ -71,7 +73,7 @@ class Registry(Base):
         self.assertNotIn("/agent status", person)
         self.assertNotIn("/agent mute", person)
         owner = self.run_cmd("agent", "UO", "help")
-        for sub in ("status", "who", "waiting", "mute", "follow", "ask"):
+        for sub in ("status", "who", "waiting", "mute", "follow", "hours", "ask"):
             self.assertIn(f"/agent {sub}", owner)
         self.assertIn("Unknown subcommand `nope`", self.run_cmd("agent", "UO", "nope"))
 
@@ -195,7 +197,8 @@ class StatusWho(Base):
 class Heartbeat(IsolatedTest):
     def test_value_parse_age(self):
         hb = heartbeat.parse(heartbeat.value("deployer", "waiting", 3, 1000, now_ms=5000))
-        self.assertEqual(hb, {"seen": 5000, "role": "deployer", "state": "waiting", "unread": 3, "last_turn": 1000})
+        self.assertEqual(hb, {"seen": 5000, "role": "deployer", "state": "waiting", "unread": 3, "last_turn": 1000,
+                              "hours": None, "tz": None})
         self.assertEqual(heartbeat.age_s(hb, now=15), 10)
         self.assertFalse(heartbeat.offline(hb, now=5 + heartbeat.STALE_S))
         self.assertTrue(heartbeat.offline(hb, now=6 + heartbeat.STALE_S))
@@ -206,11 +209,48 @@ class Heartbeat(IsolatedTest):
         with self.assertRaises(ValueError):
             heartbeat.value("r", "sleeping")
 
+    def test_hours_and_tz_round_trip(self):
+        h = {"open": False, "next_open": 900000, "until": None}
+        hb = heartbeat.parse(heartbeat.value("r", "idle", now_ms=5, hours=h, tz=180))
+        self.assertEqual(hb["hours"], h)
+        self.assertEqual(hb["tz"], 180, "the owner's UTC offset in minutes")
+        # an older bridge writes neither — parse reads that as always open, offset unknown
+        old = heartbeat.parse('{"seen": 5, "role": "r", "state": "idle"}')
+        self.assertIsNone(old["hours"])
+        self.assertIsNone(old["tz"])
+        self.assertIsNone(heartbeat.parse('{"seen": 5, "hours": 7, "tz": "x"}')["hours"], "a wrong shape is absent")
+
     def test_fetch(self):
         mm = FakeMM()
         self.assertIsNone(heartbeat.fetch(mm.call, "B"), "never written")
         mm.prefs[("B", heartbeat.CATEGORY)] = {heartbeat.NAME: heartbeat.value("r", "idle", now_ms=7)}
         self.assertEqual(heartbeat.fetch(mm.call, "B")["seen"], 7)
+
+
+class Hours(Base):
+    """/agent hours (bot-hours spec): the edge gate, then the bridge handler on a stub link."""
+
+    def test_edge_gate(self):
+        self.mm.user("UH", "nobots")
+        self.beat("BD")                                            # the freshest bot carries the command post
+        self.beat("BV", age_s=500)
+        self.assertEqual(self.run_cmd("agent", "UO", "hours"), "Sent to @owner-deployer.")
+        self.assertIn("not open to you", self.run_cmd("agent", "UH", "hours off"))
+
+    def test_report_off_on(self):
+        closed = hours.DAYS[(time.localtime().tm_wday + 1) % 7] + " 00-23"   # opens tomorrow
+        x = types.SimpleNamespace(c={"NAME": "stub", "HOURS": closed}, bots={"review": "t", "rly": "t"}, relay="rly")
+        out = linkmod._hours(x, "review", {"args": []}, "owner")
+        self.assertIn("review: closed until", out)
+        self.assertNotIn("rly:", out, "the relay is not a role")
+        out = linkmod._hours(x, "review", {"args": ["off", "2h"]}, "owner")
+        self.assertTrue(out.startswith("review: no schedule until "), out)
+        self.assertIsNotNone(hours.exception_until(paths.state_dir(), "review"))
+        self.assertIn("review: no schedule until", linkmod._hours(x, "review", {"args": []}, "owner"))
+        self.assertEqual(linkmod._hours(x, "review", {"args": ["on"]}, "owner"), "review: schedule restored")
+        self.assertIn("closed until", linkmod._hours(x, "review", {"args": []}, "owner"))
+        self.assertIn("not on your bridge", linkmod._hours(x, "review", {"args": ["elsewhere", "off"]}, "owner"))
+        self.assertIn("a term", linkmod._hours(x, "review", {"args": ["off", "tomorrow"]}, "owner"))
 
 
 class Unfollow(Base):
