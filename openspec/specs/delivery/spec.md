@@ -253,6 +253,16 @@ write into the working tree.
 - **THEN** hooks print nothing and create nothing
 Test: `tests/test_hooks.py` (NoChat), `tests/test_plugin.py` (Wrapper: no Python start without the bridge)
 
+### Requirement: The hooks of one tool call run in parallel
+The hooks of one tool call MAY run at the same time, each in its own process. A file they share (the role-name cache
+next to the inboxes) SHALL be written so that one writer cannot make another fail, and a failed cache write MUST NOT fail
+the hook: the guard still decides, and the tool call is not blocked by the bridge's own bookkeeping.
+
+#### Scenario: a named session calls a tool
+- **WHEN** a session has a role name, and its guards run for one tool call at once
+- **THEN** each guard gets the role name, none of them fails, and no temporary file is left behind
+Test: `tests/test_hooks.py` (RoleName.test_parallel_hooks_of_one_tool_call)
+
 ### Requirement: Codex uses the same inboxes
 For Codex (hook input with `turn_id`) the role name SHALL come from `AIMOST_ROLE`, and the inbox SHALL be handed over at
 the start of the turn (UserPromptSubmit) and at its end (Stop).

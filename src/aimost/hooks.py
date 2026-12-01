@@ -81,10 +81,18 @@ def role_of(sid: str) -> Optional[str]:
         title, off = inbox.title_since(path, off)
         name = title or name
         if name and paths.inbox_dir().is_dir():
-            cache.parent.mkdir(exist_ok=True)
-            tmp = cache.with_name(cache.name + ".tmp")
-            tmp.write_text(json.dumps({"name": name, "path": path, "off": off}))
-            os.replace(tmp, cache)
+            # The hooks of one tool call run in parallel: each writes its own temporary file, the last rename wins.
+            # The cache only saves reading, so a failed write must not fail the guard that asked for the name.
+            tmp = cache.with_name(f"{cache.name}.{os.getpid()}.tmp")
+            try:
+                cache.parent.mkdir(exist_ok=True)
+                tmp.write_text(json.dumps({"name": name, "path": path, "off": off}))
+                os.replace(tmp, cache)
+            except OSError:
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
     return name
 
 
