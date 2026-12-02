@@ -56,9 +56,17 @@ def deny(inp: dict, reason: str) -> Result:
 
 
 def role_of(sid: str) -> Optional[str]:
-    """Role name of the session: the last custom title of its transcript (``/rename``, ``claude -n``). Reading the whole
-    transcript on every tool call is expensive, so the cache next to the inboxes keeps the name with the transcript's
-    path and the offset read so far; a call reads only what was appended since. A shorter transcript is read again."""
+    """Role name of the session, None — the session is not a role. A session title is free text (spaces, any script);
+    only a title that can name an inbox (``inbox.NAME_RE``) makes the session a role. Any other title is not an error:
+    the session simply has no chat, and every hook passes it by."""
+    return inbox.role_name(_title_of(sid))
+
+
+def _title_of(sid: str) -> Optional[str]:
+    """The last custom title of the session's transcript (``/rename``, ``claude -n``), or ``AIMOST_ROLE``. Reading the
+    whole transcript on every tool call is expensive, so the cache next to the inboxes keeps the title with the
+    transcript's path and the offset read so far; a call reads only what was appended since. A shorter transcript is
+    read again. The cache keeps the raw title: a rename to a free title must not bring back the previous role."""
     if os.environ.get("AIMOST_ROLE"):
         return os.environ["AIMOST_ROLE"]
     if not sid or not re.match(r"^[A-Za-z0-9-]{1,80}$", sid):

@@ -54,6 +54,12 @@ def valid_name(name: str) -> str:
     return name
 
 
+def role_name(title: Optional[str]) -> Optional[str]:
+    """A session title as a role name, None — the title cannot name an inbox, so the session is not a role. Titles are
+    free text; hooks take a session through this and pass it by when it is not a role, instead of failing on it."""
+    return title if title and NAME_RE.match(title) else None
+
+
 def is_peer(e: Event) -> bool:
     """A chat post from someone who is not the owner (the peer guard's trigger)."""
     return e.get("role") in ("peer", "person") and bool(e.get("via"))
