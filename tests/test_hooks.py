@@ -72,6 +72,25 @@ class RoleName(HookTest):
         self.transcript(self.sid).write_text(json.dumps({"type": "custom-title", "customTitle": "z"}) + "\n")
         self.assertEqual(hooks.role_of(self.sid), "z")
 
+    def test_a_free_title_is_not_a_role(self):
+        # A session title is free text. One with spaces or Cyrillic cannot name an inbox: the question guard used to
+        # raise on it and, failing closed, blocked every question the session asked; the inbox hook raised on every tool
+        # call. Such a session is simply not a role — every hook passes it by.
+        free = "Release notes — черновик"
+        self.assertEqual(hooks.role_of(self.sid), self.ROLE)              # the cache holds the role
+        self.append(self.sid, {"type": "custom-title", "customTitle": free, "sessionId": self.sid})
+        self.assertIsNone(hooks.role_of(self.sid), "the cached role must not come back")
+        tp = str(self.transcript(self.sid))
+        for name, inp in (("ask-guard", {"tool_name": "AskUserQuestion", "tool_input": {"questions": []}}),
+                          ("inbox", {"hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_input": {}}),
+                          ("inbox", {"hook_event_name": "Stop"}),
+                          ("confirm-guard", {"tool_name": "Bash", "tool_input": {"command": "git push --force"}}),
+                          ("peer-guard", {"tool_name": "Bash", "tool_input": {"command": "true"}})):
+            r = self.hook(name, transcript_path=tp, **inp)
+            self.assertEqual((r.code, r.stdout), (0, ""), name)
+        self.append(self.sid, {"type": "custom-title", "customTitle": self.ROLE, "sessionId": self.sid})
+        self.assertEqual(hooks.role_of(self.sid), self.ROLE, "a role name again makes it a role again")
+
     def test_a_transcript_race_does_not_block_the_call(self):
         # the review finding on #41: the read path must fail the way the write path does — decide on the cached name,
         # never let an OSError reach the guard and block the tool call

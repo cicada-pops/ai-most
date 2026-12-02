@@ -240,6 +240,11 @@ class Hook(Glab):
         self.assertIsNone(self.run_hook("echo glab mr create", self.URL), "not in command position")
         self.assertEqual(self.spawned, [])
 
+    def test_a_free_session_title_is_not_a_role(self):
+        os.environ["AIMOST_ROLE"] = "Release notes — черновик"
+        self.assertIsNone(self.run_hook("glab mr create --fill", f"Created {self.URL}\n"))
+        self.assertEqual(self.spawned, [])
+
     def test_silent_without_chat_or_glab(self):
         os.rmdir(self.tmp / "state" / "inbox")
         self.assertIsNone(self.run_hook("glab mr create", self.URL))

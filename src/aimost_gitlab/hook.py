@@ -56,7 +56,7 @@ def handle(raw: str, spawn=None) -> Optional[str]:
     sid = inp.get("session_id") or ""
     if not cmd or not sid:
         return None
-    name = inbox.session_name(sid)
+    name = inbox.role_name(inbox.session_name(sid))
     if not name or not watch.switched_on(name):
         return None
     if not creates_mr(cmd, patterns(connections.own_connection(name))):
