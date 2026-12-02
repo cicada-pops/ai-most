@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from typing import Optional
 
@@ -27,10 +28,16 @@ def binary() -> str:
 
 def _configured() -> bool:
     """glab has a config of this user (it was logged in at least once). Without one it would talk to gitlab.com
-    anonymously — not what a team running its own GitLab wants, so the plugin stays silent."""
-    d = os.environ.get("GLAB_CONFIG_DIR") or os.path.join(
-        os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config"), "glab-cli")
-    return os.path.isfile(os.path.join(d, "config.yml"))
+    anonymously — not what a team running its own GitLab wants, so the plugin stays silent. glab keeps the config in
+    the user config dir: ~/.config/glab-cli on Linux, ~/Library/Application Support/glab-cli on macOS."""
+    if os.environ.get("GLAB_CONFIG_DIR"):
+        dirs = [os.environ["GLAB_CONFIG_DIR"]]
+    else:
+        home = os.path.expanduser("~")
+        dirs = [os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config"), "glab-cli")]
+        if sys.platform == "darwin":
+            dirs.append(os.path.join(home, "Library", "Application Support", "glab-cli"))
+    return any(os.path.isfile(os.path.join(d, "config.yml")) for d in dirs)
 
 
 def available() -> bool:

@@ -7,6 +7,7 @@ import os
 import stat
 import sys
 import time
+from unittest import mock
 
 from helpers import IsolatedTest
 
@@ -332,6 +333,14 @@ class Available(IsolatedTest):
                 cfg.mkdir(parents=True)
                 (cfg / "config.yml").write_text("hosts: {}\n")
                 self.assertTrue(glab.available())
+                (cfg / "config.yml").unlink()
+                mac = self.tmp / "home" / "Library" / "Application Support" / "glab-cli"
+                mac.mkdir(parents=True)
+                (mac / "config.yml").write_text("hosts: {}\n")
+                with mock.patch.object(sys, "platform", "darwin"):
+                    self.assertTrue(glab.available(), "macOS keeps it in ~/Library/Application Support/glab-cli")
+                with mock.patch.object(sys, "platform", "linux"):
+                    self.assertFalse(glab.available(), "that path means nothing on Linux")
             finally:
                 os.environ["PATH"] = path
         finally:
