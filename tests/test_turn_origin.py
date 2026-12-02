@@ -78,6 +78,9 @@ class TurnEnded(SessionTest):
         self.assertTrue(self.ended(self.A, self.S1, self.S2))
         self.assertTrue(self.ended(self.A, self.S1, self.S2, self.Q, self.Q, {"type": "pr-link"}, {"type": "mode"}),
                         "after the end only background queue records")
+        self.assertTrue(self.ended(self.A, self.S1, self.S2, *({"type": x} for x in (
+            "data-flow-records", "api-request-blob", "api-request", "api-request-shape", "agent-name", "session-owner",
+            "cost-state", "ai-title"))), "newer Claude Code bookkeeping while background agents run")
         self.assertFalse(self.ended(self.A, self.S2, {"type": "user"}, {"type": "api-request"}), "a new turn started")
         self.assertFalse(self.ended({"type": "user"}, {"type": "assistant"}), "turn running")
         self.assertFalse(self.ended(self.A, self.S2, self.Q, {"type": "queue-operation", "operation": "dequeue"},

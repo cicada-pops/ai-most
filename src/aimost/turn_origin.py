@@ -28,7 +28,11 @@ TAIL_BYTES = 4_000_000
 WAKE_PREFIX = "aimost dispatch →"
 # Records that do not tell whether a turn is running: queue bookkeeping of background work, metadata.
 _NOISE = {"queue-operation", "pr-link", "file-history-snapshot", "file-history-delta", "custom-title", "summary", "mode",
-          "permission-mode", "atis-latch", "last-prompt", "tag", "agent-setting"}
+          "permission-mode", "atis-latch", "last-prompt", "tag", "agent-setting",
+          # newer Claude Code keeps appending these while background agents run after the turn: without them the turn
+          # never looks ended, and the dispatcher never wakes an idle session that has background work
+          "data-flow-records", "api-request", "api-request-blob", "api-request-shape", "agent-name", "session-owner",
+          "cost-state", "ai-title"}
 
 
 def ts(rec: dict) -> int:
