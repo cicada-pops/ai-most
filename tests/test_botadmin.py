@@ -564,6 +564,19 @@ class ResumeNeedsProof(RenameBase):
         self.assertEqual(e.exception.code, 10)
         self.assertEqual((self.tree(), self.chat.writes), (before, []), "no merge into the live role, nothing written")
 
+    def test_the_new_roles_own_token_is_no_proof_for_a_purged_old_role(self):
+        """`ghost` was purged and its token file is gone; `ext-ai` is live and its token answers its own login."""
+        ib = self.tmp / "state" / "inbox"
+        (ib / "ghost.jsonl").write_text('{"ghost":1}\n')
+        self.chat.users["ann-ext-ai"]["is_bot"] = True
+        self.assertTrue(botadmin.token_path(self.conn, "ext-ai").is_file(), "the live role's token is on the machine")
+        before = self.tree()
+        with self.assertRaises(botadmin.Refused) as e:
+            self.rename("ghost", "ext-ai", apply=True)
+        self.assertEqual(e.exception.code, 10)
+        self.assertEqual((ib / "ext-ai.jsonl").read_text(), '{"n":1}\n', "no event of ghost lands in the live role's inbox")
+        self.assertEqual((self.tree(), self.chat.writes), (before, []))
+
     def test_resume_with_the_role_s_own_token_answering_the_new_login(self):
         self.chat.users["ann-ai-delegate"] = self.chat.users.pop("ann-ext-ai")      # the press renamed it
         out = self.rename(apply=True)
@@ -852,6 +865,7 @@ class RenameLocal(RenameBase):
 
     def test_stray_event_merged(self):
         self.rename(apply=True)
+        botadmin._write_record(self.conn, "ext-ai", "ai-delegate", "id")   # a crash left the record: the new token is no proof
         cur = self.at("inbox/ai-delegate.cursor").read_bytes()
         self.at("inbox/ext-ai.jsonl").write_text('{"n":"late"}\n')
         self.at("inbox/ext-ai.lock").write_text("")
@@ -870,11 +884,20 @@ class RenameLocal(RenameBase):
 
     def test_stray_event_without_a_newline_at_the_end(self):
         self.rename(apply=True)
+        botadmin._write_record(self.conn, "ext-ai", "ai-delegate", "id")   # a crash left the record: the new token is no proof
         p = self.at("inbox/ai-delegate.jsonl")
         p.write_text(p.read_text().rstrip("\n"))
         self.at("inbox/ext-ai.jsonl").write_text('{"n":"late"}\n')
         self.rename(apply=True)
         self.assertEqual(p.read_text().splitlines()[-2:], ['{"n":"ext-ai2"}', '{"n":"late"}'])
+
+    def test_a_stray_old_file_after_a_finished_rename_without_a_record_is_refused(self):
+        self.rename(apply=True)
+        self.at("inbox/ext-ai.jsonl").write_text('{"n":"late"}\n')
+        before = self.tree()
+        with self.assertRaises(botadmin.Refused) as e:
+            self.rename(apply=True)
+        self.assertEqual((e.exception.code, self.tree()), (10, before), "nothing merged on a guess")
 
     def test_the_plan_sees_the_wake_entry_and_writes_nothing(self):
         before = self.tree()
