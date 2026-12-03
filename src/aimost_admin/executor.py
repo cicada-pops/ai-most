@@ -1458,6 +1458,16 @@ class Admin:
             raise NotOwner("only its owner rolls back their own rename")
         return post, req, action, target, plan
 
+    def _card_origin(self, ctx: dict) -> str:
+        """The requester named on the card, or "" when the card cannot be read."""
+        try:
+            post = self.api("GET", f"/posts/{ctx['post']}")
+            props = post.get("props") or {}
+            req = (props.get(RESULT) or {}).get("request") if ctx.get("rb") else props.get(REQ)
+            return str((req or {}).get("origin") or "")
+        except Exception:
+            return ""
+
     def press(self, body: dict) -> dict:
         ctx = body.get("context") or {}
         try:
@@ -1482,8 +1492,9 @@ class Admin:
                         self.card_plan(ctx, user)
                 except NotOwner:
                     raise
-                except Exception:         # a card that cannot be read or planned any more may still be declined
-                    pass
+                except Exception:         # a card that cannot be read or planned now: only its requester may still decline it
+                    if user != self._card_origin(ctx):
+                        raise Refused("the card cannot be read now — try again; the press does not count")
                 self.spend(ctx["nonce"])
                 by = self._uname(user, {})
                 self.journal(action=None, target=ctx.get("post"), confirmed_by=by, fingerprint=ctx.get("fp"),

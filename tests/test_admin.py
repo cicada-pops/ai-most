@@ -459,6 +459,26 @@ class BotRename(World):
         r = self.press(card)
         self.assertIn("✅ done 1 of 1", r["update"]["message"], "the owner's card is alive after the confirmer's ❌")
 
+    def test_a_non_owner_confirmers_refusal_does_not_burn_the_card_when_the_plan_fails(self):
+        """The plan cannot be read for another reason (a transient error): the confirmer who is not the requester is
+        refused without the nonce spent, the owner's press after it still works."""
+        self.make_edge(EDGE_ADMIN_CONFIRMERS=f"{self.ann},{self.bob}")
+        self.rename()
+        card = self.confirm_post()
+        real = self.adm.plan
+
+        def boom(*a, **k):
+            raise OSError("transient")
+        self.adm.plan = boom
+        try:
+            r = self.press(card, answer="no", user=self.bob)
+        finally:
+            self.adm.plan = real
+        self.assertIn("cannot be read now", r["ephemeral_text"])
+        self.assertNotIn("update", r)
+        r = self.press(card)
+        self.assertIn("done 1 of 1", r["update"]["message"], "the owner's card is alive after the failed refusal")
+
     def test_the_owners_own_refusal_still_ends_the_card(self):
         self.rename()
         card = self.confirm_post()
