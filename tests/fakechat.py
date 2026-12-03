@@ -28,7 +28,7 @@ class Chat:
         self.calls = []
         self.writes = []                 # (method, path, body) of every call that is not a GET
         self.patch_quirk = None          # None | "silent" (200, nothing changed) | "applied_400" (changed, but answers 400)
-        self.me = self.user("edge", bot=True)
+        self.me = self.edge = self.user("edge", bot=True)     # the edge's account: a bot here, a person's (admin) on a server
         self.t = int(time.time() * 1000) - 50000   # ms, like Mattermost: the arbiter reads posts since "now - 60 s"
 
     # building the world
@@ -85,14 +85,19 @@ class Chat:
                 if u["username"] == n:
                     return u
             raise err(path, 404)
+        # a bot's own token reads no bot record at all (design Q13, probed on Mattermost 12.1.0): 403 on the list, 404 on
+        # a bot — its own too; the admin's token (any non-bot caller here) reads them
+        caller_is_bot = self.users[self.me]["is_bot"] and self.me != self.edge
         if method == "GET" and p == "/bots":
+            if caller_is_bot:
+                raise err(path, 403)
             page = int((qs.get("page") or ["0"])[0])
             # like the server: disabled bots only with include_deleted (and only for a caller that may list them)
             out = [b for b in self.bots.values() if "include_deleted" in qs or not b["delete_at"]]
             return out[page * 200:(page + 1) * 200]
         if method == "GET" and m(rf"/bots/{I}"):
             b = self.bots.get(m(rf"/bots/{I}").group(1))
-            if not b or (b["delete_at"] and "include_deleted" not in qs):
+            if caller_is_bot or not b or (b["delete_at"] and "include_deleted" not in qs):
                 raise err(path, 404)
             return b
         if method == "POST" and p == "/bots":

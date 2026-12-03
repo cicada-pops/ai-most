@@ -420,10 +420,13 @@ def owner_api(method, path, body=None, token=None):
                   token=token or IT["AIMOST_IT_TOKEN_OWNER"])
 
 
-class PrefixSuggest(IsolatedTest):
-    """The bridge finds the owner by the id that owns its bots and suggests the prefix rename with one card (status spec,
-    "The bridge suggests the prefix rename after the owner's login changed"). A fake server where the owner's id answers
-    a new login; the unit that runs the rename is a recorded seam — nothing real starts."""
+class PrefixWorld(IsolatedTest):
+    """The world of the prefix-rename suggestion (status spec, "The bridge suggests the prefix rename after the owner's
+    login changed"): a fake server where the owner's id answers a new login and a bot's token reads no bot record, like the
+    real one (design Q13); the unit that runs the rename is a recorded seam — nothing real starts. ``ADMIN`` — this machine
+    holds an admin token (an account that lists bots); else it holds only the bots' tokens and remembers the owner."""
+
+    ADMIN = True
 
     ENV = "URL=http://srv\nTEAM=t\nOWNER=ann\nSESSIONS=review,deploy,tool\nBOT_SERVICE=ann-deploy\nCO_OWNERS=*:cathy\n"
 
@@ -441,16 +444,23 @@ class PrefixSuggest(IsolatedTest):
                     "deploy": self.chat.user("ann-deploy", bot=True, owner=self.ann),
                     "tool": self.chat.user("tool", bot=True, owner=self.cathy)}       # shared: no prefix, someone else's
         self.old = self.chat.user("ann-old", bot=True, owner=self.ann, deleted=True)
+        self.root = self.chat.user("root")                  # the admin account: a person's token lists bots
         self.tok = {"tok-" + r: i for r, i in self.bot.items()}
+        self.tok["tok-root"] = self.root
         cfg = self.tmp / "config"
         (cfg / "connections").mkdir(parents=True)
         (cfg / "connections" / "t.env").write_text(self.ENV)
         (cfg / "bots" / "t").mkdir(parents=True)
+        if self.ADMIN:
+            (cfg / "admin").mkdir(parents=True)
+            (cfg / "admin" / "t").write_text("tok-root")
         for r in self.bot:
             (cfg / "bots" / "t" / r).write_text("tok-" + r)
         ib = self.tmp / "state" / "inbox"
         ib.mkdir(parents=True)
         (ib / "review.jsonl").write_text('{"n":1}\n')
+        if not self.ADMIN:
+            linkctx.remember_owner({"NAME": "t", "OWNER": "ann"}, self.ann)   # an earlier start saw `ann` answer as this person
         self.chat.users[self.ann]["username"] = "anna"      # the server renamed the person; the connection still says ann
         self.launched = []
         for p in (mock.patch.object(mm, "api", self._api),
@@ -491,6 +501,7 @@ class PrefixSuggest(IsolatedTest):
         x.on_post(json.loads(json.dumps(card)), card["props"]["agent"], {"since": 0, "seen": [], "got": []},
                   {"type": "D"}, 0)
 
+class PrefixSuggest(PrefixWorld):
     def test_login_change_one_card(self):
         before = self.local_tree()
         x = self.link()                       # the old code stops here: OWNER=ann does not answer as the owner
@@ -607,14 +618,6 @@ class PrefixSuggest(IsolatedTest):
         prefixsuggest.tick(self.link())                         # the batch finished: OWNER follows the login
         self.assertFalse(mark.exists(), "removed when the batch finishes")
 
-    def test_the_stale_login_is_not_the_owners(self):
-        stranger = self.chat.user("ann")                       # another person takes the login the connection still names
-        x = self.link()
-        self.assertEqual(x.owner, self.ann)
-        self.assertEqual(x.role(stranger), "person", "a stale OWNER's words are not the owner's")
-        self.assertEqual(x.role(self.ann), "owner")
-        self.assertEqual(x.person_set({"person": "owner", "role": "review"}), {"anna", "cathy"})
-
     def test_no_common_owner_stops_as_before(self):
         self.chat.bots[self.bot["deploy"]]["owner_id"] = self.cathy        # the bots name two owners
         self.chat.users[self.ann]["username"] = "someone-else"
@@ -642,6 +645,69 @@ class PrefixSuggest(IsolatedTest):
         self.assertEqual(last["root_id"], self.cards()[0]["id"])
         self.assertIn("finished", last["message"])
         self.assertIn("3 bot(s)", last["message"])
+
+
+class PrefixSuggestBotToken(PrefixWorld):
+    """A machine with only the bots' tokens — what a bridge has without an admin token: no bot record is readable
+    (design Q13), so the owner comes from the memory and the card names this machine's roles."""
+
+    ADMIN = False
+
+    def test_the_stale_login_is_not_the_owners(self):
+        stranger = self.chat.user("ann")                       # another person takes the login the connection still names
+        x = self.link()
+        self.assertEqual(x.owner, self.ann)
+        self.assertEqual(x.role(stranger), "person", "a stale OWNER's words are not the owner's")
+        self.assertEqual(x.role(self.ann), "owner")
+        self.assertEqual(x.person_set({"person": "owner", "role": "review"}), {"anna", "cathy"})
+
+    def test_a_bot_token_finds_the_owner_by_the_memory_and_the_card_has_a_button(self):
+        x = self.link()                                        # GET /bots/{id} is 404 for a bot, GET /bots 403
+        self.assertEqual(x.owner, self.ann)
+        self.assertEqual(x.ctx.owner_login, "anna")
+        prefixsuggest.tick(x)
+        (card,) = self.cards()
+        names = [a["name"] for att in card["props"]["attachments"] for a in att.get("actions", [])]
+        self.assertEqual(names[:2], ["✅ Rename", "❌ Not now"], "the edge path is reachable: a card with the button")
+        self.assertIn("@ann-review → @anna-review", card["message"])
+        self.assertIn("@ann-deploy → @anna-deploy", card["message"])
+        self.assertNotIn("@tool", card["message"], "a shared bot is not in it")
+        self.assertIn("listed by the edge", card["message"])
+
+    def test_without_a_memory_and_an_admin_token_the_bridge_stops(self):
+        (self.tmp / "state" / "link" / "t.owner.json").unlink()
+        with self.assertRaises(SystemExit) as e:
+            link.Link(self.conn())
+        self.assertIn("OWNER=ann", str(e.exception))
+
+    def test_a_memory_of_another_login_is_none(self):
+        linkctx.remember_owner({"NAME": "t", "OWNER": "someone"}, self.cathy)
+        with self.assertRaises(SystemExit):
+            link.Link(self.conn())
+
+    def test_the_first_start_remembers_the_owner(self):
+        (self.tmp / "state" / "link" / "t.owner.json").unlink()
+        self.chat.users[self.ann]["username"] = "ann"          # nothing changed yet: OWNER answers
+        self.assertEqual(self.link().owner, self.ann)
+        self.chat.users[self.ann]["username"] = "anna"         # the login changes afterwards
+        linkctx._ctx.clear()
+        self.assertEqual(self.link().owner, self.ann, "found by the id remembered, with no admin token")
+
+
+class PrefixSuggestOwnerOfBots(PrefixWorld):
+    """With the admin token the bots' owner is read — but only when ``OWNER`` answers as no person."""
+
+    def test_the_owner_answering_still_wins_over_the_bots_owner(self):
+        for b in (self.bot["review"], self.bot["deploy"]):     # bots made with another account's admin token
+            self.chat.bots[b]["owner_id"] = self.root
+        self.chat.users[self.ann]["username"] = "ann"          # nothing changed: OWNER=ann answers
+        x = self.link()
+        prefixsuggest.tick(x)
+        self.assertEqual(x.owner, self.ann)
+        self.assertEqual(self.cards(), [], "no 'ann → root' card")
+
+    def test_the_bots_owner_is_read_with_the_admin_token_when_owner_answers_nobody(self):
+        self.assertEqual(self.link().owner, self.ann)          # `ann` is a 404 on the server: the bots name anna's id
 
 
 @requires_mattermost

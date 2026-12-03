@@ -1066,6 +1066,30 @@ def _read_batch(conn: Connection, api: Api, old: str, new: str, owner_id: str, o
     return pairs, stay, under_new
 
 
+def _local_role_pairs(conn: Connection, old: str, new: str) -> List[dict]:
+    """The pairs this machine can name without listing bots: the roles whose own token answers a login under ``<old>-``
+    (``GET /users/me``; a revoked token — a retired bot's — says nothing), but not under a longer held prefix."""
+    from . import mattermost
+    longer = _longer_prefixes(conn, old, conn.get("OWNER", ""))
+    d = paths.config_dir() / "bots" / conn["NAME"]
+    out = []
+    for f in sorted(d.iterdir()) if d.is_dir() else []:
+        tok = f.read_text().strip() if f.is_file() else ""
+        if not tok:
+            continue
+        try:
+            me = mattermost.api(conn, "GET", "/users/me", token=tok)
+        except HTTPError as e:
+            if e.code in (401, 403):
+                continue
+            raise
+        login = me.get("username") or ""
+        if login.startswith(old + "-") and not any(login.startswith(x + "-") for x in longer):
+            out.append({"id": me.get("id") or "", "old": login, "new": new + login[len(old):], "disabled": False,
+                        "display": None})
+    return sorted(out, key=lambda p: p["old"])
+
+
 def _role_here(conn: Connection, role: str) -> bool:
     return token_path(conn, role).exists() or _sessions_has(conn, role) or any(p for _, p in local_state(conn, role))
 
@@ -1216,6 +1240,7 @@ def rename_all(conn: Connection, api: Optional[Api], old: str, new: str, apply: 
     pairs: List[dict] = [dict(p) for p in rec["pairs"]] if rec else []
     stay: List[str] = []
     earlier: List[dict] = []
+    listed = True
     if api is not None:
         if rec:
             for p in pairs:
@@ -1228,12 +1253,18 @@ def rename_all(conn: Connection, api: Optional[Api], old: str, new: str, apply: 
             n = _get(api, f"/users/username/{new}")
             if n and not n.get("is_bot") and n["id"] != oid:
                 raise Refused(7, f"@{new} is another person's login — not a prefix of @{owner}")
-            pairs, stay, under_new = _read_batch(conn, api, old, new, oid, owner)
+            try:
+                pairs, stay, under_new = _read_batch(conn, api, old, new, oid, owner)
+            except HTTPError as e:
+                if apply or e.code not in (403, 404):
+                    raise
+                # a bot's token lists no bots (design Q13): the plan names this machine's roles; the edge reads the batch
+                pairs, stay, under_new, listed = _local_role_pairs(conn, old, new), [], [], False
             for b in under_new:
                 if b.get("owner_id") != oid and not b.get("delete_at"):
                     raise Refused(7, f"a live bot of another owner is under `{new}-`: @{b.get('username')} — "
                                      f"not a prefix of @{owner}")
-            if not pairs:
+            if not pairs and listed:
                 if any(b.get("owner_id") == oid for b in under_new):
                     return (f"prefix {old} → {new}: the batch is finished — @{owner} has no bot under `{old}-` "
                             "and holds the bots under the new prefix; nothing to do")
@@ -1263,6 +1294,9 @@ def rename_all(conn: Connection, api: Optional[Api], old: str, new: str, apply: 
         out = [f"plan: prefix `{old}` → `{new}` of @{owner} — {len(pairs)} bot(s); nothing is written and nothing is sent",
                "server: every bot of the batch is patched in place — same id, tokens, posts, channels, owner"
                if api is not None else "server: not asked (no token to read with)"]
+        if not listed:
+            out.append("the owner's bots are listed by the edge at the press (a bot's token lists none): the pairs below "
+                       "are this machine's roles")
         out += [f"  @{p['old']} → @{p['new']}" + _mark(p) + (" — renamed earlier" if p in earlier else "") for p in pairs]
         out += [f"  stays: {x}" for x in stay]
         lines, changing, _staying = _batch_local(conn, old, new, pairs, gone, False)

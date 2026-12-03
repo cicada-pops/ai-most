@@ -139,7 +139,9 @@ The probe of group 0 saw it on a server (Q11): `PUT /bots/{id}` of a disabled bo
 ### D18. The bridge suggests the prefix rename after a login change (maintainer, 03.12)
 
 Where: in the bridge (`aimost link`), at its start and then once an hour per connection.
-The check: the owner id is the one id that owns the connection's bots named under `OWNER` (`GET /bots/{id}` of each bot the connection holds a token for, shared bots left out); `GET /users/{owner id}` answers the person's current login; the login changed when it differs from `OWNER` — `OWNER` answering 404 or another person's id both count.
+The check: the owner id is the person `OWNER` names, remembered by id in `<state>/link/<connection>.owner.json` (the login and the id it answered) the first time it answers as a person; a later start whose `OWNER` is the remembered login takes that id, `GET /users/{owner id}` answers the person's current login, and the login changed when it differs from `OWNER` — `OWNER` answering 404 or another person's id both count.
+Without a memory (a bridge started after the login change) the owner is read from the bots, `GET /bots/{id}` with the admin token of this machine, and only when `OWNER` does not answer as a person; bots made with another account's admin token are owned by that account, so while `OWNER` answers it wins.
+A bridge with neither a memory nor an admin token cannot tell, and stops as today (Q13: a bot's token reads nothing about ownership).
 Today the bridge stops at start when `OWNER` answers 404 ("renamed?", `link.py`); with this change it resolves the owner by that id instead, counts only that id's words as the owner's (never the stale login, which another person may take), and serves as usual while the suggestion waits.
 When the bots name no common owner id, the bridge stops as today.
 Who gets the card: the owner alone, in the direct messages between the owner (by id) and the connection's service bot (`BOT_SERVICE`), or the first bot of the batch by login order when there is none.
@@ -189,4 +191,9 @@ The mark is removed when the batch finishes.
   `GET /bots` as the edge's token leaves a disabled bot out and `GET /bots?include_deleted=true` lists it, found by paging with `page` and `per_page`.
   A non-admin owner holding `manage_bots` cannot list at all: `403` with and without `include_deleted`, so the batch read is the edge's alone.
   `PUT /bots/{id}` of a disabled bot is accepted with `200` for the edge's token and for the non-admin owner, and the user's `delete_at` is still set afterwards: the rename does not enable it.
+- Q13 (closed, probed 03.12 on Mattermost 12.1.0, the disposable stack).
+  A bot's own token, the only credential the bridge holds without an admin token, gets: `GET /bots/{own id}` `404` `store.sql_bot.get.missing.app_error` (a bot is not its own owner), with and without `include_deleted`; `GET /bots/{another bot's id}` `404` alike; `GET /bots` and `GET /bots?include_deleted=true` `403` `api.context.permissions.app_error`; `GET /users/{id}` `200` for itself and for another bot (`is_bot`, `username`, `bot_description`, no owner field); `GET /users/me` and `GET /users/username/<login>` `200`.
+  The admin token reads `GET /bots/{id}` with `owner_id`.
+  A non-admin person cannot create a bot (`POST /bots` `403`) without `create_bot`, so a bot's owner is an admin or a person given that permission.
+  So no bot token can read who owns a bot: the owner is remembered by id (D18) or read with the admin token, and the bot-token paths that list bots (`GET /bots…`) are refused on a real server and need the admin token or the edge.
 - Q12. After the press of the suggestion without an admin token, should the bridge also run the local half itself once the edge's batch is done, instead of naming `--local --apply` (D18)?

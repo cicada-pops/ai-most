@@ -8,6 +8,8 @@ it, the role waits in ``dead``, the rest of the connection comes up (delivery sp
 
 from __future__ import annotations
 
+import json
+import os
 import sys
 import urllib.error
 from pathlib import Path
@@ -51,24 +53,52 @@ class Ctx:
         self.owner_login = self.user(self.owner).get("username") or conn.get("OWNER", "") if self.owner else ""
         self._owner_ids: Dict[str, set] = {}
 
+    def _person_by_login(self, login: str) -> Optional[dict]:
+        try:
+            u = self.user_by_name(login)
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return None
+            raise
+        return None if u.get("is_bot") else u
+
     def _bots_owner(self) -> Optional[str]:
-        """The one id that owns the connection's bots named under ``OWNER`` (``GET /bots/{id}``; shared bots — no prefix —
-        left out), or None when they name none or several: the owner survives a login change that way."""
+        """The one id that owns the connection's bots named under ``OWNER`` as the admin token of this machine reads them
+        (``GET /bots/{id}``; shared bots — no prefix — left out), or None: no admin token, or the bots name none or
+        several. A bot's own token reads no bot record (design Q13), so only the admin token can say."""
+        from . import botadmin
+        tok = botadmin.admin_token(self.c)
+        if not tok:
+            return None
         pre, found = self.c["OWNER"] + "-", set()
         for n, uid in self.ids.items():
             if not self.handle[n].startswith(pre):
                 continue
             try:
-                found.add(self.api("GET", f"/bots/{uid}", who=n).get("owner_id") or "")
+                found.add(mattermost.api(self.c, "GET", f"/bots/{uid}?include_deleted=true", token=tok).get("owner_id") or "")
             except urllib.error.HTTPError:
-                continue            # a bot this token may not read says nothing
+                continue
         found.discard("")
         return found.pop() if len(found) == 1 else None
 
     def _find_owner(self) -> str:
-        """The owner's id: by the bots when they agree (the login may have changed on the server, or the old one may be
-        another person's now), else by ``OWNER`` — a 404 there raises, as before."""
-        return self._bots_owner() or self.user_by_name(self.c["OWNER"])["id"]
+        """The owner's id. The id remembered for this ``OWNER`` login wins — the login may have changed on the server, or
+        the old one may be another person's now; else the person ``OWNER`` names (remembered from then on); else, when
+        ``OWNER`` answers as no person, the bots' owner as the admin token reads it; else ``OWNER``'s 404 raises, as
+        before."""
+        login = self.c["OWNER"]
+        mem = remembered_owner(self.c)
+        if mem:
+            try:
+                if not self.user(mem).get("is_bot"):
+                    return mem
+            except urllib.error.HTTPError as e:
+                if e.code != 404:
+                    raise
+        u = self._person_by_login(login)
+        found = u["id"] if u else (self._bots_owner() or self.user_by_name(login)["id"])
+        remember_owner(self.c, found)
+        return found
 
     def api(self, method: str, path: str, body: object = None, who: Optional[str] = None):
         tok = self.bots[who] if who else next(iter(self.bots.values()))
@@ -103,6 +133,30 @@ class Ctx:
 
     def link(self, post_id: str) -> str:
         return self.c.get("URL", "").rstrip("/") + "/" + self.c.get("TEAM", "") + "/pl/" + str(post_id)
+
+
+def _owner_file(conn: dict) -> Path:
+    return paths.link_state_dir() / f"{conn['NAME']}.owner.json"
+
+
+def remembered_owner(conn: dict) -> str:
+    """The id the bridge resolved for this connection's ``OWNER`` login, or "" — a memory of another login is none."""
+    try:
+        m = json.loads(_owner_file(conn).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    return m.get("id") or "" if isinstance(m, dict) and m.get("login") == conn.get("OWNER") else ""
+
+
+def remember_owner(conn: dict, uid: str) -> None:
+    f = _owner_file(conn)
+    try:
+        paths.private_dir(f.parent)
+        tmp = f.with_name(f.name + ".tmp")
+        tmp.write_text(json.dumps({"login": conn.get("OWNER", ""), "id": uid}), encoding="utf-8")
+        os.replace(tmp, f)
+    except OSError:
+        pass        # a memory that cannot be kept only costs the next login change its by-id start
 
 
 _ctx: Dict[tuple, Ctx] = {}

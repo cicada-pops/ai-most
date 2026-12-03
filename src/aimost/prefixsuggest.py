@@ -106,7 +106,8 @@ def _poster_role(link, pairs: List[dict]) -> Optional[str]:
 
 def dry_run(link, old: str, new: str) -> Tuple[str, List[dict], str]:
     """``(the dry run text, the pairs, the refusal)`` of ``aimost bot rename --all old new`` for the owner found by id;
-    reading with the admin token when this machine has one, else with a bot's."""
+    reading with the admin token when this machine has one, else with a bot's — which lists no bots, so the pairs are
+    this machine's roles and the edge reads the batch at the press."""
     conn, login = link.c, link.ctx.owner_login
     tok = botadmin.admin_token(conn)
     role = _poster_role(link, [])
@@ -115,7 +116,12 @@ def dry_run(link, old: str, new: str) -> Tuple[str, List[dict], str]:
         return mattermost.api(conn, method, path, body, token=tok or link.bots[role])
     try:
         text = botadmin.rename_all(conn, api, old, new, apply=False, owner=(login, link.owner))
-        pairs = botadmin._read_batch(conn, api, old, new, link.owner, login)[0]
+        try:
+            pairs = botadmin._read_batch(conn, api, old, new, link.owner, login)[0]
+        except urllib.error.HTTPError as e:         # a bot's token lists no bots (design Q13): this machine's roles stand in
+            if e.code not in (403, 404):
+                raise
+            pairs = botadmin._local_role_pairs(conn, old, new)
     except botadmin.Refused as e:
         return "", [], str(e)
     except (urllib.error.URLError, OSError) as e:
