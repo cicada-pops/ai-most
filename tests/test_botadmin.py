@@ -1214,6 +1214,18 @@ class RenameAll(RenameBase):
         self.assertLess(calls.index(stops[-1]), calls.index(starts[0]), "stopped before the local half, started after it")
         self.assertEqual(self.chat.login_of("b-r"), "pn-review")
 
+    def test_a_local_batch_run_waits_for_the_one_under_way_too(self):
+        """`--local --apply` moves inbox and asks: beside the button's unit (or another `--local`) it would move them twice."""
+        with botadmin._batch_lock("ep"):
+            before = self.tree()
+            with self.assertRaises(botadmin.Refused) as e:
+                self.all(apply=True, local=True)
+            self.assertEqual(e.exception.code, 1)
+            self.assertIn("under way", str(e.exception))
+            self.assertEqual(self.tree().keys() - before.keys(), set())
+        with botadmin._batch_lock("ep"):                         # released by the refused run: it is free again
+            pass
+
     def test_two_runs_of_one_prefix_never_patch_in_parallel(self):
         with botadmin._batch_lock("ep"):                        # a run of the same prefix under way (another connection)
             before = self.tree()

@@ -117,6 +117,7 @@ A role's local state is keyed by its role name, not its login (`token_path`, `li
 
 Every target is checked before the first write; one invalid or taken target refuses the batch, and no record is written.
 The server pairs run in the order of the old logins, then one local half with the units stopped once; the record `<state>/rename/prefix-<old>.json` keeps the pairs with ids, so a rerun skips a pair whose id already answers the new login.
+Every run that writes — the server pairs and `--local --apply` alike — holds one lock per old prefix on the machine and a second run is refused (exit 1), so the button's unit and a hand-run `--local` never move the inbox and the asks twice.
 On the edge the card's fingerprint binds the pairs and ids; a partial run is one `partial` journal line, and a new request recomputes the batch from the server.
 
 ### D15. The old prefix afterwards — released at once (maintainer, 03.12)

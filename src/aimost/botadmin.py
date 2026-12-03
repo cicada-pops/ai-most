@@ -1279,10 +1279,10 @@ def rename_all(conn: Connection, api: Optional[Api], old: str, new: str, apply: 
             raise Refused(2, f"bad prefix {x!r}")
     if old == new:
         raise Refused(2, f"the new prefix is the old one ({old}) — nothing to rename")
-    if apply and not local:
-        with _batch_lock(old):      # two runs of one prefix (two connections of one owner) never run in parallel: the
-            return _rename_all(conn, api, old, new, apply, owner)      # record and pairs are read under the lock
-    return _rename_all(conn, api, old, new, apply, owner, local)
+    if apply:
+        with _batch_lock(old):      # two runs of one prefix (two connections of one owner, the button's unit and a
+            return _rename_all(conn, api, old, new, apply, owner, local)   # `--local`) never run in parallel: the
+    return _rename_all(conn, api, old, new, apply, owner, local)           # record and pairs are read under the lock
 
 
 def _rename_all(conn: Connection, api: Optional[Api], old: str, new: str, apply: bool,

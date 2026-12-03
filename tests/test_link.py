@@ -725,7 +725,7 @@ class PrefixSuggestBotToken(PrefixWorld):
         self.assertIn("leaves a bot someone else owns", card["message"])
 
     def test_the_unit_of_the_button_can_run_with_a_roles_bot_only(self):
-        """No admin token and no admin-role bot: the command the press launches checks `--owner-id` with a role's bot
+        """No admin token: the command the press launches checks `--owner-id` with a role's bot
         (`GET /users/{id}` answers a bot token, design Q13) and sends the one request."""
         x = self.link()
         prefixsuggest.tick(x)
