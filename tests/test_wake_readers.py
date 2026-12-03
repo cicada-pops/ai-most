@@ -1,0 +1,284 @@
+"""The readers of the wake registry (delivery: "The wake registry belongs to the bridge and is written through its CLI",
+"Session mode" — the broken registry keeps the role's shape, "aimost setup --check" — the registry shape the running
+dispatcher cannot read): ``inbox.mode_of``, ``firstrun`` and the dispatcher's ``wake_entries``/``pass_once`` read and
+write the registry through ``wake_registry``, never lines."""
+
+from __future__ import annotations
+
+import helpers  # noqa: F401
+import hashlib
+import json
+import os
+import unittest
+
+import test_dispatch as td
+from helpers import IsolatedTest
+
+from aimost import dispatch, firstrun, inbox, install, paths, wake_registry
+
+NEITHER = 'name = "foo"\n[[entry]]\nname = "baz"\n'     # TOML-looking, not a legal registry; the scan finds foo and baz
+NEWER = 'version = 2\n\n[[entry]]\nname = "foo"\n'
+GOOD = 'version = 1\n\n[[entry]]\nname = "steward"\nadapter = "claude"\nrelaunch = "on"\n\n[[entry]]\nname = "other"\n'
+NO_BOT = lambda r: False   # noqa: E731
+
+
+class ModeOf(IsolatedTest):
+    def put(self, text):
+        paths.wake_list().parent.mkdir(parents=True, exist_ok=True)
+        paths.wake_list().write_text(text)
+
+    def test_role_in_a_toml_registry_is_chat(self):
+        self.put(GOOD)
+        self.assertEqual(inbox.mode_of("other", has_bot=NO_BOT), ("chat", "wake list"))
+        self.assertEqual(inbox.mode_of("stranger", has_bot=NO_BOT)[0], "cli")
+
+    def test_role_in_a_legacy_file_is_chat(self):
+        self.put("steward --model sonnet\nside cmd echo hi\n")
+        self.assertEqual(inbox.mode_of("steward", has_bot=NO_BOT), ("chat", "wake list"))
+        self.assertEqual(inbox.mode_of("side", has_bot=NO_BOT), ("chat", "wake list"))
+
+    def test_an_entry_with_an_unknown_field_keeps_its_role_chat(self):
+        self.put('version = 1\n\n[[entry]]\nname = "foo"\nfuture = "x"\n')
+        self.assertEqual(inbox.mode_of("foo", has_bot=NO_BOT)[0], "chat")
+
+    def test_a_registry_that_does_not_load_keeps_the_recovered_names_chat(self):
+        for text in (NEITHER, NEWER):
+            self.put(text)
+            self.assertEqual(inbox.mode_of("foo", has_bot=NO_BOT)[0], "chat", text)
+        self.put(NEITHER)
+        self.assertEqual(inbox.mode_of("baz", has_bot=NO_BOT)[0], "chat")
+
+    def test_scan_interprets_nothing_but_names(self):
+        # a name that fails NAME_RE is not recovered; a `cmd` word or a model is no name
+        self.put('name = "../x"\ncmd = ["worker"]\nmodel = "y"\n[[entry\n')
+        for role in ("worker", "y", "x"):
+            self.assertEqual(inbox.mode_of(role, has_bot=NO_BOT)[0], "cli", role)
+
+    def test_nothing_recovers_derives_unlisted_and_names_the_file(self):
+        self.put("[[[\n= = =\n")
+        mode, source = inbox.mode_of("foo", has_bot=NO_BOT)
+        self.assertEqual(mode, "cli")
+        self.assertIn(str(paths.wake_list()), source)
+        self.assertEqual(inbox.mode_of("bar", has_bot=lambda r: True)[0], "chat", "an own bot still decides")
+
+    def test_no_registry_at_all_stays_plain_default(self):
+        self.assertEqual(inbox.mode_of("foo", has_bot=NO_BOT), ("cli", "default"))
+
+
+class FirstRunRegistry(IsolatedTest):
+    def setUp(self):
+        super().setUp()
+        cfg = self.tmp / "config"
+        (cfg / "connections").mkdir(parents=True)
+        (cfg / "connections" / "w.env").write_text("URL=http://127.0.0.1:1\nTEAM=t\nOWNER=o\nSESSIONS=review\n")
+        (cfg / "bots" / "w").mkdir(parents=True)
+        (cfg / "bots" / "w" / "review").write_text("tok")
+        self.home = self.tmp / "claude"
+        self.cached = self.home / "plugins" / "cache" / "ai-most" / "ai-most" / firstrun.TOML_REGISTRY_FIRST_RELEASE
+        (self.cached / "src" / "aimost").mkdir(parents=True)
+        (self.cached / "src" / "aimost" / "__init__.py").write_text(
+            f'__version__ = "{firstrun.TOML_REGISTRY_FIRST_RELEASE}"\n')
+        (self.home / "plugins" / "installed_plugins.json").write_text(
+            json.dumps({"plugins": {firstrun.PLUGIN_KEY: [{"installPath": str(self.cached)}]}}))
+        settings = self.home / "settings.json"
+        settings.write_text(json.dumps({"enabledPlugins": {firstrun.PLUGIN_KEY: True}, "crossSessionInbound": "accept"}))
+        self.units = self.tmp / "units"
+        self.units.mkdir()
+        self.registry = self.tmp / "wake.list"
+        for k, v in (("AIMOST_CLAUDE_HOME", str(self.home)), ("AIMOST_CLAUDE_SETTINGS", str(settings)),
+                     ("AIMOST_UNIT_DIR", str(self.units)), ("AIMOST_SYSTEMCTL", "/bin/true"),
+                     ("AIMOST_WAKE_LIST", str(self.registry)), ("AIMOST_SERVICE_MANAGER", "systemd")):
+            os.environ[k] = v
+
+    def unit_at(self, version):
+        """The dispatch unit running a given release (and the link unit beside it, current)."""
+        code = self.tmp / f"code-{version}"
+        (code / "aimost").mkdir(parents=True, exist_ok=True)
+        (code / "aimost" / "__init__.py").write_text(f'__version__ = "{version}"\n')
+        (self.units / "aimost-dispatch.service").write_text(f"Environment=PYTHONPATH={code}\n")
+        (self.units / "aimost-link.service").write_text(f"Environment=PYTHONPATH={self.cached / 'src'}\n")
+
+    def check(self):
+        out = []
+        firstrun.check(out=out.append)
+        return out
+
+    def test_fix_adds_a_missing_role_through_the_writer_and_touches_nothing_else(self):
+        self.registry.write_text('version = 1\n\n[[entry]]\nname = "keep"\nadapter = "codex"\n'
+                                 'args = ["-C", "/srv"]\nmodel = "m1"\n')
+        firstrun.fix(out=lambda s: None)
+        r = wake_registry.load(self.registry)
+        self.assertEqual(r.shape, "toml")
+        self.assertEqual(sorted(r.entries), ["keep", "review"])
+        self.assertEqual(r.entries["keep"]["adapter"], "codex")
+        self.assertEqual(r.entries["keep"]["args"], ["-C", "/srv"])
+        self.assertEqual(r.entries["keep"]["model"], "m1")
+        self.assertNotIn("\nreview\n", self.registry.read_text(), "a line was never appended")
+
+    def test_fix_leaves_a_registry_that_does_not_load_unwritten(self):
+        self.registry.write_text(NEITHER)
+        out = []
+        firstrun.fix(out=out.append)
+        self.assertEqual(self.registry.read_text(), NEITHER)
+        self.assertTrue(any(str(self.registry) in line for line in out), out)
+
+    def test_fix_migrates_a_legacy_file_only_behind_a_provably_current_unit(self):
+        self.registry.write_text("keep\n")
+        self.unit_at(firstrun.TOML_REGISTRY_FIRST_RELEASE)
+        out = []
+        firstrun.fix(out=out.append)
+        self.assertEqual(sorted(wake_registry.load(self.registry).entries), ["keep", "review"])
+
+    def test_fix_refuses_to_migrate_under_an_unknown_reader(self):
+        self.registry.write_text("keep\n")
+        os.environ["AIMOST_SERVICE_MANAGER"] = "launchd"
+        out = []
+        firstrun.fix(out=out.append)
+        self.assertEqual(self.registry.read_text(), "keep\n")
+        self.assertTrue(any("aimost setup --fix" in line or "not provably current" in line for line in out), out)
+
+    def test_check_cannot_tell_when_the_unit_version_is_unknown(self):
+        self.registry.write_text(GOOD)   # no dispatch unit at all
+        out = self.check()
+        line = [x for x in out if "cannot tell" in x]
+        self.assertEqual(len(line), 1, out)
+        self.assertIn(str(self.registry), line[0])
+        self.assertFalse(any("cannot read" in x for x in out), out)
+
+    def test_check_cannot_tell_under_launchd_either(self):
+        os.environ["AIMOST_SERVICE_MANAGER"] = "launchd"
+        self.registry.write_text(GOOD)
+        self.assertTrue(any("cannot tell" in x for x in self.check()))
+
+    def test_check_names_a_toml_registry_under_a_lagging_unit(self):
+        self.registry.write_text(GOOD)
+        self.unit_at("0.1.1")
+        out = self.check()
+        line = [x for x in out if str(self.registry) in x and "cannot read" in x]
+        self.assertEqual(len(line), 1, out)
+        self.assertIn("0.1.1", line[0])
+        self.assertIn("aimost setup --fix", line[0])
+        self.assertEqual(firstrun.check(out=lambda s: None), 1)
+
+    def test_check_is_quiet_about_the_shape_for_a_unit_that_reads_toml(self):
+        self.registry.write_text(GOOD + '\n[[entry]]\nname = "review"\n')
+        self.unit_at(firstrun.TOML_REGISTRY_FIRST_RELEASE)
+        out = self.check()
+        self.assertFalse(any("cannot tell" in x or "cannot read" in x for x in out), out)
+
+    def test_check_is_quiet_about_the_shape_for_a_legacy_file_under_any_unit(self):
+        self.registry.write_text("review\n")
+        self.unit_at("0.1.1")
+        self.assertFalse(any(str(self.registry) in x and "cannot" in x for x in self.check()), self.check())
+
+    def test_check_names_the_registry_that_does_not_load_and_still_sees_recovered_roles(self):
+        self.registry.write_text('name = "review"\n[[entry\n')
+        self.unit_at(firstrun.TOML_REGISTRY_FIRST_RELEASE)
+        out = self.check()
+        self.assertTrue(any(str(self.registry) + ":1" in x for x in out), out)
+        self.assertFalse(any("role review is not in" in x for x in out), out)
+
+    def test_the_floor_is_a_named_constant_not_the_running_version(self):
+        self.assertEqual(firstrun.TOML_REGISTRY_FIRST_RELEASE, "0.1.25")
+        self.assertEqual(install._version_key(firstrun.TOML_REGISTRY_FIRST_RELEASE),
+                         install._version_key(__import__("aimost").__version__))
+
+
+class DispatcherReadsTheRegistry(td.DispatchTest):
+    def relay(self):
+        cfg = paths.config_dir()
+        (cfg / "connections").mkdir(parents=True, exist_ok=True)
+        (cfg / "connections" / "w.env").write_text("URL=http://127.0.0.1:1\nTEAM=t\nOWNER=o\nRELAY=hub\nSESSIONS=*\n")
+        (cfg / "bots" / "w").mkdir(parents=True, exist_ok=True)
+        (cfg / "bots" / "w" / "hub").write_text("tok")
+
+    def put(self, text):
+        paths.wake_list().write_text(text)
+
+    def test_entries_keep_their_keys_from_a_toml_registry(self):
+        self.put('version = 1\n\n[[entry]]\nname = "steward"\nmodel = "sonnet"\n\n[[entry]]\nname = "side"\n'
+                 'cmd = ["sh", "-c", "echo hi"]\n')
+        e = dispatch.wake_entries()
+        self.assertEqual(e["steward"]["listed"], True)
+        self.assertEqual(e["steward"]["model"], "sonnet")
+        self.assertIsNone(e["steward"]["cmd"])
+        self.assertEqual(e["side"]["cmd"], "echo hi")
+
+    def test_a_listed_role_is_woken_as_before(self):
+        self.put(GOOD)
+        self.set_agents([{"name": "steward", "sessionId": "SID-1", "status": "idle"}])
+        self.once()
+        self.assertEqual(self.n("-p --model haiku"), 1)
+        self.set_agents([])
+        self.box.put("two")
+        self.once()
+        self.assertEqual(self.n("--resume SID-1"), 1)
+
+    def test_a_legacy_file_still_wakes(self):
+        self.wake_list("steward --model sonnet")
+        self.once()
+        self.assertIn("--resume SID-1 --model sonnet", self.calls())
+
+    def test_an_own_command_entry_in_toml_runs_through_sh_c(self):
+        out = self.tmp / "out"
+        self.put(f'version = 1\n\n[[entry]]\nname = "steward"\ncmd = ["sh", "-c", "touch {out}"]\n')
+        self.once()
+        self.assertTrue(out.exists())
+
+    def test_an_argv_cmd_reaches_the_launch_as_one_element_each(self):
+        out = self.tmp / "out"
+        self.put(f'version = 1\n\n[[entry]]\nname = "steward"\ncmd = ["touch", "{out}", "a;b"]\n')
+        self.once()
+        self.assertTrue(out.exists())
+        self.assertFalse((self.tmp / "b").exists(), "the semicolon was no shell syntax")
+
+    def test_an_unreadable_registry_wakes_nobody_and_alerts_once_per_content(self):
+        self.relay()
+        self.put(NEITHER)
+        self.once()
+        self.assertEqual(self.calls(), "", "nobody woken")
+        self.assertEqual(self.dlog().count("ALERT"), 1, self.dlog())
+        self.assertIn(str(paths.wake_list()), self.dlog())
+        self.assertEqual(self.posted().count("\n"), 1, self.posted())
+        self.assertRegex(self.posted(), r"^hub --via w --channel dm --plain .*" + str(paths.wake_list()))
+        self.once()
+        self.once()
+        self.assertEqual(self.dlog().count("ALERT"), 1, "same bytes: no new ALERT")
+        self.assertEqual(self.posted().count("\n"), 1, "same bytes: no new DM")
+        os.utime(paths.wake_list(), (1, 1))   # a touch is not a change
+        self.once()
+        self.assertEqual(self.posted().count("\n"), 1, "mtime does not count")
+        self.put(NEWER)
+        self.once()
+        self.assertEqual(self.posted().count("\n"), 2, "changed bytes: a new DM")
+        self.assertEqual(self.dlog().count("ALERT"), 2)
+        self.assertIn("version 2", self.posted().splitlines()[1])
+
+    def test_a_registry_that_heals_wakes_again_and_a_new_break_alerts_again(self):
+        self.relay()
+        self.put(NEITHER)
+        self.once()
+        self.put(GOOD)
+        self.set_agents([{"name": "steward", "sessionId": "SID-1", "status": "idle"}])
+        self.once()
+        self.assertEqual(self.n("-p --model haiku"), 1)
+        self.put(NEITHER)
+        self.once()
+        self.assertEqual(self.posted().count("\n"), 2)
+
+    def test_the_alert_is_keyed_on_a_hash_of_the_bytes(self):
+        self.relay()
+        self.put(NEITHER)
+        self.once()
+        st = (paths.inbox_dir() / "registry-alert.json").read_text()
+        self.assertIn(hashlib.sha256(NEITHER.encode()).hexdigest(), st)
+
+    def test_no_relay_no_dm_but_the_alert_stays(self):
+        self.put(NEITHER)
+        self.once()
+        self.assertEqual(self.posted(), "")
+        self.assertEqual(self.dlog().count("ALERT"), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

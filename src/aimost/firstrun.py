@@ -1,7 +1,7 @@
 """The first-run chain ``aimost setup`` checks and fixes (first-run-bootstrap spec): from a bare machine to a session
 that answers its first wake. Each failure line names the command that fixes it; ``fix`` performs only the idempotent
-half — rewriting a lagging service unit to the code line the plugin cache points at and adding missing ``wake.list``
-lines — and prints the rest for the person to run. Claude Code settings are read, never written: the inbound gate is
+half — rewriting a lagging service unit to the code line the plugin cache points at and adding missing wake-registry
+entries (through the registry writer) — and prints the rest for the person to run. Claude Code settings are read, never written: the inbound gate is
 named, not set.
 
 Fixture hooks for tests: AIMOST_PLUGIN_INSTALLED (registry json), AIMOST_PLUGIN_CACHE, AIMOST_CLAUDE_SETTINGS,
@@ -14,9 +14,12 @@ import os
 from pathlib import Path
 from typing import List, Optional
 
-from . import connections, install, paths
+from . import connections, install, paths, wake_registry
 
 PLUGIN_KEY = "ai-most@ai-most"
+# the first release whose dispatcher reads a TOML registry (the one that ships `aimost wake`); fixed here, not derived
+# from the running version: a unit below it parses a migrated registry into garbage roles
+TOML_REGISTRY_FIRST_RELEASE = "0.1.25"
 
 
 def _json(path: Path) -> dict:
@@ -52,6 +55,23 @@ def machine_roles() -> List[str]:
     for c in connections.connections().values():
         roles.update(connections.bots(c))
     return sorted(roles)
+
+
+def _toml_reader_line(out) -> int:
+    """The registry is TOML: can the running dispatcher read that? Compared by ``install.unit_version`` of the dispatch
+    unit against the fixed floor; where the version is unknown (no unit, launchd, a hand-run dispatcher) say so."""
+    where = paths.wake_list()
+    v = install.unit_version(install.unit_dir() / "aimost-dispatch.service") \
+        if install.service_manager() == "systemd" else None
+    if v is None:
+        out(f"  ! {where} is written as TOML; cannot tell whether the running dispatcher reads it (its version is "
+            f"unknown: no unit file, launchd or a hand-run dispatcher) - it must be {TOML_REGISTRY_FIRST_RELEASE} or newer")
+        return 0
+    if v == "" or install._version_key(v) < install._version_key(TOML_REGISTRY_FIRST_RELEASE):
+        out(f"  ✗ {where} is written as TOML, but the running dispatcher ({'a removed version' if v == '' else v}) "
+            f"cannot read it - below {TOML_REGISTRY_FIRST_RELEASE}: aimost setup --fix")
+        return 1
+    return 0
 
 
 def check(out=print) -> int:
@@ -93,13 +113,14 @@ def check(out=print) -> int:
                 out(f"  ✗ {name}: role {role} has a bot but is not in SESSIONS — "
                     f"aimost bot add {role} --admit --via {name}")
                 bad = 1
-    woken = set()
-    try:
-        for line in paths.wake_list().read_text(encoding="utf-8").splitlines():
-            if line.strip() and not line.strip().startswith("#"):
-                woken.add(line.split()[0])
-    except OSError:
-        pass
+    reg = wake_registry.load(paths.wake_list())
+    woken = set(reg.entries) | set(reg.unknown_field_entries)
+    if reg.error:
+        woken |= set(wake_registry.recover_names(paths.wake_list()))
+        out(f"  ✗ the wake registry does not load, so nobody is woken from it: {reg.error}")
+        bad = 1
+    if reg.shape == "toml":
+        bad |= _toml_reader_line(out)
     for role in machine_roles():
         if role not in woken:
             out(f"  ✗ role {role} is not in {paths.wake_list()} — aimost setup --fix (or add the line `{role}`)")
@@ -109,6 +130,11 @@ def check(out=print) -> int:
             f'set "crossSessionInbound": "accept" in {settings_path} (setup never writes your Claude Code settings)')
         bad = 1
     return bad
+
+
+def _migration_refusal() -> Optional[str]:
+    from . import cli_wake
+    return cli_wake.lag_refusal()
 
 
 def fix(out=print) -> int:
@@ -121,20 +147,25 @@ def fix(out=print) -> int:
         for u in changed:
             out(f"  ✓ {u} rewritten to the plugin code line")
     want = set(machine_roles())
-    listed = set()
-    try:
-        for line in paths.wake_list().read_text(encoding="utf-8").splitlines():
-            if line.strip() and not line.strip().startswith("#"):
-                listed.add(line.split()[0])
-    except OSError:
-        pass
+    reg = wake_registry.load(paths.wake_list())
+    listed = set(reg.entries) | set(reg.unknown_field_entries)
+    if reg.error:
+        listed |= set(wake_registry.recover_names(paths.wake_list()))
     missing = sorted(want - listed)
-    if missing:
-        paths.wake_list().parent.mkdir(parents=True, exist_ok=True)
-        with paths.wake_list().open("a", encoding="utf-8") as fh:
+    if missing and reg.error:
+        out(f"  ✗ {paths.wake_list()} does not load ({reg.error}); nothing written - fix it, then run `aimost setup --fix` "
+            f"again (or `aimost wake add {missing[0]}`)")
+    elif missing and reg.shape == "legacy" and _migration_refusal():
+        out(f"  ✗ {paths.wake_list()}: nothing written - {_migration_refusal()}")
+    elif missing:
+        def add(entries):
             for role in missing:
-                fh.write(role + "\n")
-        out(f"  ✓ {paths.wake_list()}: added {', '.join(missing)}")
+                entries.setdefault(role, {"name": role, "relaunch": "on"})   # listed = resumable, as a line always meant
+        try:
+            wake_registry.update(paths.wake_list(), add)
+            out(f"  ✓ {paths.wake_list()}: added {', '.join(missing)}")
+        except wake_registry.Refuse as e:
+            out(f"  ✗ {paths.wake_list()}: nothing written - {e}")
     out("  ! by hand (setup does not): the connection file and its bot tokens "
         f"({paths.config_dir() / 'connections'}/<name>.env, {paths.config_dir() / 'bots'}/<name>/<role> — "
         "`aimost bot add <role>` orders a bot, `/bot-token <bot>` gives its key), "

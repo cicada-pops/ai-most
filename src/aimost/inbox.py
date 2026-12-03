@@ -366,6 +366,22 @@ def _has_bot_default(role: str) -> bool:
     return connections.has_bot(role)
 
 
+def _registry_names(role: str) -> Tuple[bool, str]:
+    """(role is named in the wake registry, why the registry could not say). Needs only the name: a registry that does
+    not load keeps the names a line scan recovers; when none recovers the role is unlisted and the reason names the
+    file — the owner must be able to see why the role is cut off."""
+    from . import wake_registry   # late: that module imports NAME_RE from here
+    p = paths.wake_list()
+    r = wake_registry.load(p)
+    if r.shape == "absent":
+        return False, ""
+    if not r.error:
+        return role in r.entries or role in r.unknown_field_entries, ""
+    if role in wake_registry.recover_names(p):
+        return True, ""
+    return False, f"wake registry {p} does not load ({r.error}) - nothing is woken from it"
+
+
 def mode_of(role: str, directory: Optional[Path] = None,
             has_bot: Callable[[str], bool] = _has_bot_default) -> Tuple[str, str]:
     """(mode, source). chat — the inbox wakes the session and delivers mid-turn, questions go to chat; cli — the session
@@ -381,11 +397,9 @@ def mode_of(role: str, directory: Optional[Path] = None,
             return m, f"label{when}"
     except (FileNotFoundError, ValueError):
         pass
-    try:
-        if any(line.split()[:1] == [role] for line in paths.wake_list().read_text().splitlines()):
-            return "chat", "wake list"
-    except FileNotFoundError:
-        pass
+    listed, broken = _registry_names(role)
+    if listed:
+        return "chat", "wake list"
     cache = d / ".modes" / role
     try:
         fresh = time.time() - cache.stat().st_mtime < BOT_CACHE_S
@@ -400,7 +414,9 @@ def mode_of(role: str, directory: Optional[Path] = None,
             bot = False
         cache.parent.mkdir(parents=True, exist_ok=True)
         cache.write_text("bot" if bot else "nobot")
-    return ("chat", "own bot") if bot else ("cli", "default")
+    if bot:
+        return "chat", "own bot"
+    return "cli", f"default; {broken}" if broken else "default"
 
 
 def set_mode(role: str, value: str, if_unset: bool = False, directory: Optional[Path] = None) -> None:

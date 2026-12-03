@@ -32,6 +32,7 @@ State next to the inboxes: ``<role>.woke`` "<lines> <time> [mode]", ``<role>.ver
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -67,25 +68,77 @@ def log(msg: str) -> None:
 
 
 # ── wake list ──────────────────────────────────────────────────────────────────────────────────────────────────────────
-def wake_entries() -> Dict[str, dict]:
-    """role → {"listed": bool (a Claude Code line), "model": str|None, "cmd": str|None}."""
-    out: Dict[str, dict] = {}
+def _cmd_text(cmd: List[str]) -> str:
+    """An entry's ``cmd`` argv as the one shell text the closed-wake path runs (``sh -c``): the legacy ``sh -c <text>``
+    gives its text back verbatim, any other argv is quoted element by element — no element is ever shell syntax."""
+    if len(cmd) == 3 and cmd[:2] == ["sh", "-c"]:
+        return cmd[2]
+    return " ".join(shlex.quote(x) for x in cmd)
+
+
+def _alert_state_file() -> Path:
+    return paths.private_dir(paths.inbox_dir()) / "registry-alert.json"
+
+
+def _unreadable_registry(p: Path, r) -> None:
+    """A registry the bridge cannot read at all is an owner-level failure, not a role's: one ALERT line and one DM to the
+    owner per change of the file's content (a hash, not the mtime, which a touching writer resets for nothing)."""
     try:
-        lines = paths.wake_list().read_text().splitlines()
+        digest = hashlib.sha256(p.read_bytes()).hexdigest()
     except OSError:
-        return out
-    for line in lines:
-        w = line.split()
-        if not w or w[0].startswith("#"):
+        digest = "unreadable"
+    f = _alert_state_file()
+    try:
+        if json.loads(f.read_text(encoding="utf-8")).get("hash") == digest:
+            return
+    except (OSError, ValueError):
+        pass
+    try:
+        f.write_text(json.dumps({"hash": digest}), encoding="utf-8")
+    except OSError:
+        pass
+    log(f"ALERT wake registry {p} does not load — nobody is woken: {r.error}")
+    text = (f"🔁 The wake registry {p} cannot be read, so the dispatcher wakes nobody: {r.error}. "
+            "Fix the file (`aimost wake show` says what it sees); this message comes again only after the file changes.")
+    sent = False
+    for name, c in sorted(connections.connections().items()):
+        relay = (c.get("RELAY") or "").strip()
+        if not relay or not connections.bots(c).get(relay):
             continue
-        e = out.setdefault(w[0], {"listed": False, "model": None, "cmd": None})
-        if w[1:2] == ["cmd"]:
-            if e["cmd"] is None:
-                e["cmd"] = line.split(None, 2)[2] if len(w) > 2 else ""
-            continue
-        e["listed"] = True
-        if len(w) == 3 and w[1] == "--model" and MODEL_RE.match(w[2]) and not e["model"]:
-            e["model"] = w[2]
+        try:
+            res = subprocess.run(post_argv() + ["--via", name, "--channel", "dm", "--plain", text], capture_output=True,
+                                 text=True, timeout=30, env=dict(os.environ, AIMOST_ROLE=relay))
+            sent = sent or res.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        break   # one DM per change, through the first connection that has a relay bot
+    if not sent:
+        log("wake registry: the DM to the owner did not go out (no relay bot, or the post failed)")
+
+
+def _clear_registry_alert() -> None:
+    try:
+        _alert_state_file().unlink()
+    except OSError:
+        pass
+
+
+def wake_entries() -> Dict[str, dict]:
+    """role → {"listed": bool (a Claude Code entry), "model": str|None, "cmd": str|None}, from the registry
+    (``wake_registry.load``; the old line format loads as before). A registry that does not load wakes nobody and
+    reaches the owner."""
+    from . import wake_registry
+    p = paths.wake_list()
+    r = wake_registry.load(p)
+    if r.error:
+        _unreadable_registry(p, r)
+        return {}
+    _clear_registry_alert()
+    out: Dict[str, dict] = {}
+    for role, e in r.entries.items():
+        cmd = e.get("cmd")
+        out[role] = {"listed": not cmd and e.get("adapter") == "claude", "model": e.get("model"),
+                     "cmd": _cmd_text(cmd) if cmd else None}   # type: ignore[arg-type]
     return out
 
 
