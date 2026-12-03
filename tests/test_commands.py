@@ -11,6 +11,7 @@ import types
 import urllib.parse
 from unittest.mock import patch
 
+import test_admin
 from fakemm import FakeMM
 from helpers import IsolatedTest
 
@@ -457,3 +458,34 @@ class Register(Base):
         method, path, body = api.call_args.args[1:]
         self.assertEqual((method, path, body["trigger"], body["team_id"]), ("PUT", "/commands/C", "telegram", "T"))
         self.assertEqual(output.getvalue(), "updated /telegram\n")
+
+
+class BotPrefix(test_admin.World):
+    """``/bot prefix`` after the prefix rename (commands spec, "A claimed bot prefix replaces the login in future bot
+    names"): the old prefix is held by nobody the moment the last bot has moved."""
+
+    def setUp(self):
+        super().setUp()
+        self.make_edge(EDGE_ADMIN_ORIGINS="bot-create=*;bot-prefix-rename=*")
+        self.eve = self.c.user("eve")
+
+    def say(self, user, text):
+        form = {"user_id": user, "user_name": self.c.users[user]["username"], "team_id": self.team,
+                "channel_id": self.pub, "text": text}
+        with patch.dict(os.environ, {"AIMOST_PLUGINS": "admin"}):
+            return commands.run(self.e, "bot", form)
+
+    def test_free_after_prefix_rename(self):
+        self.say(self.ann, "prefix ep")
+        self.press()
+        self.c.user("ep-review", bot=True, owner=self.ann)
+        self.say(self.ann, "prefix pn")
+        self.press()
+        self.assertEqual(self.adm.prefix_holder("ep"), "ann", "held while a bot carries it")
+        self.assertIn("is held by @ann", self.say(self.eve, "prefix ep"))
+        self.ask("bot-prefix-rename", {"owner": "ann", "prefix": "ep", "new_prefix": "pn"})
+        self.press()
+        self.assertEqual([b["username"] for b in self.c.bots.values() if b["username"].endswith("-review")], ["pn-review"])
+        self.assertIsNone(self.adm.prefix_holder("ep"), "no hold period")
+        self.assertIn("Claim of `ep` recorded", self.say(self.eve, "prefix ep"), "a first claim, right after")
+        self.assertIn("Ordered `@pn-docs`", self.say(self.ann, 'add docs "x"'), "the mover's next bot is named pn-")

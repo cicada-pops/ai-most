@@ -467,6 +467,203 @@ class BotRename(World):
         self.assertEqual(self.c.users[self.bot_user]["username"], "ann-ai-delegate")
 
 
+class BotPrefixRename(World):
+    """``bot-prefix-rename``: all of an owner's bots under one prefix move to another by one press — the batch derived
+    from the server, disabled bots included (admin spec, "A prefix rename moves all of an owner's bots by one press")."""
+
+    OLD, NEW = "ep", "pn"
+
+    def setUp(self):
+        super().setUp()
+        c = self.c
+        self.review = c.user("ep-review", bot=True, owner=self.ann)
+        self.deploy = c.user("ep-deploy", bot=True, owner=self.ann)
+        self.foreign = c.user("ep-x", bot=True, owner=self.bob)
+        self.person = c.user("ep-person")                     # a person's account under the same words
+        self.claim("pn", "ann", at=5)
+
+    def claim(self, token, who, at=1):
+        p = self.tmp / "state" / "journal.jsonl"
+        p.parent.mkdir(exist_ok=True)
+        with open(p, "a") as f:
+            f.write(json.dumps({"at": at, "action": "bot-prefix-claim", "origin": who, "token": token,
+                                "result": "done"}) + "\n")
+
+    def move(self, owner="ann", old="ep", new="pn", **kw):
+        return self.ask("bot-prefix-rename", {"owner": owner, "prefix": old, "new_prefix": new}, **kw)
+
+    def cards(self):
+        return [p for p in self.c.posts.values() if (p["props"] or {}).get(P("admin_confirm"))]
+
+    def patches(self):
+        return [w for w in self.c.writes if w[0] == "PUT" and w[1].startswith("/bots/")]
+
+    def refused(self, out, word):
+        self.assertIn("refused", out)
+        self.assertIn(word, out)
+        self.assertEqual(self.cards(), [], "no confirmation post")
+        self.assertEqual(self.patches(), [], "nothing patched")
+        self.assertEqual(self.journal()[-1]["result"], "refused")
+
+    def login(self, uid):
+        return self.c.users[uid]["username"]
+
+    def test_one_card_whole_batch(self):
+        self.assertIn("dry run ready", self.move()[1])
+        self.assertEqual(len(self.cards()), 1, "one card for the whole batch, not one per bot")
+        msg = self.cards()[0]["message"]
+        self.assertIn("@ep-deploy → @pn-deploy", msg)
+        self.assertIn("@ep-review → @pn-review", msg)
+        self.assertNotIn("ep-x →", msg, "a bot of another owner is never in the batch")
+        self.assertNotIn("ep-person →", msg, "a person's account is never in the batch")
+        self.assertEqual(self.patches(), [], "a dry run writes nothing")
+        r = self.press()
+        self.assertIn("✅ done 2 of 2", r["update"]["message"])
+        self.assertEqual((self.login(self.review), self.login(self.deploy)), ("pn-review", "pn-deploy"))
+        self.assertEqual(self.login(self.foreign), "ep-x")
+        self.assertEqual(self.login(self.person), "ep-person")
+        self.assertEqual([w[1] for w in self.patches()], [f"/bots/{self.deploy}", f"/bots/{self.review}"],
+                         "in the order of the old logins")
+        self.assertEqual([j["result"] for j in self.journal() if j["action"] == "bot-prefix-rename"],
+                         ["asked", "started", "done"], "one line for the batch")
+        pairs = self.journal()[-1]["pairs"]
+        self.assertEqual([(x["id"], x["old"], x["new"]) for x in pairs],
+                         [(self.deploy, "ep-deploy", "pn-deploy"), (self.review, "ep-review", "pn-review")])
+        self.assertIsNone(self.adm.prefix_holder("ep"))
+
+    def test_disabled_bot_included(self):
+        old = self.c.user("ep-old", bot=True, owner=self.ann, deleted=True)
+        self.move()
+        self.assertTrue(any("include_deleted=true" in p for m, p in self.c.calls if p.startswith("/bots?")),
+                        "the batch is read with include_deleted")
+        msg = self.cards()[0]["message"]
+        line = next(x for x in msg.splitlines() if "@ep-old → @pn-old" in x)
+        self.assertIn("disabled", line)
+        r = self.press()
+        self.assertIn("✅ done 3 of 3", r["update"]["message"])
+        self.assertEqual(self.login(old), "pn-old")
+        self.assertTrue(self.c.bots[old]["delete_at"], "it stays disabled")
+        self.assertFalse([w for w in self.c.writes if w[1].endswith("/enable")], "never enabled")
+        last = self.journal()[-1]
+        self.assertEqual([x["disabled"] for x in last["pairs"]], [False, True, False])
+        self.assertNotIn("ep-old", [u["username"] for u in self.c.users.values()])
+        self.assertFalse([u for u in self.c.users.values() if u["username"].startswith("ep-")
+                          and u["id"] not in (self.foreign, self.person)], "no login under ep- is left to ann")
+
+    def test_old_prefix_released_at_once(self):
+        self.claim("ep", "ann", at=2)
+        self.assertEqual(self.adm.prefix_holder("ep"), "ann")
+        self.move()
+        self.press()
+        before = len(self.journal())
+        self.assertIsNone(self.adm.prefix_holder("ep"), "released at once")
+        self.assertFalse((self.tmp / "state" / "held").exists(), "no hold record")
+        self.assertTrue(all(j.get("token") != "ep" or j["action"] == "bot-prefix-claim" for j in
+                            [json.loads(x) for x in (self.tmp / "state" / "journal.jsonl").read_text().splitlines()]),
+                        "nothing written for the old prefix")
+        self.assertEqual(before, len(self.journal()))
+
+    def test_refusals(self):
+        c = self.c
+        c.user("pn-review")                                       # a person's login holds a target
+        self.refused(self.move()[1], "pn-review")
+        self.refused(self.move(old="zz")[1], "no bot")          # ann owns nothing under zz-
+        self.refused(self.move(owner="bob")[1], "someone else's")
+        self.refused(self.move(new="ep")[1], "different")
+        self.refused(self.move(new="carol")[1], "carol")          # not the owner's login, not held, not claimed
+        c.user("pn-x", bot=True, owner=self.bob)
+        self.claim("pn", "bob", at=9)                             # bob holds pn now and ann's claim is displaced
+        c.users[next(u for u, v in c.users.items() if v["username"] == "pn-review")]["username"] = "gone-1"
+        self.refused(self.move()[1], "pn")
+
+    def test_a_single_rename_never_changes_a_prefix(self):
+        out = self.ask("bot-rename", {"username": "ep-review", "new_username": "pn-review"})[1]
+        self.assertIn("refused", out)
+        self.assertIn("prefix", out)
+        self.assertEqual(self.patches(), [])
+
+    def test_new_prefix_may_be_the_owners_login(self):
+        self.assertIn("dry run ready", self.move(new="ann")[1])
+        self.assertIn("@ep-review → @ann-review", self.cards()[0]["message"])
+
+    def test_a_bot_under_a_longer_held_prefix_stays(self):
+        self.claim("ep-core", "ann", at=3)
+        core = self.c.user("ep-core-x", bot=True, owner=self.ann)
+        self.assertEqual(self.adm.prefix_holder("ep-core"), "ann")
+        self.move()
+        msg = self.cards()[0]["message"]
+        self.assertNotIn("@ep-core-x →", msg)
+        self.assertIn("@ep-core-x", msg, "named as staying")
+        self.press()
+        self.assertEqual(self.login(core), "ep-core-x")
+
+    def test_partial_then_rest(self):
+        self.c.fail_once = [rf"PUT /bots/{self.review}"]
+        self.move()
+        r = self.press()
+        self.assertIn("partial 1 of 2", r["update"]["message"])
+        self.assertIn("@ep-review", r["update"]["message"], "names the pair that failed")
+        self.assertEqual(self.journal()[-1]["result"], "partial")
+        self.assertEqual((self.login(self.deploy), self.login(self.review)), ("pn-deploy", "ep-review"))
+        self.move()
+        msg = self.cards()[-1]["message"]
+        self.assertIn("@pn-deploy", msg)
+        self.assertIn("renamed earlier", msg)
+        self.assertNotIn("@ep-deploy → @pn-deploy", msg)
+        self.assertIn("@ep-review → @pn-review", msg)
+        r = self.press(self.cards()[-1])
+        self.assertIn("✅ done 1 of 1", r["update"]["message"])
+        self.assertEqual(self.login(self.review), "pn-review")
+        self.assertEqual([w[1] for w in self.patches()].count(f"/bots/{self.deploy}"), 1, "never patched twice")
+
+    def test_changed_before_press(self):
+        self.move()
+        self.c.user("ep-new", bot=True, owner=self.ann)
+        r = self.press()
+        self.assertIn("refused", r["ephemeral_text"])
+        self.assertEqual(self.patches(), [])
+        self.assertEqual(self.login(self.review), "ep-review")
+
+    def test_a_taken_target_between_card_and_press(self):
+        self.move()
+        self.c.user("pn-deploy")
+        self.assertIn("refused", self.press()["ephemeral_text"])
+        self.assertEqual(self.patches(), [])
+
+    def test_only_the_owner_presses(self):
+        self.make_edge(EDGE_ADMIN_CONFIRMERS=f"{self.ann},{self.bob}")
+        self.move()
+        r = self.press(user=self.bob)
+        self.assertIn("only its owner", r["ephemeral_text"])
+        self.assertEqual(self.patches(), [])
+
+    def test_rollback(self):
+        self.move()
+        self.press()
+        res = self.cards()[0]["id"]
+        out = self.adm.command({"user_id": self.req_bot, "token": TOK}, ["rollback", res])
+        self.assertIn("dry run ready", out)
+        self.assertIn("aimost bot rename --all pn ep --local --apply", self.cards()[-1]["message"])
+        n = len(self.patches())
+        r = self.press(self.cards()[-1])
+        self.assertIn("✅ done 2 of 2", r["update"]["message"])
+        self.assertEqual((self.login(self.review), self.login(self.deploy)), ("ep-review", "ep-deploy"))
+        self.assertEqual([w[1] for w in self.patches()][n:], [f"/bots/{self.review}", f"/bots/{self.deploy}"],
+                         "in the reverse order")
+        self.assertEqual(self.journal()[-1]["action"], "rollback:bot-prefix-rename")
+
+    def test_rollback_name_taken(self):
+        self.move()
+        self.press()
+        self.c.user("ep-deploy")                                  # a person took one old login meanwhile
+        n = len(self.patches())
+        out = self.adm.command({"user_id": self.req_bot, "token": TOK}, ["rollback", self.cards()[0]["id"]])
+        self.assertIn("refused", out)
+        self.assertIn("held by", out)
+        self.assertEqual(len(self.patches()), n, "neither bot is patched")
+        self.assertEqual((self.login(self.review), self.login(self.deploy)), ("pn-review", "pn-deploy"))
+
+
 class AnyPerson(World):
     """EDGE_ADMIN_ORIGINS with ``*`` (l17 30.11): any person asks for their own bot; the rest — the named admins."""
     def setUp(self):
@@ -517,6 +714,24 @@ class AnyPerson(World):
                       self.ask("bot-rename", {"username": "ann-old", "new_username": "ann-new"}, origin="bob")[1])
         self.assertIn("not renaming someone else's bot",
                       self.ask("bot-rename", {"username": "ann-old", "new_username": "bob-new2"}, origin="bob")[1])
+
+    def test_prefix_rename_own_and_foreign(self):
+        self.make_edge(EDGE_OWNER="", EDGE_ADMIN_ORIGINS="*=ann;bot-create=*;bot-prefix-rename=*",
+                       EDGE_ADMIN_CONFIRMERS=f"{self.ann},{self.bob}")
+        one = self.c.user("bx-one", bot=True, owner=self.bob)
+        self.c.user("ann-old", bot=True, owner=self.ann)
+        self.ask("bot-prefix-rename", {"owner": "bob", "prefix": "bx", "new_prefix": "bob"}, origin="bob")
+        self.assertIn("@bx-one → @bob-one", self.confirm_post()["message"])
+        self.press(user=self.bob)
+        self.assertEqual(self.journal()[-1]["result"], "done")
+        self.assertEqual(self.c.users[one]["username"], "bob-one")
+        n = len(self.c.writes)
+        self.assertIn("someone else's", self.ask("bot-prefix-rename", {"owner": "ann", "prefix": "ann", "new_prefix": "bob"},
+                                                 origin="bob")[1])
+        self.c.user("bob-y", bot=True, owner=self.bob)
+        self.assertIn("someone else's", self.ask("bot-prefix-rename", {"owner": "bob", "prefix": "bob", "new_prefix": "ann"},
+                                                 origin="ann")[1], "a named admin acts for the edge owner only, and it is empty here")
+        self.assertEqual([w for w in self.c.writes[n:] if w[0] == "PUT"], [], "nothing patched")
 
     def test_a_named_admin_renames_the_edge_owners_bot(self):
         self.make_edge(EDGE_OWNER="ann", EDGE_ADMIN_ORIGINS="bot-rename=*|carol")
@@ -865,6 +1080,16 @@ class Refusals(World):
             self.assertFalse(executor.path_ok("PUT", f"/bots/{'a' * 26}", act), f"a bot patch outside the bot actions: {act}")
         self.assertFalse(executor.path_ok("GET", "/bots?include_deleted=true", "bot-create"))
         self.assertTrue(executor.path_ok("GET", f"/bots/{'a' * 26}?include_deleted=true", "bot-rename"))
+        for act in ("bot-prefix-rename", "rollback:bot-prefix-rename"):
+            self.assertTrue(executor.path_ok("GET", "/bots?include_deleted=true&page=0&per_page=200", act), act)
+            self.assertTrue(executor.path_ok("PUT", f"/bots/{'a' * 26}", act), act)
+        for act in ("bot-create", "bot-rename", "rollback:bot-rename", "bot-delete", "bot-enable", "rollback:bot-create",
+                    "channel-member-add", "posts-delete", None):
+            self.assertFalse(executor.path_ok("GET", "/bots?include_deleted=true&page=0", act),
+                             f"include_deleted outside the batch: {act}")
+        self.assertTrue(executor.path_ok("GET", "/bots?page=0&per_page=200", None), "the plain list stays open")
+        self.assertFalse(executor.path_ok("POST", f"/bots/{'a' * 26}/enable", "bot-prefix-rename"), "never enabled")
+        self.assertFalse(executor.path_ok("POST", f"/bots/{'a' * 26}/disable", "bot-prefix-rename"))
 
     def test_origins_setting(self):
         o = executor.parse_origins("posts-delete=ann|steward;*=ann", "ann")
@@ -917,6 +1142,32 @@ class Requester(IsolatedTest):
                          [("bot-rename", "ann", {"username": "ann-ext-ai", "new_username": "ann-ai-delegate"})])
         text = "".join(c.args[0] for c in out.write.call_args_list)
         self.assertIn("aimost bot rename ext-ai ai-delegate --local --apply", text)
+
+    def test_bot_prefix_rename_asks(self):
+        conn = {"TEAM": "t", "OWNER": "ann"}
+        req = request.bot_request(conn, "", "ann", "", (), False, prefix_rename=("ep", "pn"))
+        self.assertEqual((req["action"], req["origin"], req["target"]),
+                         ("bot-prefix-rename", "ann", {"owner": "ann", "prefix": "ep", "new_prefix": "pn"}))
+        self.assertEqual(request.normalize(req)["target"], req["target"], "the requester's form is the executor's")
+        with self.assertRaises(request.RequestError):
+            request.normalize(dict(req, target={"owner": "ann", "prefix": "ep", "new_prefix": "ep"}))
+        with self.assertRaises(request.RequestError):
+            request.normalize(dict(req, target={"owner": "ann", "prefix": "ep"}))
+        from aimost import cli_bot, connections, dispatch, services
+        cfg = self.tmp / "config" / "connections"
+        cfg.mkdir(parents=True)
+        (cfg / "c.env").write_text("URL=u\nTEAM=t\nOWNER=ann\nSESSIONS=x\n")
+        sent = []
+        with mock.patch.object(request, "send", lambda conn, req, **kw: sent.append(req) or "edge: ready"), \
+                mock.patch.object(dispatch, "agents_list", lambda: []), mock.patch.object(services, "served", lambda: {}), \
+                mock.patch.object(connections, "bot", lambda c, n: None), \
+                mock.patch("sys.stdout") as out:
+            self.assertEqual(cli_bot.main(["rename", "--all", "ep", "pn", "--apply", "--via", "c"]), 0)
+        self.assertEqual([(r["action"], r["origin"], r["target"]) for r in sent],
+                         [("bot-prefix-rename", "ann", {"owner": "ann", "prefix": "ep", "new_prefix": "pn"})],
+                         "one request for the whole batch")
+        text = "".join(c.args[0] for c in out.write.call_args_list)
+        self.assertIn("aimost bot rename --all ep pn --local --apply", text)
 
     def test_no_admin_bot_names_bot_add(self):
         # the dead end of task 3: a person whose machine has no admin-role bot is pointed at the chat command

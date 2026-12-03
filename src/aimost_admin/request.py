@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import re
 import urllib.parse
-from typing import Optional
+from typing import Optional, Tuple
 
 from aimost import connections, mattermost
 
@@ -82,10 +82,16 @@ def claim(conn: dict, request_id: str) -> str:
 
 
 def bot_request(conn: dict, role_bot: str, owner: str, desc: str, channels, enable: bool, delete: bool = False,
-                origin: Optional[str] = None, rename: Optional[str] = None) -> dict:
+                origin: Optional[str] = None, rename: Optional[str] = None,
+                prefix_rename: Optional[Tuple[str, str]] = None) -> dict:
     """The request ``aimost bot add``/``rm`` sends without an admin token: create a role's bot, enable a disabled one,
-    or retire one, or rename one to the login ``rename``."""
+    or retire one, or rename one to the login ``rename``, or (``prefix_rename`` = old, new) move all of the owner's bots
+    to another prefix — one request for the batch, which the edge derives from the server."""
     who = origin or conn.get("OWNER") or owner
+    if prefix_rename:
+        old, new = prefix_rename
+        return {"action": "bot-prefix-rename", "origin": who, "why": f"move the bots of {owner} from the prefix {old} to {new}",
+                "target": {"owner": owner, "prefix": old, "new_prefix": new}}
     if rename:
         return {"action": "bot-rename", "origin": who, "why": f"rename the role bot {role_bot} to {rename}",
                 "target": {"username": role_bot, "new_username": rename}}

@@ -11,6 +11,7 @@ After a confirmed self-create the new bot's token is held once for the requester
 ``EDGE_ADMIN_CMD_TOKEN`` — the slash command's token Mattermost sends. Who may ask for what — ``EDGE_ADMIN_ORIGINS``
 (``<action>=<origin>|<origin>;…``, ``*`` for every action); by default only the edge owner (``EDGE_OWNER``). An origin ``*``
 — any person; then ``bot-create``, ``bot-enable``, ``bot-delete`` and ``bot-rename`` serve only the asker's own bot (owner = who asks),
+and ``bot-prefix-rename`` only the asker's own bots,
 unless the asker is also named in the list.
 
 The edge can form a request itself: ``command_request`` takes the caller from a slash command callback (``/bot add``,
@@ -50,7 +51,7 @@ SYSTEM_TYPES = ("system_join_channel", "system_leave_channel", "system_add_to_ch
                 "system_join_team", "system_leave_team", "system_add_to_team", "system_remove_from_team",
                 "system_header_change", "system_displayname_change", "system_purpose_change")
 ACTIONS = ("posts-delete", "system-messages-delete", "sidebar-category", "channel-member-add", "channel-member-remove",
-           "bot-create", "bot-enable", "bot-delete", "bot-rename", "bot-prefix-claim")
+           "bot-create", "bot-enable", "bot-delete", "bot-rename", "bot-prefix-rename", "bot-prefix-claim")
 # a bot prefix is claimed by the same people who may order a bot — the gate of bot-create serves both
 BOT_PREFIX = re.compile(r"[a-z0-9][a-z0-9._-]{0,31}")
 RESERVED_PREFIXES = ("help", "status")   # words of the command itself, never tokens
@@ -70,7 +71,8 @@ bot-create              target {"team", "username", "owner", "display_name"?, "d
 bot-prefix-claim        target {"token", "claimant", "claimant_id"} — reserve a short bot-name prefix for the claimant; bound in the journal, it changes no chat object
 bot-enable              target {"username"} — enable a disabled bot of the asker (or, for a person named in the list, of the edge owner); live tokens are revoked first
 bot-delete              target {"username"} — retire the asker's own bot (or, for a person named in the list, of the edge owner): live tokens are revoked first, then the bot is disabled — the server's delete; a rollback re-enables it without the tokens
-bot-rename              target {"username", "new_username"} — rename the asker's own enabled bot in place (or, for a person named in the list, of the edge owner), keeping the prefix of the old name; id, tokens, posts and channels stay; a rollback renames it back"""
+bot-rename              target {"username", "new_username"} — rename the asker's own enabled bot in place (or, for a person named in the list, of the edge owner), keeping the prefix of the old name; id, tokens, posts and channels stay; a rollback renames it back
+bot-prefix-rename       target {"owner", "prefix", "new_prefix"} — move every bot of the owner (the asker, or for a person named in the list the edge owner), enabled or disabled, from `<prefix>-<rest>` to `<new_prefix>-<rest>` at once; the batch is read from the server, a disabled bot stays disabled; a rollback renames them all back"""
 
 
 class Refused(Exception):
@@ -188,6 +190,11 @@ def validate(req, origins: Optional[Dict[str, Tuple[str, ...]]] = None):
             raise Refused(f"{code(new, 64)} is outside the username rule: 1 to 64 of a-z0-9._-, no dot at an end or doubled, "
                           f"not {', '.join(RESERVED_LOGINS)}")
         return a, {"username": old, "new_username": new}
+    if a == "bot-prefix-rename":
+        old, new = one("prefix"), one("new_prefix")
+        if old == new:
+            raise Refused("the new prefix must be different from the old one")
+        return a, {"owner": one("owner"), "prefix": old, "new_prefix": new}
     # bot-enable and bot-delete: the owner is never taken from the request — "own" is checked against the server
     return a, {"username": one("username")}
 
@@ -199,6 +206,7 @@ _MEM = ("channel-member-add", "channel-member-remove", "bot-create", "rollback:c
         "rollback:channel-member-remove")
 _BOT = ("bot-create", "rollback:bot-create")
 _REN = ("bot-rename", "rollback:bot-rename")
+_PRE = ("bot-prefix-rename", "rollback:bot-prefix-rename")
 _ENA = ("bot-enable",)
 # method, path (no query), allowed query keys, which actions (None — any, including the edge's own posts outside an action)
 PATHS = [
@@ -218,7 +226,8 @@ PATHS = [
     ("DELETE", rf"/users/{_I}", (), _BOT), ("GET", r"/config", (), _BOT + IRREVERSIBLE),
     ("PUT", rf"/posts/{_I}/patch", (), None),
     ("GET", r"/bots", ("page", "per_page"), None),
-    ("GET", rf"/bots/{_I}", (), None), ("PUT", rf"/bots/{_I}", (), _BOT + _REN), ("POST", rf"/bots/{_I}/assign/{_I}", (), _BOT),
+    ("GET", r"/bots", ("page", "per_page", "include_deleted"), _PRE),      # the batch: disabled bots too
+    ("GET", rf"/bots/{_I}", (), None), ("PUT", rf"/bots/{_I}", (), _BOT + _REN + _PRE), ("POST", rf"/bots/{_I}/assign/{_I}", (), _BOT),
     ("POST", rf"/bots/{_I}/disable", (), _BOT + ("rollback:bot-enable", "bot-delete")),
     ("POST", rf"/teams/{_I}/members", (), _BOT),
     ("GET", rf"/bots/{_I}", ("include_deleted",), _ENA + ("rollback:bot-enable", "bot-delete", "rollback:bot-delete", "bot-rename")),
@@ -254,6 +263,8 @@ class Admin:
         self.state = e.get("EDGE_ADMIN_STATE", "/edge-data/admin")
         self.action: Optional[str] = None
         self.first_error: Optional[str] = None      # the first API error of the last execute(): code, id, reason
+        self.batch: List[dict] = []                 # a prefix rename's pairs with ``done``, as far as the last execute() got
+        self.batch_failed: Optional[dict] = None    # the pair that did not read back
         self.no_hold = False                        # a command-formed self-create: the person holds no bot to claim with
 
     # Mattermost through the list
@@ -636,6 +647,8 @@ class Admin:
                                                                                        "tokens": sorted(toks)}}
         if action == "bot-rename":
             return self._plan_rename(t, names)
+        if action == "bot-prefix-rename":
+            return self._plan_prefix_rename(t, names)
         if action == "bot-prefix-claim":
             o = self._user(t["claimant"])
             if o.get("is_bot"):
@@ -703,6 +716,125 @@ class Admin:
         return {"lines": lines, "resolved": [u["id"], own, old, new, move_display],
                 "data": {"bot": u["id"], "owner": own, "old": old, "new": new, "display": shown, "move_display": move_display}}
 
+    def _all_bots(self) -> List[dict]:
+        """Every bot, enabled or disabled, page by page — the batch of a prefix rename (the one action whose path list
+        carries ``include_deleted``); never cached."""
+        out, page = [], 0
+        while True:
+            chunk = self.api("GET", f"/bots?include_deleted=true&page={page}&per_page=200") or []
+            out += [b for b in chunk if isinstance(b, dict)]
+            if len(chunk) < 200:
+                return out
+            page += 1
+
+    def _holder_of(self, login: str, names: Dict[str, str]) -> Optional[str]:
+        """Who holds the login — "a person" / "a bot of @owner" — None when nobody does (404; a deactivated person and a
+        disabled bot hold it too: probed on Mattermost 12.1)."""
+        try:
+            h = self.api("GET", f"/users/username/{login}")
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise
+            return None
+        if h.get("is_bot"):
+            ob = (self.api("GET", f"/bots/{h['id']}?include_deleted=true") or {}).get("owner_id")
+            return "a bot of @" + (self._uname(ob, names) if ob else "?")
+        return "a person"
+
+    def _earlier_pairs(self, oid: str, old: str, new: str) -> List[dict]:
+        """Pairs an earlier run of this very batch renamed (the journal keeps them with the ids) and whose bot answers
+        the new login now with the same id."""
+        found: Dict[str, dict] = {}
+        for rec in self._journal_records():
+            if (rec.get("action") != "bot-prefix-rename" or rec.get("owner") != oid or rec.get("prefix") != old
+                    or rec.get("new_prefix") != new or rec.get("result") not in ("done", "partial", "error")):
+                continue
+            for pr in rec.get("pairs") or []:
+                if isinstance(pr, dict) and pr.get("id") and pr.get("new") and pr.get("done"):
+                    found[pr["id"]] = pr
+        out = []
+        for bid, pr in sorted(found.items(), key=lambda kv: kv[1].get("old", "")):
+            try:
+                if self.api("GET", f"/users/{bid}").get("username") == pr["new"]:
+                    out.append(pr)
+            except urllib.error.HTTPError:
+                pass
+        return out
+
+    def _plan_prefix_rename(self, t: dict, names: Dict[str, str]) -> dict:
+        old, new = t["prefix"], t["new_prefix"]
+        try:
+            edge_own = self.edge.edge_owner_id() if self.edge.owner_login else None
+        except Exception:
+            edge_own = None
+        asker = self._user(self.origin)
+        if asker.get("is_bot"):
+            raise Refused(f"{self.origin} is a bot: a request comes from a person")
+        owner = self._user(t["owner"])
+        if owner.get("is_bot"):
+            raise Refused(f"@{t['owner']} is a bot: the bots of a person move, not a bot's")
+        if owner["id"] != asker["id"] and not (self._named("bot-prefix-rename") and edge_own and owner["id"] == edge_own):
+            raise Refused(f"@{t['owner']} is not {self.origin}: not moving someone else's bots")
+        oid, olog = owner["id"], owner["username"]
+        if not (new == olog or self.prefix_holder(new) == olog or self.active_prefix(olog) == new):
+            raise Refused(f"the prefix `{new}` is not @{olog}'s: their login, a prefix they hold, or their latest claim "
+                          "(`/bot prefix`)")
+        longer = [x for x in [olog] + [tok for tok in self.claims() if self.prefix_holder(tok) == olog]
+                  if x.startswith(old + "-")]
+        pairs, stay, bad, taken = [], [], [], []
+        for b in sorted(self._all_bots(), key=lambda b: b.get("username") or ""):
+            login = b.get("username") or ""
+            if not login.startswith(old + "-"):
+                continue
+            if b.get("owner_id") != oid:
+                stay.append(f"@{login} — owned by @{self._uname(b.get('owner_id'), names) if b.get('owner_id') else '?'}, "
+                            "not by the owner")
+            elif any(login.startswith(x + "-") for x in longer):
+                stay.append(f"@{login} — under the longer prefix the owner also holds")
+            else:
+                target = new + login[len(old):]
+                shown = b.get("display_name")
+                pairs.append({"id": b["user_id"], "old": login, "new": target, "disabled": bool(b.get("delete_at")),
+                              "display": shown, "move_display": shown == login})
+                if (not NAME.fullmatch(target) or target in RESERVED_LOGINS or target.endswith(".") or ".." in target):
+                    bad.append(target)
+        earlier = self._earlier_pairs(oid, old, new)
+        if not pairs:
+            raise Refused(f"@{olog} owns no bot named `{old}-…`" + (" — everything was renamed earlier" if earlier else "")
+                          + ": no bot to move")
+        if bad:
+            raise Refused("outside the username rule (1 to 64 of a-z0-9._-, no dot at an end or doubled): "
+                          + ", ".join("@" + x for x in bad))
+        for pr in pairs:
+            h = self._holder_of(pr["new"], names)
+            if h:
+                taken.append(f"@{pr['new']} is held by {h}")
+        if taken:
+            raise Refused("the batch is refused as a whole — " + "; ".join(taken))
+        lines = [f"Move all bots of @{olog} from the prefix `{old}-` to `{new}-`: {len(pairs)} bot(s), one press",
+                 *[f"@{x['old']} → @{x['new']}" + (" (disabled — stays disabled)" if x["disabled"] else "") +
+                   ((f" · display name {code(x['old'], 64)} → {code(x['new'], 64)}") if x["move_display"] else "")
+                   for x in pairs]]
+        if earlier:
+            lines.append("Already renamed earlier, same id: " + ", ".join(f"@{x['new']}" for x in earlier))
+        if stay:
+            lines.append("Stay: " + "; ".join(stay))
+        lines += ["Stay: id, tokens, posts, threads, channels, owner — the same accounts under new logins",
+                  f"Old posts keep the text `@{old}-…`; a new mention of an old login reaches nobody; the old prefix is "
+                  "held by nobody once the last bot has moved",
+                  f"Not done here: the owner's local state — `aimost bot rename --all {old} {new} --local --apply` on "
+                  "their machine."]
+        own = [x for x in self.env.get("EDGE_CHANNEL_OWNERS", "").replace(" ", "").split(",")
+               if any(x.endswith(":" + pr["old"]) for pr in pairs)]
+        if own:
+            lines.append("Residue for the edge's admin — EDGE_CHANNEL_OWNERS names old logins: " + ", ".join(own))
+        if any(self.env.get("EDGE_ADMIN_REQUESTER", "").strip() == pr["id"] for pr in pairs):
+            lines.append("Residue for the edge's admin — EDGE_ADMIN_REQUESTER is a bot of this batch by id, so it needs "
+                         "no change")
+        return {"lines": lines, "resolved": [oid, old, new, [[x["id"], x["old"], x["new"], x["move_display"], x["disabled"]]
+                                                             for x in pairs]],
+                "data": {"owner": oid, "prefix": old, "new_prefix": new, "pairs": pairs}}
+
     def rollback_plan(self, result: dict) -> dict:
         """A rollback of a result: only what the edge did (data in the state), 24 h, once. Deleting posts — irreversible."""
         action = result.get("action")
@@ -768,6 +900,37 @@ class Admin:
                               "restored.",
                               f"The owner's local state is moved back by `aimost bot rename {new} {old}`."],
                     "resolved": [bid, old, new], "data": d, "of": action}
+        if action == "bot-prefix-rename":
+            d = bk["data"]
+            done = [p for p in (undo.get("pairs") or []) if isinstance(p, dict)]
+            if not done:
+                raise Refused("nothing to roll back: no bot was patched")
+            back, held = [], []
+            for p in reversed(done):
+                bid, o, n = p.get("bot"), p.get("old"), p.get("new")
+                if not (isinstance(bid, str) and ID.fullmatch(bid) and isinstance(o, str) and isinstance(n, str)):
+                    raise Refused("the rollback data has no bot id or names")
+                now = self._uname(bid, names)
+                if now == o:
+                    continue
+                if now != n:
+                    raise Refused(f"the bot is @{now} now, not @{n}: it was renamed again — nothing is patched")
+                h = self._holder_of(o, names)
+                if h:
+                    held.append(f"@{o} is held by {h} now")
+                back.append(p)
+            if held:
+                raise Refused("not renaming back, as a whole — " + "; ".join(held))
+            if not back:
+                raise Refused("nothing to roll back: every bot already answers its old login")
+            return {"lines": [f"Rollback: rename {len(back)} bot(s) back, in the reverse order",
+                              *[f"@{p['new']} → @{p['old']}" for p in back],
+                              "Mentions written under the new names stay as text; a directory post published meanwhile is "
+                              "not restored.",
+                              f"The owner's local state is moved back by `aimost bot rename --all {d['new_prefix']} "
+                              f"{d['prefix']} --local --apply`."],
+                    "resolved": [[p["bot"], p["old"], p["new"]] for p in back],
+                    "data": {"pairs": back, "prefix": d["prefix"], "new_prefix": d["new_prefix"]}, "of": action}
         if action == "bot-delete":
             bid = undo.get("bot")
             if not bid or not ID.fullmatch(bid):
@@ -834,6 +997,7 @@ class Admin:
         """→ (done, total). ``undo`` fills as it goes: after a failure midway the rollback knows what was done."""
         self.action = action
         self.first_error = None
+        self.batch, self.batch_failed = [], None
         d, done = plan["data"], 0
         if action in IRREVERSIBLE:
             for p in d["posts"]:
@@ -920,6 +1084,21 @@ class Admin:
                 patch["display_name"] = d["new"]
             undo["bot"] = d["bot"]
             return self._patch_login(d["bot"], patch, d["old"], d["new"]), 1
+        if action == "bot-prefix-rename":
+            self.batch = [dict(p, done=False) for p in d["pairs"]]
+            undo["pairs"] = []
+            for pr, rec in zip(d["pairs"], self.batch):
+                patch = {"username": pr["new"]}
+                if pr["move_display"]:
+                    patch["display_name"] = pr["new"]
+                undo["pairs"].append({"bot": pr["id"], "old": pr["old"], "new": pr["new"],
+                                      "move_display": pr["move_display"]})
+                if not self._patch_login(pr["id"], patch, pr["old"], pr["new"]):
+                    self.batch_failed = pr
+                    break
+                rec["done"] = True
+                done += 1
+            return done, len(d["pairs"])
         if action == "bot-delete":
             for tid in d["tokens"]:       # before disabling: a disabled bot's tokens are not revoked by the server
                 self.api("POST", "/users/tokens/revoke", {"token_id": tid})
@@ -1042,6 +1221,16 @@ class Admin:
             if d["move_display"]:
                 patch["display_name"] = d["old"]
             return self._patch_login(d["bot"], patch, d["new"], d["old"]), 1
+        if of == "bot-prefix-rename":
+            done = 0
+            for p in d["pairs"]:             # already in the reverse order; a stop at the first failure
+                patch = {"username": p["old"]}
+                if p.get("move_display"):
+                    patch["display_name"] = p["old"]
+                if not self._patch_login(p["bot"], patch, p["new"], p["old"]):
+                    break
+                done += 1
+            return done, len(d["pairs"])
         if of == "bot-delete":
             self.api("POST", f"/bots/{d['bot']}/enable")
             b = self.api("GET", f"/bots/{d['bot']}?include_deleted=true") or {}
@@ -1266,9 +1455,10 @@ class Admin:
             fp = self.fp(action, target, plan["resolved"])
             if not hmac.compare_digest(fp, str(ctx.get("fp"))):
                 raise Refused("the fingerprint does not match — the targets changed, none is touched")
-            if action in ("bot-enable", "bot-delete", "bot-rename") and plan["data"]["owner"] != user:
-                raise Refused("only its owner " + {"bot-enable": "enables", "bot-delete": "retires"}.get(action, "renames")
-                              + " their own bot")
+            if action in ("bot-enable", "bot-delete", "bot-rename", "bot-prefix-rename") and plan["data"]["owner"] != user:
+                raise Refused("only its owner " + {"bot-enable": "enables", "bot-delete": "retires",
+                                                   "bot-prefix-rename": "moves"}.get(action, "renames")
+                              + (" their own bots" if action == "bot-prefix-rename" else " their own bot"))
             self.request, self.held, self.held_note = ctx["post"], None, None
             try:
                 bk = self.backup_write(action, req, plan)
@@ -1304,6 +1494,16 @@ class Admin:
             line = (f"❌ failure midway ({err}) — see the copy" if err else
                     f"✅ done {done} of {total}" if result == "done" else
                     f"⚠️ partial {done} of {total}" + (f" — first error: {self.first_error}" if self.first_error else ""))
+            batch = {}
+            if action == "bot-prefix-rename" and not ctx.get("rb"):
+                batch = {"owner": plan["data"]["owner"], "prefix": plan["data"]["prefix"],
+                         "new_prefix": plan["data"]["new_prefix"],
+                         "pairs": self.batch or [dict(p, done=False) for p in plan["data"]["pairs"]]}
+                off = [f"@{p['new']}" for p in batch["pairs"] if p.get("disabled")]
+                if off:
+                    line += " · disabled, stays disabled: " + ", ".join(off)
+                if self.batch_failed:
+                    line += f" · failed: @{self.batch_failed['old']} → @{self.batch_failed['new']}"
             if self.held:
                 # the hold is written BEFORE the result is visible: a done request must always be claimable
                 try:
@@ -1337,7 +1537,7 @@ class Admin:
             self.journal(action=action, target=ctx.get("post"), origin=req.get("origin"), dry=False, fingerprint=fp,
                          confirmed_by=by, backup=bk, result=result, done=done, total=total, error=err,
                          rollback_of=ctx["post"] if ctx.get("rb") else None,
-                         **({"token": target["token"]} if action == "bot-prefix-claim" else {}))
+                         **({"token": target["token"]} if action == "bot-prefix-claim" else {}), **batch)
             self.log_post(f"admin: {action} — {line}, asked by {code(req.get('origin'), 40)}, pressed by @{by}, "
                           f"fingerprint `{fp[:16]}`")
             if action == "bot-create" and (req or {}).get("via") == "command" and result in ("done", "partial"):

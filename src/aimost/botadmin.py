@@ -690,14 +690,20 @@ def _unit_ctl(action: str, unit: str) -> None:
 def _local_half(conn: Connection, old: str, new: str, ol: str, nl: str) -> Tuple[List[Tuple[str, str]], List[str]]:
     """Stop the units that are active, move the state, start exactly those again — also when a step fails.
     Returns the items and the warnings (a unit that did not start)."""
+    return _with_units(lambda: rename_local(conn, old, new, True, ol, nl), [])
+
+
+def _with_units(work: Callable[[], object], default: object):
+    """Run ``work`` with the active units stopped once and started again after it, also when it fails. → (its result,
+    the warnings — a unit that did not start)."""
     active = [u for u in UNITS if _unit_active(u)]
     warn: List[str] = []
-    items: List[Tuple[str, str]] = []
+    items = default
     try:
         try:
             for u in active:
                 _unit_ctl("stop", u)
-            items = rename_local(conn, old, new, True, ol, nl)
+            items = work()
         finally:
             for u in active:
                 try:
@@ -944,3 +950,358 @@ def rename(conn: Connection, api: Optional[Api], old: str, new: str, shared: boo
             raise Refused(3, f"the chat did not rename @{ol} to @{nl} (read back: not done) — nothing local moved")
         head = f"{old} → {new}: @{ol} is now @{nl}, same id; local half"
     return finish(head, True)
+
+
+# ── the prefix rename: ``aimost bot rename --all <old prefix> <new prefix>`` ─────────────────────────────────────────────
+def _batch_path(old: str) -> Path:
+    return paths.state_dir() / "rename" / f"prefix-{old}.json"
+
+
+def _batch_record(old: str, new: str) -> Optional[dict]:
+    """The unfinished batch ``old`` → ``new`` (pairs with bot ids, the owner), if any."""
+    try:
+        r = json.loads(_batch_path(old).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return r if isinstance(r, dict) and r.get("new") == new and isinstance(r.get("pairs"), list) else None
+
+
+def _write_batch_record(conn: Connection, old: str, new: str, owner: str, owner_id: str, gone: bool, pairs: List[dict]) -> None:
+    p = _batch_path(old)
+    paths.private_dir(p.parent)
+    _atomic_text(p, json.dumps({"old": old, "new": new, "connection": conn["NAME"], "owner": owner, "owner_id": owner_id,
+                                "owner_gone": gone, "pairs": pairs, "at": int(time.time())}))
+
+
+def _drop_batch_record(old: str) -> None:
+    try:
+        _batch_path(old).unlink()
+        _batch_path(old).parent.rmdir()
+    except OSError:
+        pass
+
+
+def _login_answers(conn: Connection, token: str, login: str) -> bool:
+    """Does the chat know this login? Read with the role's own token (any user may read a user by login)."""
+    from . import mattermost
+    try:
+        mattermost.api(conn, "GET", f"/users/username/{login}", token=token)
+        return True
+    except HTTPError as e:
+        if e.code == 404:
+            return False
+        raise
+
+
+def _batch_owner(conn: Connection, api: Optional[Api], new: str) -> Tuple[str, str, bool]:
+    """``(login, id, login changed)`` of the person whose bots move: ``OWNER`` of the connection while it answers on the
+    server, else the person ``new`` names (the login changed). Without a token to read with: ``OWNER``, no id."""
+    owner = conn.get("OWNER", "")
+    if api is None:
+        if not owner:
+            raise Refused(2, f"connection {conn['NAME']} has no OWNER — cannot tell whose bots these are")
+        return owner, "", False
+    u = _get(api, f"/users/username/{owner}") if owner else None
+    if u and not u.get("is_bot"):
+        return owner, u["id"], False
+    n = _get(api, f"/users/username/{new}")
+    if n and not n.get("is_bot"):
+        return new, n["id"], True
+    raise Refused(2, f"neither OWNER {owner or '(unset)'} nor @{new} is a person on the server — cannot tell whose bots "
+                     "these are")
+
+
+def _longer_prefixes(conn: Connection, old: str, owner_login: str) -> List[str]:
+    """Prefixes longer than ``old`` that the owner also holds, as far as this side knows: their login and the
+    ``BOT_OWNERS`` prefixes that belong to them."""
+    found = {owner_login, conn.get("OWNER", "")}
+    for x in str(conn.get("BOT_OWNERS", "")).replace(" ", "").split(","):
+        p, _, login = x.partition(":")
+        if p and login in (owner_login, conn.get("OWNER", "")):
+            found.add(p)
+    return sorted(x for x in found if x and x.startswith(old + "-"))
+
+
+def _read_batch(conn: Connection, api: Api, old: str, new: str, owner_id: str, owner_login: str):
+    """``(pairs, stay, under_new)`` from ``GET /bots?include_deleted=true`` page by page: every bot of the owner, enabled or
+    disabled, named ``<old>-…``, but not under a longer held prefix; ``stay`` — why a bot under ``<old>-`` is left;
+    ``under_new`` — the bots already under ``<new>-``."""
+    bots: List[dict] = []
+    page = 0
+    while True:
+        chunk = api("GET", f"/bots?include_deleted=true&page={page}&per_page=200") or []
+        bots += [b for b in chunk if isinstance(b, dict)]
+        if len(chunk) < 200:
+            break
+        page += 1
+    longer = _longer_prefixes(conn, old, owner_login)
+    pairs, stay, under_new = [], [], []
+    for b in sorted(bots, key=lambda b: b.get("username") or ""):
+        login = b.get("username") or ""
+        if login.startswith(new + "-"):
+            under_new.append(b)
+        if not login.startswith(old + "-"):
+            continue
+        if b.get("owner_id") != owner_id:
+            stay.append(f"@{login} — not @{owner_login}'s")
+        elif any(login.startswith(x + "-") for x in longer):
+            stay.append(f"@{login} — under a longer prefix the owner also holds")
+        else:
+            pairs.append({"id": b.get("user_id") or "", "old": login, "new": new + login[len(old):],
+                          "disabled": bool(b.get("delete_at")), "display": b.get("display_name")})
+    return pairs, stay, under_new
+
+
+def _role_here(conn: Connection, role: str) -> bool:
+    return token_path(conn, role).exists() or _sessions_has(conn, role) or any(p for _, p in local_state(conn, role))
+
+
+def _mark(p: dict) -> str:
+    return " (disabled — stays disabled)" if p.get("disabled") else ""
+
+
+def _prefix_env(text: str, old: str, new: str, logins: Dict[str, str], gone: bool) -> Tuple[str, List[Tuple[str, bool]]]:
+    """The connection file with the batch's logins in ``BOT_SERVICE``, the ``<old>:`` entries of ``BOT_OWNERS`` (and their
+    login when the owner's login changed) and ``OWNER`` (only when it no longer answers) rewritten in place."""
+    out: List[str] = []
+    hit = {"BOT_SERVICE": False, "BOT_OWNERS": False, "OWNER": False}
+    for line in text.splitlines(keepends=True):
+        body = line.rstrip("\r\n")
+        k, eq, v = body.partition("=")
+        key = k.strip()
+        if not eq or key not in hit:
+            out.append(line)
+            continue
+        if key == "OWNER":
+            if v.strip() == old and gone:
+                out.append(k + "=" + v.replace(old, new, 1) + line[len(body):])
+                hit[key] = True
+            else:
+                out.append(line)
+            continue
+        pieces = []
+        for piece in v.split(","):
+            core = piece.strip()
+            if key == "BOT_SERVICE" and core in logins:
+                piece = piece.replace(core, logins[core], 1)
+                hit[key] = True
+            elif key == "BOT_OWNERS":
+                pre, colon, login = core.partition(":")
+                if colon and pre == old:
+                    piece = piece.replace(core, new + ":" + (new if gone and login == old else login), 1)
+                    hit[key] = True
+            pieces.append(piece)
+        out.append(k + "=" + ",".join(pieces) + line[len(body):])
+    return "".join(out), list(hit.items())
+
+
+def _batch_local(conn: Connection, old: str, new: str, pairs: List[dict], gone: bool, apply: bool):
+    """The one local half of a batch (status spec): for each role named with its prefix the local half of a single rename,
+    then the connection's logins, once. → ``(lines, changing roles, staying roles)``; without ``apply`` nothing is
+    written. Called with the units stopped once (``_with_units``)."""
+    changing = [(p["old"], p["new"]) for p in pairs if _role_here(conn, p["old"])]
+    staying = [(p["old"][len(old) + 1:], p) for p in pairs
+               if p["old"][len(old) + 1:] and (p["old"], p["new"]) not in changing
+               and _role_here(conn, p["old"][len(old) + 1:])]
+    lines: List[str] = []
+    for ro, rn in changing:
+        lines.append(f"role {ro} → {rn} (named with its prefix):")
+        lines += ["  " + x for x in _render_items(rename_local(conn, ro, rn, apply, ro, rn))]
+    for role, p in staying:
+        lines.append(f"role {role} (@{p['old']} → @{p['new']}): name unchanged — nothing to restart, nothing to move")
+    f = _conn_file(conn)
+    try:
+        src = f.read_text(encoding="utf-8")
+    except OSError:
+        src = ""
+    out, hit = _prefix_env(src, old, new, {p["old"]: p["new"] for p in pairs}, gone)
+    for key, h in hit:
+        lines.append(f"connection file {key}: " + (("moved" if apply else "will change") if h else "not there"))
+    if apply and out != src:
+        _atomic_text(f, out)
+    return lines, changing, staying
+
+
+def _batch_residue(conn: Connection, changing) -> List[str]:
+    out: List[str] = []
+    for ro, rn in changing:
+        for r in rename_residue(conn, ro, rn, ro, rn, True, "", ""):
+            if r not in out and not any(w in r for w in ("directory shows", "edge's settings", "description")):
+                out.append(r)
+    out.append("the bots' descriptions — if one names a role by the old prefix, rewrite it")
+    out.append("the edge's settings that name an old login (EDGE_CHANNEL_OWNERS, EDGE_ADMIN_REQUESTER) — for the edge's admin")
+    out.append("`aimost agents publish` — the directory shows the new logins from its next publication")
+    return out
+
+
+def _local_pairs(conn: Connection, old: str, new: str, rec: Optional[dict]):
+    """For ``--local``: the batch's pairs as this machine can prove them — every role's own token must answer a login under
+    ``<new>-``; one that still answers ``<old>-…`` refuses. → ``(pairs, a token to read with, notes)``."""
+    pairs = {p["old"]: dict(p) for p in (rec or {}).get("pairs", [])}
+    d = paths.config_dir() / "bots" / conn["NAME"]
+    tok_any, notes = None, []
+    longer = _longer_prefixes(conn, old, conn.get("OWNER", ""))
+    for f in sorted(d.iterdir()) if d.is_dir() else []:
+        if not f.is_file() or not f.read_text().strip():
+            continue
+        tok = f.read_text().strip()
+        try:
+            me = _me(conn, tok)
+        except HTTPError as e:
+            if e.code == 401:
+                notes.append(f"role {f.name}: its token is revoked (a retired bot's) — not checked")
+                continue
+            raise Refused(3, f"the role's own token ({f.name}) does not answer ({e.code}) — the server half is not proven; "
+                             "the local state stays")
+        except OSError as e:
+            raise Refused(3, f"the chat cannot be asked ({type(e).__name__}) — the local state stays")
+        if me.startswith(old + "-") and not any(me.startswith(x + "-") for x in longer):
+            raise Refused(3, f"the role {f.name}'s own token still answers @{me}, not @{new}{me[len(old):]} — the server half "
+                             "is not done (wait for the press); the local state stays")
+        if me.startswith(new + "-"):
+            tok_any = tok_any or tok
+            o = old + me[len(new):]
+            pairs.setdefault(o, {"id": "", "old": o, "new": me, "disabled": False})
+    return [pairs[k] for k in sorted(pairs)], tok_any, notes
+
+
+def local_roles(conn: Connection, old: str) -> List[str]:
+    """Roles on this machine named with the prefix ``<old>-`` (a token file of that name): their names change."""
+    d = paths.config_dir() / "bots" / conn["NAME"]
+    return sorted(f.name for f in d.iterdir() if f.is_file() and f.name.startswith(old + "-")) if d.is_dir() else []
+
+
+def _live_refusal_all(changing: List[Tuple[str, str]]) -> None:
+    for ro, rn in changing:
+        _live_refusal(ro, rn)
+
+
+def rename_all(conn: Connection, api: Optional[Api], old: str, new: str, apply: bool = False, local: bool = False) -> str:
+    """The prefix rename: every bot of the owner under ``<old>-`` becomes ``<new>-<rest>`` — one operation, all or nothing
+    on validation, pair by pair on the server, then one local half (status spec). Without ``apply`` only the plan is
+    returned. ``api`` reads (and with ``apply`` writes) with the admin token; ``local`` never touches the server — the roles'
+    own tokens prove it. Raises Refused (exit codes of the single form, 7 for a ``new`` that is someone else's)."""
+    for x in (old, new):
+        if not LOGIN_RE.match(x):
+            raise Refused(2, f"bad prefix {x!r}")
+    if old == new:
+        raise Refused(2, f"the new prefix is the old one ({old}) — nothing to rename")
+    rec = _batch_record(old, new)
+    if local:
+        return _batch_local_run(conn, old, new, rec, apply)
+
+    if rec and api is not None:
+        owner, oid, gone = rec["owner"], rec["owner_id"], bool(rec.get("owner_gone"))
+    else:
+        owner, oid, gone = _batch_owner(conn, api, new)
+    pairs: List[dict] = [dict(p) for p in rec["pairs"]] if rec else []
+    stay: List[str] = []
+    earlier: List[dict] = []
+    if api is not None:
+        if rec:
+            for p in pairs:
+                cur = (api("GET", f"/users/{p['id']}") or {}).get("username")
+                if cur == p["new"]:
+                    earlier.append(p)
+                elif cur != p["old"]:
+                    raise Refused(9, f"@{p['old']} answers @{cur} now, not its old or new login — renamed by hand")
+        else:
+            n = _get(api, f"/users/username/{new}")
+            if n and not n.get("is_bot") and n["id"] != oid:
+                raise Refused(7, f"@{new} is another person's login — not a prefix of @{owner}")
+            pairs, stay, under_new = _read_batch(conn, api, old, new, oid, owner)
+            for b in under_new:
+                if b.get("owner_id") != oid and not b.get("delete_at"):
+                    raise Refused(7, f"a live bot of another owner is under `{new}-`: @{b.get('username')} — "
+                                     f"not a prefix of @{owner}")
+            if not pairs:
+                if any(b.get("owner_id") == oid for b in under_new):
+                    return (f"prefix {old} → {new}: the batch is finished — @{owner} has no bot under `{old}-` "
+                            "and holds the bots under the new prefix; nothing to do")
+                raise Refused(10, f"@{owner} owns no bot named `{old}-…` — no bot to move")
+    pending = [p for p in pairs if p not in earlier]
+    bad = [p["new"] for p in pending if not _LOGIN_RULE.match(p["new"]) or p["new"] in RESERVED_LOGINS
+           or p["new"].endswith(".") or ".." in p["new"]]
+    if bad:
+        raise Refused(2, "outside the chat's username rule (1 to 64 of a-z0-9._-, no dot at an end or doubled): "
+                         + ", ".join("@" + x for x in bad))
+    if api is not None:
+        held = [(p, _taken_by(api, p["new"])) for p in pending]
+        taken = [f"@{p['new']} is already held by {h}" for p, h in held if h]
+        if taken:
+            raise Refused(9, "the batch is refused as a whole — " + "; ".join(taken))
+    changing = [(p["old"], p["new"]) for p in pairs if _role_here(conn, p["old"])]
+    if changing:
+        _live_refusal_all(changing)
+        if not rec:
+            for ro, rn in changing:
+                _collision(conn, ro, rn, True)
+    if not apply:
+        asks = conf = 0
+        for ro, _ in changing:
+            a, c = _open_counts(conn, ro)
+            asks, conf = asks + a, conf + c
+        out = [f"plan: prefix `{old}` → `{new}` of @{owner} — {len(pairs)} bot(s); nothing is written and nothing is sent",
+               "server: every bot of the batch is patched in place — same id, tokens, posts, channels, owner"
+               if api is not None else "server: not asked (no token to read with)"]
+        out += [f"  @{p['old']} → @{p['new']}" + _mark(p) + (" — renamed earlier" if p in earlier else "") for p in pairs]
+        out += [f"  stays: {x}" for x in stay]
+        lines, changing, _staying = _batch_local(conn, old, new, pairs, gone, False)
+        out += ["local items:"] + ["  " + x for x in lines]
+        out.append(f"open questions: {asks}, unconsumed confirmations: {conf}" +
+                   (" — answers to them go to the old name, settle them first" if asks or conf else ""))
+        out += ["residue:"] + [f"  - {r}" for r in _batch_residue(conn, changing)]
+        out.append("run it with --apply")
+        return "\n".join(out)
+
+    heads: List[str] = []
+    if pending:
+        if not rec:
+            _write_batch_record(conn, old, new, owner, oid, gone, pairs)         # before the first write
+        for i, p in enumerate(pending):
+            body = {"username": p["new"]}
+            if p.get("display") == p["old"]:
+                body["display_name"] = p["new"]
+            try:
+                api("PUT", f"/bots/{p['id']}", body)
+            except HTTPError:
+                pass      # a 400 can have written (the server lower-cases): only the read-back decides
+            if (api("GET", f"/users/{p['id']}") or {}).get("username") != p["new"] or _get(api, f"/users/username/{p['old']}"):
+                if not rec and i == 0:
+                    _drop_batch_record(old)
+                raise Refused(3, f"the chat did not rename @{p['old']} to @{p['new']} (read back: not done) — "
+                                 f"{i + len(earlier)} of {len(pairs)} done; the batch record stays — run the same command "
+                                 "again for the rest")
+            heads.append(f"@{p['old']} → @{p['new']}{_mark(p)}: renamed, same id")
+    heads = [f"@{p['old']} → @{p['new']}{_mark(p)}: renamed earlier (same id)" for p in earlier] + heads
+    return _batch_finish(conn, old, new, pairs, gone, f"prefix {old} → {new}: {len(pairs)} bot(s) of @{owner}", heads)
+
+
+def _batch_finish(conn: Connection, old: str, new: str, pairs: List[dict], gone: bool, head: str, heads: List[str],
+                  notes: Optional[List[str]] = None) -> str:
+    """The local half once with the units stopped once, the record removed, the text to print."""
+    res, warn = _with_units(lambda: _batch_local(conn, old, new, pairs, gone, True), ([], [], []))
+    lines, changing, _staying = res
+    _drop_batch_record(old)
+    return "\n".join([head] + ["  " + h for h in heads] + lines + ["  " + n for n in notes or []] +
+                     [f"WARNING: {w}" for w in warn] + ["residue:"] + [f"  - {r}" for r in _batch_residue(conn, changing)])
+
+
+def _batch_local_run(conn: Connection, old: str, new: str, rec: Optional[dict], apply: bool) -> str:
+    """``--local``: the local half alone, after the server half — refused while any role's own token still answers a
+    login under the old prefix or the chat cannot be asked."""
+    pairs, tok, notes = _local_pairs(conn, old, new, rec)
+    if not pairs:
+        return (f"no role of the batch is on this machine — on the owner's machine run "
+                f"`aimost bot rename --all {old} {new} --local --apply`")
+    gone = bool(rec.get("owner_gone")) if rec else bool(
+        conn.get("OWNER") == old and tok and not _login_answers(conn, tok, old))
+    changing = [(p["old"], p["new"]) for p in pairs if _role_here(conn, p["old"])]
+    if changing:
+        _live_refusal_all(changing)
+    if not apply:
+        lines, changing, _staying = _batch_local(conn, old, new, pairs, gone, False)
+        return "\n".join([f"plan: prefix `{old}` → `{new}`, the local half only; nothing is written"] +
+                         ["  " + x for x in lines + notes] + ["run it with --apply"])
+    return _batch_finish(conn, old, new, pairs, gone,
+                         f"prefix {old} → {new}: the chat answers the new logins; local half", [], notes)

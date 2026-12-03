@@ -87,7 +87,8 @@ class Chat:
             raise err(path, 404)
         if method == "GET" and p == "/bots":
             page = int((qs.get("page") or ["0"])[0])
-            out = [b for b in self.bots.values() if not b["delete_at"]]
+            # like the server: disabled bots only with include_deleted (and only for a caller that may list them)
+            out = [b for b in self.bots.values() if "include_deleted" in qs or not b["delete_at"]]
             return out[page * 200:(page + 1) * 200]
         if method == "GET" and m(rf"/bots/{I}"):
             b = self.bots.get(m(rf"/bots/{I}").group(1))

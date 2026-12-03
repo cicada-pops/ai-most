@@ -821,3 +821,284 @@ class RenameLocal(RenameBase):
         self.assertIn("wake registry entry: moved", out)
         self.assertFalse(self.record().exists())
         self.assertIn(("stop", "aimost-link.service"), self.unit_calls)
+
+
+class FakeChatAll(FakeChat):
+    """A chat for the prefix rename: two people, four bots of two owners (one disabled), a person under the same words;
+    ``GET /bots`` lists disabled bots only with ``include_deleted``; a patch can be made to fail for a bot id."""
+
+    def __init__(self):
+        super().__init__()
+        self.users = {"ann": {"id": "u-ann", "is_bot": False}, "bob": {"id": "u-bob", "is_bot": False},
+                      "ep-person": {"id": "u-ep", "is_bot": False}}
+        self.bots, self.fail_put, self.paths = {}, set(), []
+        for login, bid, owner, dis in (("ep-review", "b-r", "u-ann", 0), ("ep-deploy", "b-d", "u-ann", 0),
+                                       ("ep-old", "b-o", "u-ann", 1), ("ep-x", "b-x", "u-bob", 0)):
+            self.add(login, bid, owner, dis)
+
+    def add(self, login, bid, owner, dis=0):
+        self.users[login] = {"id": bid, "is_bot": True}
+        self.bots[bid] = {"owner_id": owner, "display_name": login, "description": f"{login} does things",
+                          "delete_at": 1 if dis else 0}
+
+    def login_of(self, bid):
+        return next(k for k, v in self.users.items() if v["id"] == bid)
+
+    def __call__(self, method, path, body=None):
+        self.paths.append((method, path))
+        if method == "GET" and path.startswith("/bots?"):
+            out = [dict(b, user_id=i, username=self.login_of(i)) for i, b in self.bots.items()
+                   if "include_deleted" in path or not b["delete_at"]]
+            page = int(path.split("page=")[1].split("&")[0]) if "page=" in path else 0
+            return out[page * 200:(page + 1) * 200]
+        if method == "PUT" and path.startswith("/bots/") and path.split("/")[2] in self.fail_put:
+            self.writes.append((method, path, body))
+            raise mm.HTTPError(path, 500, "boom", {}, io.BytesIO(b"{}"))
+        return super().__call__(method, path, body)
+
+
+class RenameAll(RenameBase):
+    """``aimost bot rename --all <old> <new>`` — the prefix rename (status spec, "The owner moves all their bots to a new
+    prefix in one operation")."""
+
+    ENV = "URL=u\nTEAM=t\nOWNER=ann\nSESSIONS=x,review,deploy\nBOT_OWNERS=ep:ann\nBOT_SERVICE=ep-deploy,ep-hook\n"
+    TOKENS = {"tok-review": "b-r", "tok-deploy": "b-d", "tok-ep-review": "b-r"}
+
+    def setUp(self):
+        super().setUp()
+        self.chat = FakeChatAll()
+        self.env_file.write_text(self.ENV)
+        botadmin.token_path(self.conn, "ext-ai").unlink()
+        ib = self.tmp / "state" / "inbox"
+        (ib / "ext-ai.jsonl").unlink()
+        for r in ("review", "deploy"):
+            botadmin.write_secret(botadmin.token_path(self.conn, r), "tok-" + r)
+            (ib / f"{r}.jsonl").write_text(f'{{"n":"{r}"}}\n')
+        self.owner_answers = True
+        for p in (mock.patch.object(botadmin, "_login_answers", lambda conn, token, login: login in self.chat.users),
+                  mock.patch.object(botadmin, "_unit_active", lambda u: False)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _me(self, conn, token):
+        if isinstance(self.me_ok, Exception):
+            raise self.me_ok
+        return self.chat.login_of(self.TOKENS[token])
+
+    def all(self, old="ep", new="pn", **kw):
+        return botadmin.rename_all(self.conn, kw.pop("api", self.chat), old, new, **kw)
+
+    def refused_all(self, code, old="ep", new="pn", **kw):
+        before, writes = self.tree(), list(self.chat.writes)
+        with self.assertRaises(botadmin.Refused) as e:
+            self.all(old, new, apply=True, **kw)
+        self.assertEqual(e.exception.code, code, str(e.exception))
+        self.assertEqual(self.tree(), before, "nothing written on disk")
+        self.assertEqual(self.chat.writes, writes, "nothing written on the server")
+        return str(e.exception)
+
+    def record(self, old="ep"):
+        return self.tmp / "state" / "rename" / f"prefix-{old}.json"
+
+    def logins(self):
+        return {i: self.chat.login_of(i) for i in ("b-r", "b-d", "b-o", "b-x")}
+
+    def test_dry_run_lists_every_pair(self):
+        before = self.tree()
+        out = self.all()
+        self.assertEqual((self.chat.writes, self.tree()), ([], before), "no file changed, no API write")
+        self.assertIn("@ep-deploy → @pn-deploy", out)
+        self.assertIn("@ep-review → @pn-review", out)
+        self.assertIn("disabled", next(x for x in out.splitlines() if "@ep-old → @pn-old" in x))
+        self.assertNotIn("@ep-x → ", out)
+        self.assertIn("@ep-x", out, "named as staying")
+        self.assertNotIn("@ep-person → ", out)
+        self.assertLess(out.index("@ep-deploy →"), out.index("@ep-old →"))
+        self.assertLess(out.index("@ep-old →"), out.index("@ep-review →"))
+        self.assertIn("name unchanged", out)
+        self.assertEqual(self.logins(), {"b-r": "ep-review", "b-d": "ep-deploy", "b-o": "ep-old", "b-x": "ep-x"})
+
+    def test_dry_run_through_the_cli_sends_nothing(self):
+        before = self.tree()
+        with mock.patch.object(cli_bot.mattermost, "api") as api, \
+                mock.patch.dict(os.environ, {"AIMOST_ADMIN_TOKEN": "adm"}):
+            api.side_effect = lambda conn, m, p, b=None, token=None: self.chat(m, p, b)
+            self.assertEqual(cli_bot.main(["rename", "--all", "ep", "pn", "--via", "probe"]), 0)
+        self.assertEqual((self.chat.writes, self.tree()), ([], before))
+
+    def test_apply_renames_the_owners_bots_only(self):
+        out = self.all(apply=True)
+        self.assertEqual(self.logins(), {"b-r": "pn-review", "b-d": "pn-deploy", "b-o": "pn-old", "b-x": "ep-x"},
+                         "a bot of another owner and a person's account are not in the batch")
+        self.assertIn("ep-person", self.chat.users)
+        self.assertEqual([w[1] for w in self.chat.writes], ["/bots/b-d", "/bots/b-o", "/bots/b-r"],
+                         "in the order of the old logins, no other write")
+        self.assertEqual(self.chat.writes[0][2], {"username": "pn-deploy", "display_name": "pn-deploy"})
+        self.assertFalse(self.record().exists())
+        self.assertIn("BOT_OWNERS=pn:ann", self.env_file.read_text())
+        self.assertIn("BOT_SERVICE=pn-deploy,ep-hook", self.env_file.read_text(), "only the batch's logins")
+        self.assertIn("OWNER=ann", self.env_file.read_text(), "ann still answers: OWNER stays")
+        self.assertIn("aimost agents publish", out)
+
+    def test_disabled_bot_included(self):
+        out = self.all(apply=True)
+        self.assertTrue(any("include_deleted=true" in p for m, p in self.chat.paths if p.startswith("/bots?")))
+        self.assertEqual(self.chat.users["pn-old"]["id"], "b-o")
+        self.assertTrue(self.chat.bots["b-o"]["delete_at"], "stays disabled")
+        self.assertNotIn("ep-old", self.chat.users)
+        self.assertFalse([w for w in self.chat.writes if "enable" in w[1]])
+        self.assertIn("disabled", next(x for x in out.splitlines() if "pn-old" in x))
+
+    def test_a_longer_held_prefix_stays(self):
+        self.chat.add("ep-core-x", "b-c", "u-ann")
+        self.env_file.write_text(self.ENV.replace("BOT_OWNERS=ep:ann", "BOT_OWNERS=ep:ann,ep-core:ann"))
+        self.conn["BOT_OWNERS"] = "ep:ann,ep-core:ann"          # what the parsed connection carries
+        self.all(apply=True)
+        self.assertEqual(self.chat.login_of("b-c"), "ep-core-x")
+
+    def test_one_taken_target_refuses_all(self):
+        self.chat.users["pn-review"] = {"id": "u-p", "is_bot": False}
+        msg = self.refused_all(9)
+        self.assertIn("pn-review", msg)
+        self.assertIn("a person", msg)
+        self.assertFalse(self.record().exists())
+        self.assertEqual(self.logins()["b-d"], "ep-deploy", "no other bot renamed either")
+
+    def test_the_dry_run_names_every_taken_target(self):
+        self.chat.users["pn-review"] = {"id": "u-p", "is_bot": False}
+        self.chat.users["pn-deploy"] = {"id": "u-q", "is_bot": False}
+        with self.assertRaises(botadmin.Refused) as e:
+            self.all()
+        self.assertEqual(e.exception.code, 9)
+        self.assertIn("pn-review", str(e.exception))
+        self.assertIn("pn-deploy", str(e.exception))
+
+    def test_an_empty_batch_and_a_bad_target(self):
+        self.assertIn("no bot", self.refused_all(10, old="zz"))
+        self.chat.add("ep-b..d", "b-bad", "u-ann")
+        self.assertIn("username rule", self.refused_all(2))
+        with self.assertRaises(botadmin.Refused) as e:
+            self.all("ep", "ep", apply=True)
+        self.assertEqual(e.exception.code, 2)
+
+    def test_resume_after_partial(self):
+        self.chat.fail_put = {"b-r"}
+        with self.assertRaises(botadmin.Refused) as e:
+            self.all(apply=True)
+        self.assertEqual(e.exception.code, 3)
+        self.assertIn("ep-review", str(e.exception))
+        self.assertTrue(self.record().is_file(), "the record stays until the last step")
+        rec = json.loads(self.record().read_text())
+        self.assertEqual([(p["id"], p["old"], p["new"]) for p in rec["pairs"]],
+                         [("b-d", "ep-deploy", "pn-deploy"), ("b-o", "ep-old", "pn-old"), ("b-r", "ep-review", "pn-review")])
+        self.assertEqual(self.logins()["b-d"], "pn-deploy")
+        self.assertNotIn("BOT_OWNERS=pn:ann", self.env_file.read_text(), "the local half waits for the last pair")
+        self.chat.fail_put, n = set(), len(self.chat.writes)
+        out = self.all(apply=True)
+        self.assertEqual([w[1] for w in self.chat.writes[n:]], ["/bots/b-r"], "no second patch of a renamed pair")
+        self.assertIn("renamed earlier", out)
+        self.assertEqual(self.logins()["b-r"], "pn-review")
+        self.assertIn("BOT_OWNERS=pn:ann", self.env_file.read_text())
+        self.assertFalse(self.record().exists())
+        n = len(self.chat.writes)
+        third = self.all(apply=True)
+        self.assertIn("finished", third)
+        self.assertEqual(len(self.chat.writes), n)
+
+    def test_login_change(self):
+        """The server renamed the person ann to anna; the connection still says ann."""
+        self.chat.users["anna"] = self.chat.users.pop("ann")
+        for bid, login in (("b-r", "ann-review"), ("b-d", "ann-deploy")):
+            self.chat.users[login] = self.chat.users.pop(self.chat.login_of(bid))
+        self.chat.users["ann-old"] = self.chat.users.pop("ep-old")
+        self.chat.users.pop("ep-person")
+        self.env_file.write_text("URL=u\nTEAM=t\nOWNER=ann\nSESSIONS=x,review,deploy\nBOT_OWNERS=ann:ann\n")
+        out = self.all("ann", "anna", apply=True)
+        self.assertEqual(self.logins(), {"b-r": "anna-review", "b-d": "anna-deploy", "b-o": "anna-old", "b-x": "ep-x"})
+        text = self.env_file.read_text()
+        self.assertIn("OWNER=anna\n", text)
+        self.assertIn("BOT_OWNERS=anna:anna", text)
+        self.assertTrue(botadmin.token_path(self.conn, "review").is_file(), "the role keeps its token file")
+        self.assertIn("name unchanged — nothing to restart", out)
+
+    def test_owner_is_not_rewritten_while_it_answers(self):
+        self.chat.users["ann-review"] = self.chat.users.pop("ep-review")
+        self.all("ann", "pn", apply=True)
+        self.assertIn("OWNER=ann\n", self.env_file.read_text())
+
+    def test_new_prefix_of_someone_else_is_refused_with_7(self):
+        self.assertEqual(self.refused_all(7, new="bob") and 7, 7)
+        self.chat.add("pn-z", "b-z", "u-bob")
+        self.assertIn("pn-z", self.refused_all(7))
+
+    def test_role_named_with_prefix(self):
+        for r in ("ep-review",):
+            botadmin.write_secret(botadmin.token_path(self.conn, r), "tok-" + r)
+            (self.tmp / "state" / "inbox" / f"{r}.jsonl").write_text('{"n":"x"}\n')
+        self.env_file.write_text(self.ENV.replace("SESSIONS=x,", "SESSIONS=x,ep-review,"))
+        stay = {k: v for k, v in self.tree().items() if "/deploy" in k or k.endswith("/deploy")}
+        self.agents = [{"name": "ep-review", "status": "idle"}]
+        self.assertIn("ep-review is live", self.refused_all(8))
+        self.agents = []
+        out = self.all(apply=True)
+        self.assertEqual(botadmin.token_path(self.conn, "pn-review").read_text(), "tok-ep-review")
+        self.assertFalse(botadmin.token_path(self.conn, "ep-review").exists())
+        self.assertTrue((self.tmp / "state" / "inbox" / "pn-review.jsonl").is_file())
+        self.assertIn("SESSIONS=x,pn-review,review,deploy", self.env_file.read_text())
+        self.assertIn("/rename pn-review", out)
+        self.assertEqual({k: v for k, v in self.tree().items() if "/deploy" in k or k.endswith("/deploy")}, stay,
+                         "a role without the prefix keeps its files")
+
+    def test_local_waits_for_every_token(self):
+        before = self.tree()
+        with self.assertRaises(botadmin.Refused) as e:
+            self.all(api=None, apply=True, local=True)        # the tokens still answer the old logins
+        self.assertEqual(e.exception.code, 3)
+        self.assertIn("still answers @ep-", str(e.exception))
+        self.chat.users["pn-deploy"] = self.chat.users.pop("ep-deploy")     # one of two done: still refused
+        with self.assertRaises(botadmin.Refused) as e:
+            self.all(api=None, apply=True, local=True)
+        self.assertIn("@ep-review", str(e.exception))
+        self.me_ok = OSError("down")
+        with self.assertRaises(botadmin.Refused) as e:
+            self.all(api=None, apply=True, local=True)
+        self.assertEqual(e.exception.code, 3)
+        self.assertEqual(self.tree(), before, "the local state never runs ahead of the server")
+        self.me_ok = True
+        self.chat.users["pn-review"] = self.chat.users.pop("ep-review")
+        self.chat.users["pn-old"] = self.chat.users.pop("ep-old")
+        out = self.all(api=None, apply=True, local=True)
+        self.assertEqual(self.chat.writes, [], "--local touches nothing on the server")
+        self.assertIn("BOT_OWNERS=pn:ann", self.env_file.read_text())
+        self.assertIn("BOT_SERVICE=pn-deploy,ep-hook", self.env_file.read_text())
+        self.assertIn("OWNER=ann\n", self.env_file.read_text())
+        self.assertIn("name unchanged", out)
+
+    def test_nothing_is_held_for_the_old_prefix(self):
+        self.all(apply=True)
+        left = [k for k in self.tree() if "prefix-ep" in k or "hold" in k or "held-prefix" in k]
+        self.assertEqual(left, [])
+        self.assertEqual(sorted(p.name for p in (self.tmp / "state").iterdir() if "ep" in p.name.split("-")[0]
+                                and p.name != "inbox"), [])
+
+    def test_cli_usage_and_exit_codes(self):
+        argv = ["--via", "probe"]
+        with mock.patch.dict(os.environ, {"AIMOST_ADMIN_TOKEN": "adm"}), \
+                mock.patch.object(cli_bot.mattermost, "api") as api:
+            api.side_effect = lambda conn, m, p, b=None, token=None: self.chat(m, p, b)
+            self.assertEqual(cli_bot.main(["rename", "--all", "ep", "pn", "--shared"] + argv), 2)
+            self.assertEqual(cli_bot.main(["rename", "--all", "ep", "pn", "--prefix", "x"] + argv), 2)
+            self.assertEqual(cli_bot.main(["rename", "--all", "ep"] + argv), 2)
+            self.assertEqual(cli_bot.main(["rename", "--all", "ep", "bob", "--apply"] + argv), 7)
+            self.assertEqual(self.chat.writes, [])
+            self.assertEqual(cli_bot.main(["rename", "--all", "ep", "pn", "--apply"] + argv), 0)
+        self.assertEqual(self.logins()["b-r"], "pn-review")
+
+    def test_a_single_rename_never_changes_a_prefix(self):
+        self.assertEqual(botadmin.rename_names(self.conn, "review", "pn-review", False, "ep"), ("ep-review", "ep-pn-review"))
+        with mock.patch.object(botadmin, "rename") as single:
+            single.return_value = "ok"
+            with mock.patch.dict(os.environ, {"AIMOST_ADMIN_TOKEN": "adm"}):
+                cli_bot.main(["rename", "review", "pn-review", "--prefix", "ep", "--via", "probe"])
+        self.assertEqual(self.chat.writes, [])
+        self.assertNotIn("rename_all", [c[0] for c in single.mock_calls])
