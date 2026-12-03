@@ -1176,11 +1176,14 @@ def _live_refusal_all(changing: List[Tuple[str, str]]) -> None:
         _live_refusal(ro, rn)
 
 
-def rename_all(conn: Connection, api: Optional[Api], old: str, new: str, apply: bool = False, local: bool = False) -> str:
+def rename_all(conn: Connection, api: Optional[Api], old: str, new: str, apply: bool = False, local: bool = False,
+               owner: Optional[Tuple[str, str]] = None) -> str:
     """The prefix rename: every bot of the owner under ``<old>-`` becomes ``<new>-<rest>`` — one operation, all or nothing
     on validation, pair by pair on the server, then one local half (status spec). Without ``apply`` only the plan is
     returned. ``api`` reads (and with ``apply`` writes) with the admin token; ``local`` never touches the server — the roles'
-    own tokens prove it. Raises Refused (exit codes of the single form, 7 for a ``new`` that is someone else's)."""
+    own tokens prove it. ``owner`` — ``(login, id)`` of the person whose bots move, when the caller knows it by id (the
+    bridge, after a login change); ``OWNER`` is then stale. Raises Refused (exit codes of the single form, 7 for a ``new``
+    that is someone else's)."""
     for x in (old, new):
         if not LOGIN_RE.match(x):
             raise Refused(2, f"bad prefix {x!r}")
@@ -1192,6 +1195,8 @@ def rename_all(conn: Connection, api: Optional[Api], old: str, new: str, apply: 
 
     if rec and api is not None:
         owner, oid, gone = rec["owner"], rec["owner_id"], bool(rec.get("owner_gone"))
+    elif owner:
+        owner, oid, gone = owner[0], owner[1], True
     else:
         owner, oid, gone = _batch_owner(conn, api, new)
     pairs: List[dict] = [dict(p) for p in rec["pairs"]] if rec else []

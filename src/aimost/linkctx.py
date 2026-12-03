@@ -47,8 +47,28 @@ class Ctx:
             self.bots[n] = t
             self.ids[n], self.handle[n] = me["id"], me.get("username") or n
         self.users: Dict[str, dict] = {}
-        self.owner = self.user_by_name(conn["OWNER"])["id"] if self.bots and conn.get("OWNER") else None
+        self.owner = self._find_owner() if self.bots and conn.get("OWNER") else None
+        self.owner_login = self.user(self.owner).get("username") or conn.get("OWNER", "") if self.owner else ""
         self._owner_ids: Dict[str, set] = {}
+
+    def _bots_owner(self) -> Optional[str]:
+        """The one id that owns the connection's bots named under ``OWNER`` (``GET /bots/{id}``; shared bots — no prefix —
+        left out), or None when they name none or several: the owner survives a login change that way."""
+        pre, found = self.c["OWNER"] + "-", set()
+        for n, uid in self.ids.items():
+            if not self.handle[n].startswith(pre):
+                continue
+            try:
+                found.add(self.api("GET", f"/bots/{uid}", who=n).get("owner_id") or "")
+            except urllib.error.HTTPError:
+                continue            # a bot this token may not read says nothing
+        found.discard("")
+        return found.pop() if len(found) == 1 else None
+
+    def _find_owner(self) -> str:
+        """The owner's id: by the bots when they agree (the login may have changed on the server, or the old one may be
+        another person's now), else by ``OWNER`` — a 404 there raises, as before."""
+        return self._bots_owner() or self.user_by_name(self.c["OWNER"])["id"]
 
     def api(self, method: str, path: str, body: object = None, who: Optional[str] = None):
         tok = self.bots[who] if who else next(iter(self.bots.values()))

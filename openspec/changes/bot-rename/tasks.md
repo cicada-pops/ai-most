@@ -58,11 +58,11 @@ Verify: `AIMOST_IT=0 python3 -m unittest tests.test_botadmin tests.test_admin te
 
 ## 5. The bridge suggests the prefix rename after a login change (red first)
 
-- [ ] Write the failing tests first: `tests/test_link.py` (PrefixSuggest: login change one card, dedup, press runs the batch, changed before press) against a fake server where the owner's id answers a new login.
-- [ ] `linkctx`: the owner id from the connection's bots named under `OWNER` (`GET /bots/{id}`, shared bots left out); `link` resolves the owner by that id instead of stopping on a 404 `OWNER`, and stops as before when no common id is found.
-- [ ] The check at start and once an hour; on a change, the dry run of the batch and one card to the owner in the direct messages with `BOT_SERVICE` (or the first bot of the batch), "✅ Rename" / "❌ Not now", no rename button when the dry run refuses.
-- [ ] The mark `<state>/prefix-suggest/<connection>.json`: one card per change, none after "Not now", none while a batch record exists, removed when the batch finishes.
-- [ ] The press: only by the owner's id; the fingerprint of the pairs and ids checked; `aimost bot rename --all <old> <new> --apply` started in a transient user unit; the result posted in the same direct messages.
+- [x] Write the failing tests first: `tests/test_link.py` (PrefixSuggest: login change one card, dedup, press runs the batch, changed before press) against a fake server where the owner's id answers a new login.
+- [x] `linkctx`: the owner id from the connection's bots named under `OWNER` (`GET /bots/{id}`, shared bots left out); `link` resolves the owner by that id instead of stopping on a 404 `OWNER`, and stops as before when no common id is found.
+- [x] The check at start and once an hour; on a change, the dry run of the batch and one card to the owner in the direct messages with `BOT_SERVICE` (or the first bot of the batch), "✅ Rename" / "❌ Not now", no rename button when the dry run refuses.
+- [x] The mark `<state>/prefix-suggest/<connection>.json`: one card per change, none after "Not now", none while a batch record exists, removed when the batch finishes.
+- [x] The press: only by the owner's id; the fingerprint of the pairs and ids checked; `aimost bot rename --all <old> <new> --apply` started in a transient user unit; the result posted in the same direct messages.
 
 Verify: `AIMOST_IT=0 python3 -m unittest tests.test_link -v` — the check must catch: a bot patched, a request posted or a local file moved before the press, a second card for the same change (restart, hourly check, after "Not now"), a card to anyone but the owner, a co-owner's press accepted, a press after the batch changed that runs, the stale `OWNER` login's words counted as the owner's, and a bridge that stops on a login change it could resolve.
 

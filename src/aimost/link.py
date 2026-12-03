@@ -54,7 +54,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from . import (activity, askstore, commands, connections, heartbeat, hours, inbox, linkctx, mattermost, paths,
-               waiting, ws, looparb)
+               prefixsuggest, waiting, ws, looparb)
 from .names import P
 
 Connection = connections.Connection
@@ -77,7 +77,8 @@ MARK_PROPS = waiting.MARK_PROPS + (P("confirm"),)
 COMMAND_SINK = "aimost:command"
 
 # ── extension points ───────────────────────────────────────────────────────────────────────────────────────────────────
-TICK_HOOKS: List[Callable[["Link"], None]] = [lambda x: waiting.tick(x.c)]    # deadlines, the pin, reminders
+TICK_HOOKS: List[Callable[["Link"], None]] = [lambda x: waiting.tick(x.c),    # deadlines, the pin, reminders
+                                              prefixsuggest.tick]             # the owner's login changed: the card
 POST_HOOKS: List[Callable[["Link", dict, str], None]] = []
 
 
@@ -326,7 +327,13 @@ class Link:
         return out
 
     def person_set(self, r: dict) -> Set[str]:
-        return set(connections.owners(self.c, r["role"])) if r["person"] == "owner" else {r["person"]}
+        return set(self.owner_logins(r["role"])) if r["person"] == "owner" else {r["person"]}
+
+    def owner_logins(self, role: str) -> List[str]:
+        """``connections.owners`` with the owner's login as the server has it now: a stale ``OWNER`` (the login changed, or
+        taken by another person) is not the owner's."""
+        now = getattr(self.ctx, "owner_login", "") or self.c.get("OWNER", "")
+        return [now if x == self.c.get("OWNER") else x for x in connections.owners(self.c, role)]
 
     def match(self, p: dict, who: str, ch: dict, rules: List[dict], top_only: bool = False) -> Optional[str]:
         """The first rule that matched for role ``who`` (the reason as a word) or None. top_only — no ``thread``."""
@@ -351,7 +358,7 @@ class Link:
                 if hit:
                     return "representative"
             if cond == "top" and not root and r["chan"] == chn and ch.get("type") != "D" and p.get("user_id") not in ours:
-                others = self.humans(m - set(connections.owners(self.c, who)))
+                others = self.humans(m - set(self.owner_logins(who)))
                 if not others or self.handle[who] in m:
                     return "channel"
             if cond == "thread" and root and not top_only:
@@ -731,8 +738,11 @@ class Link:
         if not own_bot:
             props = {k: v for k, v in props.items() if k not in MARK_PROPS}
         else:
-            if props.get(P("answers")) and (props.get(P("ask")) or {}).get("sink") == COMMAND_SINK:
+            sink = (props.get(P("ask")) or {}).get("sink") if props.get(P("answers")) else None
+            if sink == COMMAND_SINK:
                 self.on_command_answer(p, who)       # "the command is old — still needed?"
+            elif sink == prefixsuggest.SINK:
+                prefixsuggest.on_answer(self, p, who)    # the prefix rename card: the owner's press only
             else:
                 waiting.on_post(self.c, p, who)      # answers, "not relevant", snoozes, discussions
             for fn in list(POST_HOOKS):

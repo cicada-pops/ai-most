@@ -15,10 +15,12 @@ from contextlib import redirect_stderr
 from datetime import datetime
 from unittest import mock
 
+import fakechat
 from helpers import IsolatedTest
 from itenv import IT, requires_mattermost
 
-from aimost import askstore, commands, heartbeat, hours, inbox, link, linkctx, paths
+from aimost import (askstore, commands, connections, dispatch, heartbeat, hours, inbox, link, linkctx, paths,
+                    prefixsuggest, services)
 from aimost import mattermost as mm
 
 
@@ -416,6 +418,229 @@ class RefusedAlert(IsolatedTest):
 def owner_api(method, path, body=None, token=None):
     return mm.api({"NAME": "it", "URL": IT["AIMOST_IT_URL"]}, method, path, body,
                   token=token or IT["AIMOST_IT_TOKEN_OWNER"])
+
+
+class PrefixSuggest(IsolatedTest):
+    """The bridge finds the owner by the id that owns its bots and suggests the prefix rename with one card (status spec,
+    "The bridge suggests the prefix rename after the owner's login changed"). A fake server where the owner's id answers
+    a new login; the unit that runs the rename is a recorded seam — nothing real starts."""
+
+    ENV = "URL=http://srv\nTEAM=t\nOWNER=ann\nSESSIONS=review,deploy,tool\nBOT_SERVICE=ann-deploy\nCO_OWNERS=*:cathy\n"
+
+    def setUp(self):
+        super().setUp()
+        linkctx._ctx.clear()
+        self.addCleanup(linkctx._ctx.clear)
+        os.environ["AIMOST_NO_RESTART"] = "1"
+        self.addCleanup(os.environ.pop, "AIMOST_NO_RESTART", None)
+        self.chat = fakechat.Chat()
+        self.team = self.chat.team("t")
+        self.ann = self.chat.user("ann")
+        self.cathy = self.chat.user("cathy")
+        self.bot = {"review": self.chat.user("ann-review", bot=True, owner=self.ann),
+                    "deploy": self.chat.user("ann-deploy", bot=True, owner=self.ann),
+                    "tool": self.chat.user("tool", bot=True, owner=self.cathy)}       # shared: no prefix, someone else's
+        self.old = self.chat.user("ann-old", bot=True, owner=self.ann, deleted=True)
+        self.tok = {"tok-" + r: i for r, i in self.bot.items()}
+        cfg = self.tmp / "config"
+        (cfg / "connections").mkdir(parents=True)
+        (cfg / "connections" / "t.env").write_text(self.ENV)
+        (cfg / "bots" / "t").mkdir(parents=True)
+        for r in self.bot:
+            (cfg / "bots" / "t" / r).write_text("tok-" + r)
+        ib = self.tmp / "state" / "inbox"
+        ib.mkdir(parents=True)
+        (ib / "review.jsonl").write_text('{"n":1}\n')
+        self.chat.users[self.ann]["username"] = "anna"      # the server renamed the person; the connection still says ann
+        self.launched = []
+        for p in (mock.patch.object(mm, "api", self._api),
+                  mock.patch.object(dispatch, "agents_list", lambda: []),
+                  mock.patch.object(services, "served", lambda: {}),
+                  mock.patch.object(prefixsuggest, "launch", lambda unit, argv: self.launched.append((unit, argv)))):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _api(self, conn, method, path, body=None, token=None):
+        if token in self.tok:
+            self.chat.me = self.tok[token]
+        if path == "/users/me":
+            return self.chat.users[self.chat.me]
+        return self.chat(method, path, body)
+
+    def conn(self):
+        return connections.connections()["t"]
+
+    def link(self):
+        return link.Link(self.conn())
+
+    def cards(self):
+        return [p for p in self.chat.posts.values() if p["props"].get("aimost_question")]
+
+    def posted(self):
+        return [w for w in self.chat.writes if w[0] == "POST" and w[1] == "/posts"]
+
+    def local_tree(self):
+        return {str(p.relative_to(self.tmp)): p.read_bytes() for p in sorted(self.tmp.rglob("*"))
+                if p.is_file() and "state/link" not in str(p) and "prefix-suggest" not in str(p)}
+
+    def press(self, x, uid, option, card=None):
+        card = card or self.cards()[-1]
+        by = self.chat.users[uid]["username"]
+        card["props"]["aimost_answers"] = {"1": {"option": option, "by": by, "user_id": uid, "at": int(time.time() * 1000)}}
+        card["update_at"] = card["create_at"] + 5
+        x.on_post(json.loads(json.dumps(card)), card["props"]["agent"], {"since": 0, "seen": [], "got": []},
+                  {"type": "D"}, 0)
+
+    def test_login_change_one_card(self):
+        before = self.local_tree()
+        x = self.link()                       # the old code stops here: OWNER=ann does not answer as the owner
+        self.assertEqual(x.owner, self.ann, "the owner is found by the id that owns the bots, shared bots left out")
+        prefixsuggest.tick(x)
+        (card,) = self.cards()
+        self.assertEqual(self.chat.members[card["channel_id"]], {self.ann, self.bot["deploy"]},
+                         "the direct messages of the owner and the service bot")
+        self.assertEqual(card["user_id"], self.bot["deploy"])
+        m = card["message"]
+        self.assertIn("Your login changed: `ann` → `anna`", m)
+        self.assertIn("@ann-review → @anna-review", m)
+        self.assertIn("disabled", next(l for l in m.splitlines() if "@ann-old → @anna-old" in l))
+        names = [a["name"] for att in card["props"]["attachments"] for a in att.get("actions", [])]
+        self.assertEqual(names[:2], ["✅ Rename", "❌ Not now"])
+        self.assertEqual([w for w in self.chat.writes if w[0] in ("PUT", "DELETE")], [], "no bot patched, no post edited")
+        self.assertEqual(len(self.posted()), 1, "no request posted either: one card and nothing else")
+        self.assertEqual(self.local_tree(), before, "no local file moved")
+        self.assertEqual(self.launched, [], "nothing runs before the press")
+        mark = json.loads((self.tmp / "state" / "prefix-suggest" / "t.json").read_text())
+        self.assertEqual((mark["old"], mark["new"], mark["post"], mark["answer"]), ("ann", "anna", card["id"], ""))
+        self.assertEqual(sorted(p["old"] for p in mark["pairs"]), ["ann-deploy", "ann-old", "ann-review"])
+
+    def test_card_only_to_the_owner(self):
+        x = self.link()
+        prefixsuggest.tick(x)
+        direct = [w for w in self.chat.writes if w[1] == "/channels/direct"]
+        self.assertEqual([sorted(w[2]) for w in direct], [sorted([self.bot["deploy"], self.ann])])
+        self.assertNotIn(self.cathy, self.chat.members[self.cards()[0]["channel_id"]])
+
+    def test_dedup(self):
+        for _ in range(3):                                     # restarts
+            linkctx._ctx.clear()
+            prefixsuggest.tick(self.link())
+        x = self.link()
+        for t in (1000.0, 1000.0 + prefixsuggest.CHECK_S + 1, 1000.0 + 2 * prefixsuggest.CHECK_S + 2):    # hourly checks
+            prefixsuggest.tick(x, now=t)
+        self.assertEqual(len(self.cards()), 1)
+        self.press(x, self.ann, 2)                             # ❌ Not now
+        for t in (9000.0, 9000.0 + prefixsuggest.CHECK_S + 1):
+            prefixsuggest.tick(x, now=t)
+        linkctx._ctx.clear()
+        prefixsuggest.tick(self.link())
+        self.assertEqual(len(self.cards()), 1, "none after Not now")
+        self.assertEqual(self.launched, [])
+        self.chat.users[self.ann]["username"] = "annie"        # a different change: one new card
+        prefixsuggest.tick(x, now=99000.0)
+        self.assertEqual(len(self.cards()), 2)
+        self.assertIn("`ann` → `annie`", self.cards()[-1]["message"])
+
+    def test_press_runs_the_batch(self):
+        x = self.link()
+        prefixsuggest.tick(x)
+        self.press(x, self.cathy, 1)                           # a co-owner's press
+        self.assertEqual(self.launched, [], "changes nothing")
+        self.press(x, self.ann, 1)
+        (unit, argv), = self.launched
+        self.assertIn("--", argv)
+        self.assertEqual(argv[argv.index("--") + 4:],
+                         ["bot", "rename", "--all", "ann", "anna", "--apply", "--via", "t"])
+        self.assertTrue(unit.startswith("aimost-prefix-rename"))
+        self.assertEqual([w for w in self.chat.writes if w[0] == "PUT" and w[1].startswith("/bots/")], [],
+                         "the bridge itself renames nothing: the unit does")
+        said = [p for p in self.chat.posts.values() if p["root_id"] == self.cards()[0]["id"]]
+        self.assertEqual(len(said), 1, "the owner is told in the card's thread that it started")
+        self.press(x, self.ann, 1)
+        self.assertEqual(len(self.launched), 1, "a press is taken once")
+
+    def test_only_the_owners_press_counts(self):
+        x = self.link()
+        prefixsuggest.tick(x)
+        self.press(x, self.bot["tool"], 1)                     # not even a person
+        self.press(x, self.chat.user("mallory"), 1)
+        self.assertEqual(self.launched, [])
+
+    def test_changed_before_press(self):
+        x = self.link()
+        prefixsuggest.tick(x)
+        first = self.cards()[0]
+        self.chat.user("ann-new", bot=True, owner=self.ann)    # between the card and the press
+        self.press(x, self.ann, 1)
+        self.assertEqual(self.launched, [], "refused: nothing is renamed")
+        (fresh,) = self.cards()            # the old one lost its question marks: it can no longer be pressed
+        self.assertNotEqual(fresh["id"], first["id"], "replaced by a card with the fresh dry run")
+        self.assertIn("@ann-new → @anna-new", fresh["message"])
+        self.assertIn("Replaced", first["message"], "the old card says so and carries no buttons")
+        self.assertEqual(first["props"]["attachments"], [])
+        self.press(x, self.ann, 1, card=fresh)
+        self.assertEqual(len(self.launched), 1, "the fresh card runs")
+
+    def test_a_refused_dry_run_has_no_rename_button(self):
+        self.chat.user("anna-review")                          # a target a person holds
+        x = self.link()
+        prefixsuggest.tick(x)
+        (post,) = [p for p in self.chat.posts.values() if "Your login changed" in p["message"]]
+        self.assertIn("anna-review", post["message"])
+        self.assertFalse(post["props"].get("attachments"), "no buttons")
+
+    def test_no_card_while_a_batch_record_exists_and_the_mark_goes_with_the_change(self):
+        rec = self.tmp / "state" / "rename" / "prefix-ann.json"
+        rec.parent.mkdir(parents=True)
+        rec.write_text(json.dumps({"old": "ann", "new": "anna", "pairs": []}))
+        x = self.link()
+        prefixsuggest.tick(x, now=1000.0)
+        self.assertEqual(self.cards(), [])
+        rec.unlink()
+        prefixsuggest.tick(x, now=5000.0)
+        self.assertEqual(len(self.cards()), 1)
+        mark = self.tmp / "state" / "prefix-suggest" / "t.json"
+        self.assertTrue(mark.is_file())
+        (self.tmp / "config" / "connections" / "t.env").write_text(self.ENV.replace("OWNER=ann", "OWNER=anna"))
+        linkctx._ctx.clear()
+        prefixsuggest.tick(self.link())                         # the batch finished: OWNER follows the login
+        self.assertFalse(mark.exists(), "removed when the batch finishes")
+
+    def test_the_stale_login_is_not_the_owners(self):
+        stranger = self.chat.user("ann")                       # another person takes the login the connection still names
+        x = self.link()
+        self.assertEqual(x.owner, self.ann)
+        self.assertEqual(x.role(stranger), "person", "a stale OWNER's words are not the owner's")
+        self.assertEqual(x.role(self.ann), "owner")
+        self.assertEqual(x.person_set({"person": "owner", "role": "review"}), {"anna", "cathy"})
+
+    def test_no_common_owner_stops_as_before(self):
+        self.chat.bots[self.bot["deploy"]]["owner_id"] = self.cathy        # the bots name two owners
+        self.chat.users[self.ann]["username"] = "someone-else"
+        c = self.conn()
+        with self.assertRaises(SystemExit) as e:
+            link.Link(c)
+        self.assertIn("OWNER=ann", str(e.exception))
+
+    def test_the_hook_runs_in_the_pass(self):
+        x = self.link()
+        self.assertIn(prefixsuggest.tick, link.TICK_HOOKS)
+        with redirect_stderr(io.StringIO()):
+            x.once()                                           # the fake has no channel list: the passes fail, the hook runs
+        self.assertEqual(len(self.cards()), 1)
+
+    def test_the_unit_posts_the_result_in_the_cards_thread(self):
+        x = self.link()
+        prefixsuggest.tick(x)
+        self.press(x, self.ann, 1)
+        (unit, argv), = self.launched
+        done = types.SimpleNamespace(returncode=0, stdout="prefix ann → anna: 3 bot(s)\nresidue:\n", stderr="")
+        with mock.patch.object(prefixsuggest.subprocess, "run", return_value=done):
+            self.assertEqual(prefixsuggest.main(argv[argv.index("-m") + 2:]), 0)
+        last = max(self.chat.posts.values(), key=lambda p: p["create_at"])
+        self.assertEqual(last["root_id"], self.cards()[0]["id"])
+        self.assertIn("finished", last["message"])
+        self.assertIn("3 bot(s)", last["message"])
 
 
 @requires_mattermost
