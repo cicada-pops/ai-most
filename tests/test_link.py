@@ -19,9 +19,10 @@ import fakechat
 from helpers import IsolatedTest
 from itenv import IT, requires_mattermost
 
-from aimost import (askstore, commands, connections, dispatch, heartbeat, hours, inbox, link, linkctx, paths,
+from aimost import (askstore, cli_bot, commands, connections, dispatch, heartbeat, hours, inbox, link, linkctx, paths,
                     prefixsuggest, services)
 from aimost import mattermost as mm
+from aimost_admin import request
 
 
 # ── offline: routes and the rules a pass applies ───────────────────────────────────────────────────────────────────────
@@ -690,6 +691,24 @@ class PrefixSuggestBotToken(PrefixWorld):
         self.assertIn("@ann-deploy → @anna-deploy", card["message"])
         self.assertNotIn("@tool", card["message"], "a shared bot is not in it")
         self.assertIn("listed by the edge", card["message"])
+
+    def test_the_unit_of_the_button_can_run_with_a_roles_bot_only(self):
+        """No admin token and no admin-role bot: the command the press launches checks `--owner-id` with a role's bot
+        (`GET /users/{id}` answers a bot token, design Q13) and sends the one request."""
+        x = self.link()
+        prefixsuggest.tick(x)
+        self.press(x, self.ann, 1)
+        (unit, argv), = self.launched
+        inner = argv[argv.index("-m", argv.index("--")) + 2:]          # after `python -m aimost`
+        sent = []
+        err = io.StringIO()
+        with mock.patch.object(request, "send", lambda conn, req, **kw: sent.append(req) or "edge: dry run ready"), \
+                mock.patch("sys.stdout"), mock.patch("sys.stderr", err):
+            rc = cli_bot.main(inner[1:])
+        self.assertEqual((rc, err.getvalue()), (0, ""))
+        self.assertEqual(len(sent), 1)
+        self.assertEqual((sent[0]["action"], sent[0]["target"]),
+                         ("bot-prefix-rename", {"owner": "anna", "prefix": "ann", "new_prefix": "anna"}))
 
     def test_the_card_is_computed_the_way_the_unit_runs(self):
         """The unit keeps no AIMOST_ADMIN_TOKEN (``launch`` drops secrets): a token only in the bridge's environment does

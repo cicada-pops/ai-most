@@ -412,7 +412,9 @@ def _rename_all(conn, old: str, new: str, apply: bool, local: bool, admin, api_w
             return _err(f"bad prefix {x!r}", 2)
     if old == new:
         return _err(f"the new prefix is the old one ({old}) — nothing to rename", 2)
-    tok = connections.bot(conn, conn.get("ADMIN_BOT") or "admin")
+    # the admin role's bot, else any bot of this machine: `GET /users/{id}` answers every bot token (design Q13), and the
+    # prefix card of the bridge offers its button on a machine whose roles are the only bots it has
+    tok = connections.bot(conn, conn.get("ADMIN_BOT") or "admin") or next(iter(connections.bots(conn).values()), None)
     api = (lambda m, p, b=None: mattermost.api(conn, m, p, b, token=tok)) if tok else None
     by_id = botadmin.owner_by_id(conn, api, owner_id, new) if owner_id else None
     if not apply:

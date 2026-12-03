@@ -152,6 +152,7 @@ Dedup: the bridge keeps `<state>/prefix-suggest/<connection>.json` (`old`, `new`
 The press counts only by the owner's id — co-owners and confirmers of the connection do not count.
 The press runs the batch through the same path as the owner typing `aimost bot rename --all <old> <new> --apply`, in a transient user unit (`systemd-run --user`), because that path stops the bridge's own unit: with an admin token the run renames the pairs and moves the local state; without one it sends the one `bot-prefix-rename` request, whose card and ✅ at the edge are the same confirmation as from the CLI, and the result in the direct messages names `aimost bot rename --all <old> <new> --local --apply` for after that press.
 The command carries `--owner-id <id>` of the owner the card found by id, because `OWNER` may be stale after a login change: the server must answer that id with a person who is `OWNER` or holds `<new>`, else the run is refused with 2 and nothing is written.
+The check reads `GET /users/{id}` with the admin token, else the admin role's bot, else any bot of this machine (Q13: every bot token answers it), so a machine with only role bots runs the press's command too.
 The card's fingerprint binds the pairs and ids: a press after the batch changed is refused, and the card is replaced by one with the fresh dry run.
 Nothing is renamed and nothing local moves until the press.
 The mark is removed when the batch finishes.
