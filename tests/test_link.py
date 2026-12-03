@@ -671,6 +671,36 @@ class PrefixSuggestBotToken(PrefixWorld):
 
     ADMIN = False
 
+    def setUp(self):
+        super().setUp()
+        self.admin_bot = self.chat.user("ann-admin", bot=True, owner=self.ann)       # the admin role's bot: it sends the request
+        self.tok["tok-admin"] = self.admin_bot
+        (self.tmp / "config" / "bots" / "t" / "admin").write_text("tok-admin")
+
+    def test_without_an_admin_token_and_an_admin_role_bot_the_card_has_no_button(self):
+        """The press would run a command that cannot send its request (`request.send` needs the admin role's bot, exit 2):
+        the card says what is missing and offers no button — and the real `request.send` agrees with it."""
+        (self.tmp / "config" / "bots" / "t" / "admin").unlink()
+        x = self.link()
+        prefixsuggest.tick(x)
+        self.assertEqual(self.cards(), [], "no card with buttons")
+        (card,) = [q for q in self.chat.posts.values() if "Your login changed" in q["message"]]
+        self.assertEqual(card["props"].get("attachments", []), [])
+        self.assertIn("neither an admin token nor a bot of the admin role", card["message"])
+        with self.assertRaises(request.RequestError) as e:                  # the command of the button: no way to send
+            request.send(self.conn(), request.bot_request(self.conn(), "", self.ann, "", (), False, origin=self.ann,
+                                                           prefix_rename=("ann", "anna")))
+        self.assertIn("no bot of the admin role", str(e.exception))
+        prefixsuggest.tick(x, now=1000.0 + prefixsuggest.CHECK_S + 1)
+        self.assertEqual(len(self.chat.posts), 1, "the hourly check does not post it again while the mark stands")
+
+    def test_the_admin_role_bot_alone_gives_the_card_its_button(self):
+        x = self.link()
+        prefixsuggest.tick(x)
+        (card,) = self.cards()
+        self.assertEqual([a["name"] for att in card["props"]["attachments"] for a in att.get("actions", [])][:2],
+                         ["✅ Rename", "❌ Not now"])
+
     def test_the_stale_login_is_not_the_owners(self):
         stranger = self.chat.user("ann")                       # another person takes the login the connection still names
         x = self.link()

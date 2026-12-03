@@ -110,7 +110,7 @@ An account made after the bots cannot have made them: then the owner is the one 
 Where `OWNER` answers nobody, that one id is the owner; where a `create_at` is not read, the rule is left out.
 The login changed when `GET /users/{owner id}` answers a login other than `OWNER` — `OWNER` answering 404 or naming another person's id included.
 When it changed, the bridge SHALL resolve the owner by that id, count only that id's words as the owner's, and serve as usual instead of stopping; when neither a memory nor the admin token names the owner it SHALL stop as before, naming `OWNER`.
-It SHALL then post one card, to the owner alone, in the direct messages between the owner and the connection's service bot (`BOT_SERVICE`), or the first bot of the batch by login order when there is none: "Your login changed: `<old>` → `<new>`", the dry run of `aimost bot rename --all <old> <new>` (every pair, a disabled bot's pair marked "disabled", the bots that stay and why, every taken target with its holder, the roles whose names change), what stays, the command it stands for, and the buttons "✅ Rename" and "❌ Not now"; when the dry run refuses, the card SHALL say why and carry no rename button.
+It SHALL then post one card, to the owner alone, in the direct messages between the owner and the connection's service bot (`BOT_SERVICE`), or the first bot of the batch by login order when there is none: "Your login changed: `<old>` → `<new>`", the dry run of `aimost bot rename --all <old> <new>` (every pair, a disabled bot's pair marked "disabled", the bots that stay and why, every taken target with its holder, the roles whose names change), what stays, the command it stands for, and the buttons "✅ Rename" and "❌ Not now"; when the dry run refuses, the card SHALL say why and carry no rename button; the dry run refuses also on a machine with neither an admin token nor the admin role's bot (`ADMIN_BOT`, else `admin`), because the press's command could only stop at exit 2, and the card then names what is missing.
 The card SHALL be posted once per change: a mark `<state>/prefix-suggest/<connection>.json` (`old`, `new`, the pairs with ids, the post id, the answer) keeps a restart and the hourly check from posting it again, "❌ Not now" ends the suggestion for that change, a new card comes only for a different `<new>`, none comes while a batch record of `<old>` exists, and the mark SHALL be removed when the batch finishes.
 Nothing SHALL be renamed and nothing local SHALL move until the press; the press SHALL count only by the owner's id, not by co-owners or confirmers.
 The press SHALL run the batch by the same path as `aimost bot rename --all <old> <new> --apply`, in a transient user unit so that it outlives the stop of the bridge's own unit: with an admin token it renames and moves the local state; without one it sends the one `bot-prefix-rename` request whose ✅ at the edge is the confirmation, and the result names `aimost bot rename --all <old> <new> --local --apply`.
@@ -130,6 +130,11 @@ Test: `tests/test_link.py` (PrefixSuggestOwnerOfBots.test_an_earlier_admins_bots
 - **WHEN** the owner made the bots with their own admin token, the login changed `ann` → `anna`, a stranger took `ann` afterwards and there is no memory
 - **THEN** the bridge stops naming `OWNER` and remembers nobody, because the stranger was made after the bots and the admin token's holder is no candidate
 Test: `tests/test_link.py` (PrefixSuggestOwnerOfBots.test_a_person_made_after_the_bots_cannot_be_their_owner) — NEW
+
+#### Scenario: no way to send the request
+- **WHEN** the machine holds only the roles' bots, neither an admin token nor the admin role's bot, and the login changed
+- **THEN** the card says "neither an admin token nor a bot of the admin role" and carries no button, and the hourly check does not post it again while the cause stands
+Test: `tests/test_link.py` (PrefixSuggestBotToken.test_without_an_admin_token_and_an_admin_role_bot_the_card_has_no_button) — NEW
 
 #### Scenario: no repeat
 - **WHEN** the bridge restarts twice and the hourly check runs three times with the same change, and the owner then presses "❌ Not now"

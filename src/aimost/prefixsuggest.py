@@ -111,6 +111,12 @@ def dry_run(link, old: str, new: str) -> Tuple[str, List[dict], str]:
     this machine's roles and the edge reads the batch at the press."""
     conn, login = link.c, link.ctx.owner_login
     tok = botadmin.admin_token_file(conn)      # the unit's way: its environment carries no AIMOST_ADMIN_TOKEN (``launch``)
+    if not tok and not connections.bot(conn, conn.get("ADMIN_BOT") or "admin"):
+        # the press's command sends the one request through the admin role's bot (the edge takes it from that bot only):
+        # without it the button would lead to exit 2, so the card offers none and says what is missing
+        return "", [], (f"this machine holds neither an admin token nor a bot of the admin role "
+                        f"(`{conn.get('ADMIN_BOT') or 'admin'}`) — the press could not send the request; give it one, or "
+                        f"run `aimost bot rename --all {old} {new} --apply` where the admin token is")
     role = _poster_role(link, [])
 
     def api(method: str, path: str, body: object = None):
