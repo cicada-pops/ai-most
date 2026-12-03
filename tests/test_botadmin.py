@@ -965,6 +965,15 @@ class RenameLocal(RenameBase):
         self.assertFalse(self.record().exists())
         self.assertIn(("stop", "aimost-link.service"), self.unit_calls)
 
+    def test_a_crash_after_the_token_file_moved_resumes_with_local_apply(self):
+        """The record stands, the token file already carries the new name and the server renamed: `--local --apply` resumes."""
+        self.chat.users["ann-ai-delegate"] = self.chat.users.pop("ann-ext-ai")
+        botadmin._write_record(self.conn, "ext-ai", "ai-delegate", "x")
+        botadmin.token_path(self.conn, "ext-ai").rename(botadmin.token_path(self.conn, "ai-delegate"))
+        self.rename(apply=True, local=True)
+        self.assertFalse(botadmin._record_path("ext-ai").exists())
+        self.assertTrue((self.tmp / "state" / "inbox" / "ai-delegate.jsonl").exists())
+
 
 class FakeChatAll(FakeChat):
     """A chat for the prefix rename: two people, four bots of two owners (one disabled), a person under the same words;
