@@ -140,7 +140,8 @@ The probe of group 0 saw it on a server (Q11): `PUT /bots/{id}` of a disabled bo
 
 Where: in the bridge (`aimost link`), at its start and then once an hour per connection.
 The check: the owner id is the person `OWNER` names, remembered by id in `<state>/link/<connection>.owner.json` (the login and the id it answered) the first time it answers as a person; a later start whose `OWNER` is the remembered login takes that id, `GET /users/{owner id}` answers the person's current login, and the login changed when it differs from `OWNER` — `OWNER` answering 404 or another person's id both count.
-Without a memory (a bridge started after the login change) the owner is read from the bots, `GET /bots/{id}` with the admin token of this machine, and only when `OWNER` does not answer as a person; bots made with another account's admin token are owned by that account, so while `OWNER` answers it wins.
+Without a memory (a bridge started after the login change) the owner is read from the bots, `GET /bots/{id}` with the admin token of this machine: the one id that owns the bots named under `OWNER` wins over the person `OWNER` answers as now, because another person may hold the stale login.
+Bots made with the admin token's own holder's account are owned by the holder, which says nothing about whose prefix they carry, so the holder is no candidate; when nothing else is left, `OWNER` answers as before, or the bridge stops naming it.
 A bridge with neither a memory nor an admin token cannot tell, and stops as today (Q13: a bot's token reads nothing about ownership).
 Today the bridge stops at start when `OWNER` answers 404 ("renamed?", `link.py`); with this change it resolves the owner by that id instead, counts only that id's words as the owner's (never the stale login, which another person may take), and serves as usual while the suggestion waits.
 When the bots name no common owner id, the bridge stops as today.

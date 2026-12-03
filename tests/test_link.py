@@ -739,6 +739,26 @@ class PrefixSuggestOwnerOfBots(PrefixWorld):
     def test_the_bots_owner_is_read_with_the_admin_token_when_owner_answers_nobody(self):
         self.assertEqual(self.link().owner, self.ann)          # `ann` is a 404 on the server: the bots name anna's id
 
+    def test_the_admin_tokens_holder_is_no_candidate_for_the_owner(self):
+        """Bots made with another account's admin token belong to that account: no memory, the login unanswered —
+        the bridge stops naming OWNER instead of making the holder the owner and offering "ann -> root"."""
+        for b in (self.bot["review"], self.bot["deploy"]):
+            self.chat.bots[b]["owner_id"] = self.root
+        with self.assertRaises(SystemExit) as e:
+            self.link()
+        self.assertIn("OWNER=ann", str(e.exception))
+        self.assertEqual(self.cards(), [])
+        self.assertFalse((self.tmp / "state" / "link" / "t.owner.json").exists(), "nothing remembered")
+
+    def test_a_stranger_holding_the_stale_login_is_not_the_owner(self):
+        """No memory, the bots name one common owner other than the holder: that owner wins over the person the stale
+        login answers as now (design D18)."""
+        stranger = self.chat.user("ann")
+        x = self.link()
+        self.assertEqual(x.owner, self.ann)
+        self.assertEqual(x.role(stranger), "person")
+        self.assertEqual(json.loads((self.tmp / "state" / "link" / "t.owner.json").read_text())["id"], self.ann)
+
 
 @requires_mattermost
 class Real(IsolatedTest):

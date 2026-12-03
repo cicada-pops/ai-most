@@ -65,7 +65,9 @@ class Ctx:
     def _bots_owner(self) -> Optional[str]:
         """The one id that owns the connection's bots named under ``OWNER`` as the admin token of this machine reads them
         (``GET /bots/{id}``; shared bots — no prefix — left out), or None: no admin token, or the bots name none or
-        several. A bot's own token reads no bot record (design Q13), so only the admin token can say."""
+        several. The admin token's own holder is no candidate: bots made with it by the person who typed ``aimost bot
+        add`` belong to that account, which says nothing about whose prefix they carry. A bot's own token reads no bot
+        record (design Q13), so only the admin token can say."""
         from . import botadmin
         tok = botadmin.admin_token(self.c)
         if not tok:
@@ -79,13 +81,18 @@ class Ctx:
             except urllib.error.HTTPError:
                 continue
         found.discard("")
+        try:
+            found.discard(mattermost.api(self.c, "GET", "/users/me", token=tok).get("id") or "")
+        except urllib.error.HTTPError:
+            pass
         return found.pop() if len(found) == 1 else None
 
     def _find_owner(self) -> str:
         """The owner's id. The id remembered for this ``OWNER`` login wins — the login may have changed on the server, or
         the old one may be another person's now; else the person ``OWNER`` names (remembered from then on); else, when
         ``OWNER`` answers as no person, the bots' owner as the admin token reads it; else ``OWNER``'s 404 raises, as
-        before."""
+        before. Without a memory the bots' owner (never the admin token's holder) wins over a person ``OWNER`` names now:
+        another person may hold the stale login."""
         login = self.c["OWNER"]
         mem = remembered_owner(self.c)
         if mem:
@@ -96,7 +103,7 @@ class Ctx:
                 if e.code != 404:
                     raise
         u = self._person_by_login(login)
-        found = u["id"] if u else (self._bots_owner() or self.user_by_name(login)["id"])
+        found = self._bots_owner() or (u["id"] if u else self.user_by_name(login)["id"])
         remember_owner(self.c, found)
         return found
 
