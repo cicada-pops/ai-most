@@ -61,6 +61,25 @@ def send(conn: dict, req: dict, channel: str = "", thread: str = "", ids: bool =
     return line, {"request": post["id"], "confirm": conf.group(1) if conf else ""}
 
 
+# The edge's refusal text of a rename dry run → the exit code the local run of the same rename gives (status spec).
+_REFUSED = re.compile(r"admin: refused — (.*)", re.S)
+_CODES = ((9, re.compile(r"is taken|refused as a whole")),
+          (7, re.compile(r"someone else's|carries no prefix|must keep the prefix|is not @\S+'s|of @\S+ is not ")),
+          (10, re.compile(r"owns no bot|is retired")),
+          (4, re.compile(r"is not a bot")))
+
+
+def refusal(out: str) -> Optional[Tuple[int, str]]:
+    """``(exit code, the reason)`` when the edge answered a request with a refusal (``send`` returns that text as a plain
+    line), else None. Codes as the local rename gives them: 9 a taken name, 7 not the asker's, 10 no bot to move, 4 a
+    person's account, else 2."""
+    m = _REFUSED.search(out or "")
+    if not m:
+        return None
+    why = m.group(1).strip()
+    return next((c for c, rx in _CODES if rx.search(why)), 2), why
+
+
 def claim(conn: dict, request_id: str) -> str:
     """``/admin claim`` from the requester's side: the response text reaches only this caller (admin spec: the held
     token of a confirmed self-create, once). Empty text — the edge did not answer."""

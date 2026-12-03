@@ -364,6 +364,29 @@ class RenameChain(Chain):
             time.sleep(0.3)
         raise AssertionError("the card never reported")
 
+    def rollback(self, card, timeout=25):
+        """As the requester does it: `/admin rollback <result post>` posts a new confirmation, pressed like any."""
+        seen = {p["id"] for p in self.log_posts() if executor.CONFIRM in (p.get("props") or {})}
+        text = mattermost.api(self.conn, "POST", "/commands/execute", {
+            "channel_id": IT["AIMOST_IT_ADMIN_CHANNEL"], "command": f"/{executor.command_name(self.conn)} rollback {card['id']}"},
+            token=IT["AIMOST_IT_ADMIN_BOT_TOKEN"]).get("text") or ""
+        self.assertIn("dry run ready", text)
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            fresh = [p for p in self.log_posts() if executor.CONFIRM in (p.get("props") or {}) and p["id"] not in seen]
+            if fresh:
+                break
+            time.sleep(0.3)
+        else:
+            raise AssertionError("no rollback confirmation post")
+        self.press(fresh[0])
+        while time.time() < deadline:
+            msg = self.as_owner("GET", f"/posts/{fresh[0]['id']}")["message"]
+            if "✅ done" in msg or "❌" in msg:
+                return msg
+            time.sleep(0.3)
+        raise AssertionError("the rollback card never reported")
+
     def whole(self, b, new):
         """The rename kept everything the bot had: the same id on the new login, the token, the membership, the
         preference, the owner, the description."""
@@ -403,11 +426,18 @@ class BotRename(RenameChain):
 
         # a taken target is refused by the dry run and nothing moves; the same pair again is a refusal, not a patch
         b2 = self.bot(f"owner-c{self.sfx}")
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            cli_bot.main(["rename", f"c{self.sfx}", f"b{self.sfx}", "--apply", "--via", "itworld"])
-        self.assertIn("refused — the name @" + new + " is taken", buf.getvalue())
+        buf, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(err):
+            rc = cli_bot.main(["rename", f"c{self.sfx}", f"b{self.sfx}", "--apply", "--via", "itworld"])
+        self.assertEqual(rc, 9, buf.getvalue() + err.getvalue())
+        self.assertIn("refused — the name @" + new + " is taken", err.getvalue())
+        self.assertNotIn("--local", buf.getvalue() + err.getvalue(), "no local step is advised after a refusal")
         self.assertEqual(self.as_owner("GET", f"/users/{b2['id']}")["username"], b2["old"])
+        done = self.confirm_post(a["old"])  # the first request's card, done
+        back = self.rollback(done)                         # the rollback press renames it back (admin spec)
+        self.assertIn("✅ done 1 of 1", back)
+        self.assertEqual(self.answers(a)["username"], a["old"], "the token answers the old login again")
+        self.assertEqual(self.as_owner("GET", f"/bots/{a['id']}")["display_name"], a["old"])
 
 
 class BotPrefixRename(RenameChain):
@@ -436,6 +466,11 @@ class BotPrefixRename(RenameChain):
         self.assertGreater(off_user["delete_at"], 0, "and left disabled")
         self.assertEqual(self.as_owner("GET", f"/channels/{self.ch}/members/{off['id']}")["user_id"], off["id"])
         self.assertEqual(self.as_owner("GET", f"/users/{other['user_id']}")["username"], f"{old}-x", "a foreign bot stays")
+        back = self.rollback(self.confirm_post(f"{old}-rev{self.sfx}"))      # the rollback press moves the batch back
+        self.assertIn("✅ done 3 of 3", back)
+        for b in (rev, dep, off):
+            self.assertEqual(self.answers(b)["username"] if b is not off else self.as_owner("GET", f"/users/{b['id']}")["username"],
+                             b["old"], "back under the old prefix")
 
 
 @requires_mattermost

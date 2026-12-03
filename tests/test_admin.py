@@ -5,6 +5,7 @@ admin token."""
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import time
@@ -1168,6 +1169,31 @@ class Requester(IsolatedTest):
                          "one request for the whole batch")
         text = "".join(c.args[0] for c in out.write.call_args_list)
         self.assertIn("aimost bot rename --all ep pn --local --apply", text)
+
+    def test_a_refusal_of_the_edge_is_an_exit_code_and_advises_no_local_step(self):
+        """Without an admin token the CLI asks the edge; the edge's refusal is the exit code of the local rename and the
+        `--local --apply` advice is not given (status spec: exit 9, 7, 10)."""
+        from aimost import cli_bot, connections, dispatch, services
+        cfg = self.tmp / "config" / "connections"
+        cfg.mkdir(parents=True)
+        (cfg / "c.env").write_text("URL=u\nTEAM=t\nOWNER=ann\nSESSIONS=x\n")
+        rows = (("the name @ann-ai-delegate is taken", 9, ["rename", "ext-ai", "ai-delegate"]),
+                ("the owner of @ann-ext-ai is not ann: not renaming someone else's bot", 7, ["rename", "ext-ai", "ai-delegate"]),
+                ("the bot @ann-ext-ai is retired: enable it first", 10, ["rename", "ext-ai", "ai-delegate"]),
+                ("the batch is refused as a whole — @pn-review is already held by a person", 9, ["rename", "--all", "ep", "pn"]),
+                ("@ann owns no bot named `ep-…` — no bot to move", 10, ["rename", "--all", "ep", "pn"]),
+                ("@ann is not ann: not moving someone else's bots", 7, ["rename", "--all", "ep", "pn"]))
+        for why, code, argv in rows:
+            line = f"admin: request {'p' * 26} in ~log; edge: admin: refused — {why}"
+            err = io.StringIO()
+            with mock.patch.object(request, "send", lambda conn, req, **kw: line), \
+                    mock.patch.object(dispatch, "agents_list", lambda: []), mock.patch.object(services, "served", lambda: {}), \
+                    mock.patch.object(connections, "bot", lambda c, n: None), \
+                    mock.patch("sys.stdout") as out, mock.patch("sys.stderr", err):
+                self.assertEqual(cli_bot.main(argv + ["--apply", "--via", "c"]), code, why)
+            said = "".join(c.args[0] for c in out.write.call_args_list) + err.getvalue()
+            self.assertNotIn("--local", said, why)
+            self.assertIn(why, said)
 
     def test_no_admin_bot_names_bot_add(self):
         # the dead end of task 3: a person whose machine has no admin-role bot is pointed at the chat command
