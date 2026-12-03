@@ -7,10 +7,12 @@ The dispatcher hands the entry's `model` and `args` and the count of unread even
 An adapter without liveness is fire-and-forget: the dispatcher relies on the session reading its inbox, and absence of liveness is a shape of a harness, not a failure.
 A fire-and-forget launch is started detached: the dispatcher starts the command and does not await it or judge its exit code — the inbox cursor is the whole proof, and no launch timeout applies to it (the short timeout and its verdict stay with black-box `cmd` entries).
 A detached launch reports only what is observable before the hand-off: the adapter pre-checks that its harness executable exists — its absence is an `adapter` wake failure of that role, named in the log — because enqueuing a transient unit whose process never starts reports success; after the hand-off the cursor verdict is the whole judge.
-The streak counts launch failures only: today a resume that started and then never read its inbox leaves the streak alone, and this change adds a new feed as new behavior — an `adapter` wake whose cursor did not move within the check window counts as an `adapter` failure of that role toward the streak.
+The streak counts launch failures, and one new cursor rule: for a harness that reports liveness today's rule holds — a resume that started and never read its inbox leaves the streak alone (only a failed launch counts); for a harness that cannot report liveness the cursor is the only evidence, so a detached `adapter` wake whose cursor did not move within the check window counts toward the streak as an `adapter` failure of that role.
 The bridge SHALL bundle an adapter for every harness it ships support for: `claude` (the session registry and transcripts of Claude Code) and `codex` (the sessions recorded by that CLI, resumed with `codex exec resume`).
 The bundled set is minimal and stays minimal: a launch a `cmd` entry can express is expressed by a `cmd` entry, and an adapter — bundled or third-party — earns its place only by the answers a `cmd` cannot give (liveness, resolution of the role's name, the adapter's own hint); a launch surface a person chooses (a tab manager, a remote shell) is that person's adapter, discovered exactly like any other — the bridge ships no surface preferences.
-The adapter resolves the role to the harness's own session only through what the bridge itself recorded, not through the harness's memory: the `codex` adapter keeps its own map of role to session under the bridge's state directory, written when it launches a session, and a resume resolves through that map alone — a session started outside the bridge has no entry in it and is no session of that name for the bridge.
+The adapter resolves the role to the harness's own session only through what the bridge itself recorded, not through the harness's memory: the `codex` adapter keeps its own map of role to session under the bridge's state directory, and a resume resolves through that map alone.
+The map has two writers: an adapter resume keeps the entry it resolved through, and a codex session joins the map when it first speaks to the bridge through its hook — the hook names the session and the role.
+A session that never spoke to the bridge has no entry in the map and is no session of that name for the bridge.
 A codex session is recorded in the directory it was started in and a resume sees it only from that directory, so a codex entry pins it in its `args` (e.g. `-C <dir>`) — a resume with no pinned directory is reported as no session of that name, not as a guess.
 When the map holds no session for the role, the role is reported the way an unlisted role is — the "nobody to wake" direct message carrying the adapter's hint as the start command — and resuming whatever the harness recorded last would wake somebody else's session.
 Nudging a live session to its inbox is not owned here: that nudge is the bridge's support for the harness whose live sessions it can see, and a role of a fire-and-forget harness is treated as closed — its events wait for its own hooks or for the closed launch.
@@ -33,13 +35,13 @@ Test: `tests/test_adapters.py` (CodexAdapter) — NEW
 Test: `tests/test_adapters.py` (FixtureAdapter) — NEW
 
 #### Scenario: no codex session behind the role's name
-- **WHEN** a `codex` role is closed and the adapter's map of role to session holds no session for that name, whatever the harness itself recorded
+- **WHEN** a `codex` role is closed and the adapter's map of role to session holds no session for that name — it was never resumed by the adapter and never spoke to the bridge through its hook — whatever the harness itself recorded
 - **THEN** the role is not woken and the owner's "nobody to wake" DM carries the adapter's hint; the harness's most recent session is never resumed in its place
 Test: `tests/test_adapters.py` (CodexAdapter) — NEW
 
 #### Scenario: a detached launch that started but never read
-- **WHEN** an `adapter` wake launched cleanly and the inbox cursor stayed put within the check window, attempt after attempt
-- **THEN** each such wake is an `adapter` failure of that role toward the streak, while a NOT-read resume of a harness that reports liveness still leaves the streak alone
+- **WHEN** a fire-and-forget adapter's wake launched cleanly and the inbox cursor stayed put within the check window, attempt after attempt
+- **THEN** each such wake is an `adapter` failure of that role toward the streak, while a NOT-read resume of a liveness harness (a `claude` resume included) still leaves the streak alone
 Test: `tests/test_dispatch.py` (WakeAlert) — NEW
 
 ### Requirement: The wake registry belongs to the bridge and is written through its CLI
