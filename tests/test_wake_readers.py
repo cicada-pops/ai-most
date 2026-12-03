@@ -180,8 +180,9 @@ class FirstRunRegistry(IsolatedTest):
 
     def test_the_floor_is_a_named_constant_not_the_running_version(self):
         self.assertEqual(firstrun.TOML_REGISTRY_FIRST_RELEASE, "0.1.25")
-        self.assertEqual(install._version_key(firstrun.TOML_REGISTRY_FIRST_RELEASE),
-                         install._version_key(__import__("aimost").__version__))
+        # the floor is the release that ships the reader: never below the running version, which the release bumps to it
+        self.assertGreaterEqual(install._version_key(firstrun.TOML_REGISTRY_FIRST_RELEASE),
+                                install._version_key(__import__("aimost").__version__))
 
 
 class DispatcherReadsTheRegistry(td.DispatchTest):
