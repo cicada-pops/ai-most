@@ -180,6 +180,9 @@ def inbox_hook(inp: dict) -> Result:
     name = role_of(sid)
     if not name:
         return PASS
+    if codex:   # the first event of a codex session that names its role joins the codex adapter's map
+        from .adapters import codex as codex_adapter
+        codex_adapter.note_session(name, sid)
     # A role (--agent), a background session or Codex labels itself "chat" on its first event if unlabelled.
     if os.environ.get("CLAUDE_CODE_AGENT") or os.environ.get("CLAUDE_CODE_SESSION_ATTENDED") == "0" or codex:
         inbox.set_mode(name, "chat", if_unset=True)

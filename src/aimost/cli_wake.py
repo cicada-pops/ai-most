@@ -8,8 +8,6 @@ elements: one occurrence, one element, never split and never shell-parsed.
 from __future__ import annotations
 
 import argparse
-import importlib.util
-import os
 import sys
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -17,41 +15,15 @@ from typing import Dict, List, Optional
 from . import paths, wake_registry as wr
 from .inbox import NAME_RE
 
-BUNDLED = {"claude": True, "codex": False}   # name -> live
-
-
 def _die(msg: str) -> int:
     print(f"aimost wake: {msg}", file=sys.stderr)
     return 2
 
 
 def resolve_adapter(name: str) -> Optional[dict]:
-    """``{"live": bool}`` for an adapter the writer can resolve, else None.
-
-    TEMPORARY (group 1b): group 2 replaces this with the real discovery (``$AIMOST_ADAPTERS_DIR`` -> user dir ->
-    bundled). Kept in this one function so the swap touches nothing else."""
-    if name in BUNDLED:
-        return {"live": BUNDLED[name]}
-    if not NAME_RE.match(name):
-        return None
-    dirs: List[Path] = []
-    if os.environ.get("AIMOST_ADAPTERS_DIR"):
-        dirs.append(Path(os.environ["AIMOST_ADAPTERS_DIR"]))
-    dirs.append(Path(os.path.expanduser("~")) / ".config" / "aimost" / "adapters")
-    for d in dirs:
-        f = d / f"{name}.py"
-        if not f.is_file():
-            continue
-        try:
-            spec = importlib.util.spec_from_file_location(f"aimost_adapter_probe_{name}", str(f))
-            if spec is None or spec.loader is None:
-                return None
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)   # type: ignore[union-attr]
-        except BaseException:   # a module that cannot import is no adapter (SystemExit included)
-            return None
-        return {"live": hasattr(mod, "live")}
-    return None
+    """``{"live": bool}`` for an adapter the discovery order resolves and loads, else None."""
+    from . import adapters
+    return adapters.resolve(name)
 
 
 def dispatch_unit_path() -> Path:

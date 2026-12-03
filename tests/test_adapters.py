@@ -1,0 +1,297 @@
+"""Harness adapters: discovery, the duck-typed interface, the bundled claude and codex adapters, the failure streak
+(spec: delivery — "A harness adapter owns the way its sessions launch")."""
+
+from __future__ import annotations
+
+import helpers  # noqa: F401
+
+import json
+import os
+import unittest
+from pathlib import Path
+from typing import Optional
+
+from fakes import SessionTest
+
+from aimost import adapters, hooks, inbox, paths
+from aimost.adapters import codex as codex_adapter
+
+SEP = "\x1f"   # the streak key: role, separator, kind
+
+FIXTURE = '''
+NAME = "fixture"
+MODEL_FLAG = "--mdl"
+context_budget = 12345          # a capability the dispatcher has never heard of
+
+def wake(name, *, model, args, flags, unread):
+    return (["fixture-launch", name, str(unread), str(model)] + list(args) + list(flags["args"]), "/tmp")
+
+def hint(name):
+    return "start " + name + " by hand"
+'''
+
+
+class AdapterTest(SessionTest):
+    def setUp(self) -> None:
+        super().setUp()
+        self.dir = self.tmp / "adapters"
+        self.dir.mkdir()
+        os.environ["AIMOST_ADAPTERS_DIR"] = str(self.dir)
+        os.environ["AIMOST_WAKE_NO_SCOPE"] = "1"
+        codex_adapter._dropped_logged = False
+
+    def adapter(self, name: str, text: str) -> None:
+        (self.dir / f"{name}.py").write_text(text)
+
+    def box(self, name: str) -> inbox.Inbox:
+        paths.private_dir(paths.inbox_dir())
+        return inbox.Inbox(name)
+
+    def streaks(self) -> dict:
+        try:
+            return json.loads((paths.inbox_dir() / "wake-failures.json").read_text())
+        except OSError:
+            return {}
+
+    def dlog(self) -> str:
+        try:
+            return (paths.inbox_dir() / "dispatch.log").read_text()
+        except OSError:
+            return ""
+
+    def plan(self, role: str, **entry) -> adapters.Plan:
+        return adapters.attempt(self.box(role), entry, 3, adapters.owner_flags())
+
+
+class FixtureAdapter(AdapterTest):
+    def test_a_fixture_from_the_adapters_dir_wakes_without_core_changes(self):
+        self.adapter("fixture", FIXTURE)
+        os.environ["AIMOST_WAKE_ARGS"] = "--x 1"
+        p = self.plan("w", adapter="fixture", model="m1", args=["-a"])
+        self.assertEqual((p.kind, p.cwd, p.live), ("launch", "/tmp", False))
+        self.assertEqual(p.argv, ["fixture-launch", "w", "3", "m1", "-a", "--x", "1"])
+        self.assertEqual(adapters.hint_of(p.module, "w"), "start w by hand")
+
+    def test_unknown_capabilities_and_a_minimal_module_are_fine(self):
+        self.adapter("bare", "def wake(name, *, model, args, flags, unread):\n    return ['x'], '/'\n")
+        p = self.plan("w", adapter="bare")
+        self.assertEqual(p.kind, "launch")
+        self.assertIn("aimost wake add w", adapters.hint_of(p.module, "w"))
+
+    def test_discovery_order_env_dir_then_user_dir_then_bundled(self):
+        self.assertEqual(adapters.load("claude").NAME, "claude")
+        user = Path(os.environ["HOME"]) / ".config" / "aimost" / "adapters"
+        user.mkdir(parents=True)
+        (user / "claude.py").write_text("NAME = 'user-claude'\n")
+        (user / "only-user.py").write_text("NAME = 'only-user'\n")
+        self.assertEqual(adapters.load("claude").NAME, "user-claude")      # the env dir has none, the user dir has: wins
+        os.environ.pop("AIMOST_ADAPTERS_DIR")
+        self.assertEqual(adapters.load("claude").NAME, "user-claude")
+        os.environ["AIMOST_ADAPTERS_DIR"] = str(self.dir)
+        self.adapter("claude", "NAME = 'env-claude'\n")
+        self.assertEqual(adapters.load("claude").NAME, "env-claude")
+        self.assertEqual(adapters.load("only-user").NAME, "only-user")
+        self.assertEqual(adapters.load("codex").NAME, "codex")
+
+    def test_the_writer_resolves_through_the_same_discovery(self):
+        from aimost import cli_wake
+        self.adapter("liv", "def live(name):\n    return 'none'\n")
+        self.adapter("plain", "NAME = 'plain'\n")
+        self.adapter("broken", "raise RuntimeError('x')\n")
+        self.assertEqual(cli_wake.resolve_adapter("liv"), {"live": True})
+        self.assertEqual(cli_wake.resolve_adapter("plain"), {"live": False})
+        self.assertEqual(cli_wake.resolve_adapter("claude"), {"live": True})
+        self.assertEqual(cli_wake.resolve_adapter("codex"), {"live": False})
+        self.assertIsNone(cli_wake.resolve_adapter("broken"))
+        self.assertIsNone(cli_wake.resolve_adapter("nosuch"))
+        self.assertIsNone(cli_wake.resolve_adapter("../evil"))
+
+
+class BrokenAdapter(AdapterTest):
+    def test_a_broken_adapter_unwakes_only_its_role(self):
+        self.adapter("fixture", FIXTURE)
+        self.adapter("badimport", "raise RuntimeError('boom\\nsecond line')\n")
+        self.adapter("badexit", "import sys\nsys.exit(3)\n")
+        self.adapter("badwake", "def wake(name, **kw):\n    raise ValueError('nope')\n")
+        self.adapter("nowake", "NAME = 'nowake'\n")
+        for a in ("badimport", "badexit", "badwake", "nowake", "missing"):
+            p = self.plan("r-" + a, adapter=a)
+            self.assertEqual(p.kind, "failed", a)
+            self.assertNotIn("\n", p.reason, a)
+            self.assertIn(a, p.reason)
+            self.assertIn("wake r-" + a, self.dlog())
+            self.assertIn("r-" + a + SEP + "adapter", self.streaks())
+        good = self.plan("good", adapter="fixture")
+        self.assertEqual(good.kind, "launch")
+        self.assertNotIn("good" + SEP + "adapter", self.streaks())
+
+    def test_failures_feed_the_streak_and_alert(self):
+        os.environ["AIMOST_WAKE_ALERT_N"] = "2"
+        self.adapter("badimport", "raise RuntimeError('boom')\n")
+        for _ in range(2):
+            self.plan("w", adapter="badimport")
+        self.assertEqual(self.streaks()["w" + SEP + "adapter"]["streak"], 2)
+        self.assertIn("ALERT wake w: 2 failures in a row (adapter)", self.dlog())
+
+
+class FakeCodex(AdapterTest):
+    def setUp(self) -> None:
+        super().setUp()
+        self.work = self.tmp / "proj"
+        self.work.mkdir()
+        exe = self.tmp / "codex-bin"
+        exe.write_text("#!/bin/sh\necho \"$*\" >> %s/codex-calls\n" % self.tmp)
+        exe.chmod(0o755)
+        os.environ["AIMOST_CODEX_BIN"] = str(exe)
+        self.exe = str(exe)
+
+    def hooked(self, role: str, sid: str) -> None:
+        """A codex session's first hook event: the session names itself and its role (``turn_id`` marks codex)."""
+        paths.private_dir(paths.inbox_dir())
+        os.environ["AIMOST_ROLE"] = role
+        try:
+            hooks.inbox_hook({"hook_event_name": "UserPromptSubmit", "session_id": sid, "turn_id": "t1"})
+        finally:
+            os.environ.pop("AIMOST_ROLE")
+
+    def entry(self, **kw) -> dict:
+        d = dict(adapter="codex", args=["-C", str(self.work)])
+        d.update(kw)
+        return d
+
+
+class CodexAdapter(FakeCodex):
+    def test_interface(self):
+        self.assertEqual((codex_adapter.NAME, codex_adapter.MODEL_FLAG), ("codex", "-m"))
+        self.assertFalse(adapters.has_live(codex_adapter))
+        self.assertTrue(adapters.has_live(adapters.load("claude")))
+
+    def test_an_unresolved_role_unwakes_with_the_hint_and_resumes_nothing(self):
+        # the harness itself recorded a session for that directory; it is not in the bridge's map, so it is nobody's
+        sess = Path(os.environ["HOME"]) / ".codex" / "sessions"
+        sess.mkdir(parents=True)
+        (sess / "rollout-1.jsonl").write_text('{"id":"stranger"}\n')
+        p = self.plan("cx", **self.entry())
+        self.assertEqual(p.kind, "nobody")
+        self.assertEqual(p.argv, [])
+        self.assertIn("aimost wake add cx", p.hint)
+        self.assertFalse((self.tmp / "codex-calls").exists())
+        self.assertNotIn("cx" + SEP + "adapter", self.streaks())      # nobody to wake is not a failure
+        self.assertNotIn("--last", " ".join(self.plan("cx", **self.entry()).argv))
+
+    def test_a_hook_named_session_resumes_and_a_silent_one_reports_no_session(self):
+        self.hooked("cx", "sess-aaa")
+        p = self.plan("cx", **self.entry(model="gpt-x"))
+        self.assertEqual(p.kind, "launch")
+        self.assertFalse(p.live)
+        self.assertEqual(p.argv[:9], [self.exe, "exec", "-C", str(self.work), "-m", "gpt-x", "resume", "sess-aaa",
+                                      p.argv[8]])
+        self.assertIn("cx", p.argv[8])
+        self.assertIn("3 new", p.argv[8])
+        self.assertEqual(p.cwd, str(self.work))
+        silent = self.plan("quiet", **self.entry())       # never hooked, never resumed
+        self.assertEqual(silent.kind, "nobody")
+        self.assertIn("no session of that name", silent.reason)
+
+    def test_the_first_session_to_speak_keeps_the_role(self):
+        self.hooked("cx", "sess-1")
+        self.hooked("cx", "sess-2")
+        self.assertEqual(codex_adapter.find("cx"), "sess-1")
+
+    def test_a_claude_session_hook_does_not_write_the_map(self):
+        paths.private_dir(paths.inbox_dir())
+        os.environ["AIMOST_ROLE"] = "cl"
+        try:
+            hooks.inbox_hook({"hook_event_name": "Stop", "session_id": "s1"})
+        finally:
+            os.environ.pop("AIMOST_ROLE")
+        self.assertIsNone(codex_adapter.find("cl"))
+
+    def test_no_pinned_directory_is_no_session(self):
+        self.hooked("cx", "sess-aaa")
+        self.assertEqual(self.plan("cx", adapter="codex", args=[]).kind, "nobody")
+        p = self.plan("cx", adapter="codex", args=["--cd=" + str(self.work)])
+        self.assertEqual(p.kind, "launch")
+
+    def test_a_missing_binary_is_a_streak_visible_adapter_failure(self):
+        os.environ["AIMOST_WAKE_ALERT_N"] = "2"
+        os.environ["AIMOST_CODEX_BIN"] = str(self.tmp / "no-such-codex")
+        self.hooked("cx", "sess-aaa")
+        for _ in range(2):
+            p = self.plan("cx", **self.entry())
+            self.assertEqual(p.kind, "failed")
+            self.assertIn("no-such-codex", p.reason)
+        self.assertEqual(self.streaks()["cx" + SEP + "adapter"]["streak"], 2)
+        self.assertIn("ALERT wake cx: 2 failures in a row (adapter)", self.dlog())
+
+    def test_owner_flags_are_not_applied_and_the_drop_is_logged_once(self):
+        os.environ["AIMOST_WAKE_ARGS"] = "--permission-mode bypassPermissions"
+        self.hooked("cx", "sess-aaa")
+        for _ in range(2):
+            p = self.plan("cx", **self.entry())
+            self.assertNotIn("bypassPermissions", " ".join(p.argv))
+        self.assertEqual(self.dlog().count("not applied"), 1)
+
+
+class StreakFeed(AdapterTest):
+    def setUp(self) -> None:
+        super().setUp()
+        os.environ["AIMOST_WAKE_ALERT_N"] = "3"
+        self.adapter("ff", "def wake(name, **kw):\n    return ['x'], '/'\n")
+
+    def test_a_fire_and_forget_wake_whose_cursor_never_moves_feeds_the_streak(self):
+        box, mod = self.box("w"), adapters.load("ff")
+        for _ in range(3):
+            self.assertTrue(adapters.feed_streak(box, mod, read=False, unread=2))
+        self.assertEqual(self.streaks()["w" + SEP + "adapter"]["streak"], 3)
+        self.assertIn("ALERT wake w: 3 failures in a row (adapter)", self.dlog())
+
+    def test_a_read_wake_ends_the_streak(self):
+        box, mod = self.box("w"), adapters.load("ff")
+        adapters.feed_streak(box, mod, read=False)
+        adapters.feed_streak(box, mod, read=True)
+        self.assertNotIn("w" + SEP + "adapter", self.streaks())
+
+    def test_a_liveness_harness_not_read_resume_never_does(self):
+        box = self.box("w")
+        for mod in (adapters.load("claude"),):
+            for _ in range(5):
+                self.assertFalse(adapters.feed_streak(box, mod, read=False))
+        self.adapter("lv", "def live(name):\n    return 'none'\ndef wake(name, **kw):\n    return ['x'], '/'\n")
+        for _ in range(5):
+            self.assertFalse(adapters.feed_streak(box, adapters.load("lv"), read=False))
+        self.assertEqual(self.streaks(), {})
+
+
+class ClaudeAdapter(AdapterTest):
+    def test_the_closed_launch_of_today(self):
+        wd = self.tmp / "work"
+        wd.mkdir()
+        sid = self.session("boss", cwd=str(wd))
+        self.fake_claude()
+        os.environ["AIMOST_WAKE_ARGS"] = "--permission-mode acceptEdits"
+        flags = adapters.owner_flags("/s.json")
+        p = adapters.attempt(self.box("boss"), {"model": "opus"}, 4, flags)      # no adapter named: claude
+        self.assertEqual(p.kind, "launch")
+        self.assertTrue(p.live)
+        self.assertEqual(p.argv[1:], ["--bg", "--permission-mode", "acceptEdits", "-n", "boss", "--settings", "/s.json",
+                                      "--resume", sid, "--model", "opus", "/inbox"])
+        self.assertEqual(p.cwd, str(wd))
+        self.assertEqual(adapters.load("claude").find("boss"), sid)
+
+    def test_no_session_is_nobody_with_the_new_hint(self):
+        self.fake_claude()
+        p = self.plan("ghost")
+        self.assertEqual(p.kind, "nobody")
+        self.assertIn("aimost wake add ghost", p.hint)
+        self.assertNotIn("wake list", p.hint)
+
+    def test_live_reads_the_agents_list(self):
+        self.fake_claude([{"name": "a", "status": "idle", "sessionId": "x"}])
+        mod = adapters.load("claude")
+        self.assertEqual(mod.live("a"), "idle")
+        self.assertEqual(mod.live("b"), "none")
+
+
+if __name__ == "__main__":
+    unittest.main()
