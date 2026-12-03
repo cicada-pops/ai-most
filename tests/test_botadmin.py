@@ -592,6 +592,31 @@ class ResumeNeedsProof(RenameBase):
         self.assertEqual((ib / "ext-ai.jsonl").read_text(), '{"n":1}\n', "no event of ghost lands in the live role's inbox")
         self.assertEqual((self.tree(), self.chat.writes), (before, []))
 
+    def test_a_purged_role_s_connection_entries_do_not_move_onto_a_live_role(self):
+        """`ghost` was purged: no file, no inbox, no SESSIONS entry — but `EXCLUDE`, `HOURS` and `THREAD_ROUTE` still name
+        it, and `ext-ai` is live. Its own token is no proof: the entries must not become the live role's."""
+        self.env_file.write_text("URL=u\nTEAM=t\nOWNER=ann\nSESSIONS=x,ext-ai,review\nEXCLUDE=ghost\n"
+                                 "HOURS=mon-fri 10-19;ghost:sat 1-2\nTHREAD_ROUTE=ghost=cmd z\n")
+        self.chat.users["ann-ext-ai"]["is_bot"] = True
+        before = self.tree()
+        with self.assertRaises(botadmin.Refused) as e:
+            self.rename("ghost", "ext-ai", apply=True)
+        self.assertEqual(e.exception.code, 10)
+        self.assertEqual((self.tree(), self.chat.writes), (before, []), "EXCLUDE, HOURS and THREAD_ROUTE are as they were")
+
+    def test_a_finished_rename_without_its_record_is_refused_not_resumed(self):
+        """The record is gone and nothing of the old role is left: the new role's token alone proves nothing, so a third
+        run is refused (10), never a silent no-op that could move a live role's entries."""
+        self.chat.users["ann-ai-delegate"] = self.chat.users.pop("ann-ext-ai")
+        self.env_file.write_text("URL=u\nTEAM=t\nOWNER=ann\nSESSIONS=x,ai-delegate,review\n")
+        botadmin.token_path(self.conn, "ext-ai").rename(botadmin.token_path(self.conn, "ai-delegate"))
+        (self.tmp / "state" / "inbox" / "ext-ai.jsonl").rename(self.tmp / "state" / "inbox" / "ai-delegate.jsonl")
+        before = self.tree()
+        with self.assertRaises(botadmin.Refused) as e:
+            self.rename(apply=True)
+        self.assertEqual(e.exception.code, 10)
+        self.assertEqual((self.tree(), self.chat.writes), (before, []))
+
     def test_resume_with_the_role_s_own_token_answering_the_new_login(self):
         self.chat.users["ann-ai-delegate"] = self.chat.users.pop("ann-ext-ai")      # the press renamed it
         out = self.rename(apply=True)
@@ -699,12 +724,12 @@ class RenameLocal(RenameBase):
         self.assertEqual(self.role_files("ext-ai"), {})
         self.assertEqual(self.at("inbox/ai-delegate.jsonl").read_text(), '{"n":"ext-ai1"}\n{"n":"ext-ai2"}\n')
         self.assertEqual(botadmin.token_path(self.conn, "ai-delegate").read_text(), "tok-ext-ai")
-        third = self.rename(apply=True)
-        self.assertNotIn("moved", third.replace("not moved", ""))
-        self.assertIn("token file: not there", third)
-        self.assertIn("inbox log: not there", third)
-        self.assertEqual(self.chat.writes, [])
-        self.assertFalse(self.record().exists())
+        before = self.tree()
+        with self.assertRaises(botadmin.Refused) as e:          # nothing of the old role and no record: not resumed
+            self.rename(apply=True)
+        self.assertEqual(e.exception.code, 10)
+        self.assertIn("is not in the chat", str(e.exception))
+        self.assertEqual((self.tree(), self.chat.writes), (before, []))
 
     def test_resume_when_the_patch_never_happened(self):
         """The record was written, then the run died before the patch: the rerun patches, it does not skip it."""

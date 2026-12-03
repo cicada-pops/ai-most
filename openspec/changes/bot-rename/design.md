@@ -38,7 +38,7 @@ It is refused when the old name was taken in the meantime, naming who holds it; 
 `aimost bot rename <old> <new> [--shared] [--prefix <p>] [--via C]` builds both logins with `botadmin.bot_name`, so the prefix rule of D2 holds by construction; `--all` (D12) is the only form that changes a prefix.
 Without `--apply` it prints the plan: the server half, each local item with "present" or "not there", the role's open questions and unconsumed confirmations by count, the residue — and writes and sends nothing, as `aimost migrate` and `bot rm --purge` do.
 With `--apply` and an admin token it does the server half itself (D1, the refusals of D2), then the local half; with `--apply` and no admin token it sends the `bot-rename` request and says to run `--local --apply` after the press.
-`--local` touches nothing on the server and proves the server half with the role's own token: `GET /users/me` with the token file of `<old>` (or, on a resumed run, of `<new>`) must answer the new login.
+`--local` touches nothing on the server and proves the server half with the role's own token: `GET /users/me` with the token file of `<old>` must answer the new login; the token file of `<new>` is no proof.
 While it answers the old login the press has not happened, and `--local` is refused; when the chat cannot be asked it is refused too — the local state never runs ahead of the server.
 
 ### D5. The local state and how each piece moves
@@ -67,7 +67,8 @@ The routes file `<connection>.routes` and `<config>/services` are hand-written f
 The order: checks; the rename record; the server half; stop the units (D8); the local half (D5); start the units; remove the record; print the residue.
 The server goes first so a refused patch leaves the machine untouched; the local half needs no server call.
 The rename record `<state>/rename/<old>.json` (`old`, `new`, connection, bot id) is written before the first write and removed after the last; while it exists, `aimost bot rename <old> <new>` resumes instead of refusing on "the old bot is not in the chat".
-Each step checks presence first and reports "moved" or "not there"; a second run of a finished rename is a no-op that says so.
+Each step checks presence first and reports "moved" or "not there"; a rerun that finds the record finishes the rename.
+There is no resume without the record or the old role's token file: a rerun of a finished rename is refused with exit 10 ("not in the chat") and writes nothing, since the new role's token alone cannot tell a finished rename from a live role of that name while the connection file and the shared files may still name a purged one.
 Server renamed, local not (a crash, or the press without `--local`): the old login answers 404 and the role's own token answers the new login, so the run plans only the local half.
 The reverse — local state already under the new name while the server still answers the old login — cannot come from this order; when found (a hand move), the run is refused naming both sides, and `--local` is refused by D4's check.
 A collision — files of the new name that the record does not explain — is refused before any write, naming them.

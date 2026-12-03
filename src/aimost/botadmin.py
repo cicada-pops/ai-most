@@ -770,17 +770,14 @@ def _allowed_owners(conn: Connection, api: Api) -> set:
 def _own_token_answers(conn: Connection, old: str, new: str, login: str) -> bool:
     """Is the rename already done on the server — does the OLD role's token file on this machine answer ``login``? The
     only proof (without a record) that a live bot under the new name is this role's, not another role's. The old file
-    stays until the local half moves it, and a crash after the move leaves the record. The new role's file is no proof:
-    a live role always answers its own login — it counts only when nothing of the old role is left on this machine,
-    where the resume changes nothing (a second run of a finished rename)."""
+    stays until the local half moves it, and a crash after the move leaves the record. The new role's file is no proof,
+    not even when nothing of the old role is left on this machine: the connection file's entries and the shared files'
+    keys that name the old role would move onto a live role. So a rerun of a finished rename without its record is
+    refused (10)."""
     p = token_path(conn, old)
     tok = p.read_text().strip() if p.is_file() else ""
     if not tok:
-        p = token_path(conn, new)
-        tok = p.read_text().strip() if p.is_file() else ""
-        if not tok or any(f.exists() for _, f in _local_files(conn, old)) or _sessions_has(conn, old) \
-                or _wake_entry(old)[0] is not None:
-            return False
+        return False
     try:
         return _me(conn, tok) == login
     except (HTTPError, OSError):

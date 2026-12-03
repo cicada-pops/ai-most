@@ -33,13 +33,13 @@ Test: `tests/test_botadmin.py` (Rename.test_refusals) — NEW
 The local half of a rename SHALL, with the units `aimost-link.service` and `aimost-dispatch.service` that were active stopped for its duration and started again afterwards (also when a step fails), move in this order: the token file and the connection file's entries naming the role exactly (`SESSIONS`, `EXCLUDE`, `RELAY`, `ADMIN_BOT`, `CO_OWNERS`, `CONFIRMERS`, `HOURS`, `CHANNEL_OWNERS`, `BOT_SHARED`, `THREAD_ROUTE`, and the login in `BOT_SERVICE`), rewritten in place; the wake registry entry through `aimost wake show`, `add` and `rm`, the new entry added before the old one is removed; under the inbox directory `<old>.jsonl`, `.cursor`, `.mode`, `.mute`, `.follow`, `.held` and the role's keys in `wake-failures.json`; under the marks directory `<old>.chat`, `.peer`, `.owner-words`, `.owner-at` and the directory `<old>/`; under the state directory `activity/<old>.json` with its `name` field, the role's keys in `activity/status.json` and `activity/waiting.json`, `hours/<old>.json`, `asks/<old>.jsonl` and `link/<connection>.<old>.json`.
 Entries of the connection file that are patterns SHALL be named, not rewritten; on a bridge without the registry writer the wake list SHALL be named, not touched.
 A rename record under the state directory SHALL exist from before the first write until after the last, so a run stopped anywhere — the server renamed and nothing local moved included — finishes on the next run of the same command.
-Each step SHALL check presence first and report "moved" or "not there"; a second run of a finished rename SHALL succeed as a no-op that says so.
+Each step SHALL check presence first and report "moved" or "not there"; a rerun that finds the record SHALL finish the rename and say what was moved and what was not there, and a rerun of a finished rename without its record SHALL be refused with exit 10 ("not in the chat") and write nothing, because the new role's own token proves nothing about connection entries and shared-file keys that name a role no longer on this machine.
 An event log appended under the old name after the move SHALL be appended to the new one by the next run; any other old-name file found next to its new-name file SHALL be named and left.
 Files of other roles and the keys of other roles in the shared files MUST NOT change. Test: `tests/test_botadmin.py` (RenameLocal) — NEW
 
 #### Scenario: stopped after the server, run again
 - **WHEN** the first run patched the bot and failed before moving the token file, and the owner runs the same command again
-- **THEN** the second run reports the server step done ("@owner-ai-delegate already, same id"), moves every local item, starts the units it stopped and exits 0; a third run reports everything "not there" and exits 0
+- **THEN** the second run reports the server step done ("@owner-ai-delegate already, same id"), moves every local item, starts the units it stopped and exits 0; a third run, the record gone, is refused with exit 10 and writes nothing
 Test: `tests/test_botadmin.py` (RenameLocal.test_resume_and_twice) — NEW
 
 #### Scenario: the units are stopped meanwhile
