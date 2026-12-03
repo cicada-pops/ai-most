@@ -1033,15 +1033,7 @@ def _batch_lock(old: str):
     try:
         yield
     finally:
-        try:
-            p.unlink()
-        except OSError:
-            pass
-        os.close(fd)
-        try:
-            p.parent.rmdir()
-        except OSError:
-            pass
+        os.close(fd)           # the flock dies with the descriptor; the file stays — an unlink would let a waiter lock a dead inode
 
 
 def _batch_owner(conn: Connection, api: Optional[Api], new: str) -> Tuple[str, str, bool]:
@@ -1288,6 +1280,14 @@ def rename_all(conn: Connection, api: Optional[Api], old: str, new: str, apply: 
             raise Refused(2, f"bad prefix {x!r}")
     if old == new:
         raise Refused(2, f"the new prefix is the old one ({old}) — nothing to rename")
+    if apply and not local:
+        with _batch_lock(old):      # two runs of one prefix (two connections of one owner) never run in parallel: the
+            return _rename_all(conn, api, old, new, apply, owner)      # record and pairs are read under the lock
+    return _rename_all(conn, api, old, new, apply, owner, local)
+
+
+def _rename_all(conn: Connection, api: Optional[Api], old: str, new: str, apply: bool,
+                owner: Optional[Tuple[str, str]], local: bool = False) -> str:
     rec = _batch_record(old, new)
     if local:
         return _batch_local_run(conn, old, new, rec, apply)
@@ -1368,28 +1368,27 @@ def rename_all(conn: Connection, api: Optional[Api], old: str, new: str, apply: 
         out.append("run it with --apply")
         return "\n".join(out)
 
-    with _batch_lock(old):          # two runs of one prefix (two connections of one owner) never patch in parallel
-        heads: List[str] = []
-        if pending:
-            if not rec:
-                _write_batch_record(conn, old, new, owner, oid, gone, pairs)         # before the first write
-            for i, p in enumerate(pending):
-                body = {"username": p["new"]}
-                if p.get("display") == p["old"]:
-                    body["display_name"] = p["new"]
-                try:
-                    api("PUT", f"/bots/{p['id']}", body)
-                except HTTPError:
-                    pass      # a 400 can have written (the server lower-cases): only the read-back decides
-                if (api("GET", f"/users/{p['id']}") or {}).get("username") != p["new"] or _get(api, f"/users/username/{p['old']}"):
-                    if not rec and i == 0:
-                        _drop_batch_record(old)
-                    raise Refused(3, f"the chat did not rename @{p['old']} to @{p['new']} (read back: not done) — "
-                                     f"{i + len(earlier)} of {len(pairs)} done; the batch record stays — run the same command "
-                                     "again for the rest")
-                heads.append(f"@{p['old']} → @{p['new']}{_mark(p)}: renamed, same id")
-        heads = [f"@{p['old']} → @{p['new']}{_mark(p)}: renamed earlier (same id)" for p in earlier] + heads
-        return _batch_finish(conn, old, new, pairs, gone, f"prefix {old} → {new}: {len(pairs)} bot(s) of @{owner}", heads)
+    heads: List[str] = []
+    if pending:
+        if not rec:
+            _write_batch_record(conn, old, new, owner, oid, gone, pairs)         # before the first write
+        for i, p in enumerate(pending):
+            body = {"username": p["new"]}
+            if p.get("display") == p["old"]:
+                body["display_name"] = p["new"]
+            try:
+                api("PUT", f"/bots/{p['id']}", body)
+            except HTTPError:
+                pass      # a 400 can have written (the server lower-cases): only the read-back decides
+            if (api("GET", f"/users/{p['id']}") or {}).get("username") != p["new"] or _get(api, f"/users/username/{p['old']}"):
+                if not rec and i == 0:
+                    _drop_batch_record(old)
+                raise Refused(3, f"the chat did not rename @{p['old']} to @{p['new']} (read back: not done) — "
+                                 f"{i + len(earlier)} of {len(pairs)} done; the batch record stays — run the same command "
+                                 "again for the rest")
+            heads.append(f"@{p['old']} → @{p['new']}{_mark(p)}: renamed, same id")
+    heads = [f"@{p['old']} → @{p['new']}{_mark(p)}: renamed earlier (same id)" for p in earlier] + heads
+    return _batch_finish(conn, old, new, pairs, gone, f"prefix {old} → {new}: {len(pairs)} bot(s) of @{owner}", heads)
 
 
 def _batch_finish(conn: Connection, old: str, new: str, pairs: List[dict], gone: bool, head: str, heads: List[str],

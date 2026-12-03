@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import fcntl
 import json
 import os
 import stat
@@ -393,7 +394,8 @@ class RenameBase(IsolatedTest):
         return "ann-ai-delegate" if "ann-ai-delegate" in self.chat.users else "ann-ext-ai"
 
     def tree(self):
-        return {str(p): p.read_bytes() for p in sorted((self.tmp).rglob("*")) if p.is_file()}
+        return {str(p): p.read_bytes() for p in sorted((self.tmp).rglob("*")) if p.is_file()
+                and not (p.suffix == ".lock" and p.parent.name == "rename")}      # a batch lock file is no state: it stays
 
     def rename(self, old="ext-ai", new="ai-delegate", **kw):
         return botadmin.rename(self.conn, kw.pop("api", self.chat), old, new, **kw)
@@ -1187,9 +1189,36 @@ class RenameAll(RenameBase):
             self.assertEqual(self.chat.writes, [], "nothing patched")
             self.assertEqual(self.tree().keys() - before.keys(), set(), "the running one's lock file is not removed")
             self.assertTrue(botadmin._batch_path("ep").with_suffix(".lock").exists())
-        self.assertFalse(botadmin._batch_path("ep").with_suffix(".lock").exists(), "released")
+        self.assertTrue(botadmin._batch_path("ep").with_suffix(".lock").exists(),
+                        "the file stays after the release: an unlink would let a waiter lock a dead inode")
+        fd = os.open(botadmin._batch_path("ep").with_suffix(".lock"), os.O_RDWR)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)          # and released: the flock went with the descriptor
+        fcntl.flock(fd, fcntl.LOCK_UN)
         self.all(apply=True)
         self.assertEqual(self.chat.login_of("b-r"), "pn-review")
+
+    def test_the_record_and_the_pairs_are_read_under_the_lock(self):
+        """A run that read the batch before another finished it would patch it again: the reads follow the lock."""
+        held = []
+        real = botadmin._batch_record
+
+        def spy(old, new):
+            fd = os.open(botadmin._batch_path(old).with_suffix(".lock"), os.O_RDWR)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held.append(False)
+            except OSError:
+                held.append(True)
+            finally:
+                os.close(fd)
+            return real(old, new)
+        with mock.patch.object(botadmin, "_batch_record", spy):
+            self.all(apply=True)
+            self.assertEqual(held, [True], "the record is read while this run holds the lock")
+            before = len(self.chat.writes)
+            self.assertIn("finished", self.all(apply=True))        # the second run finds the batch done, patches nothing
+            self.assertEqual(len(self.chat.writes), before)
 
     def test_a_stale_owner_never_lets_the_batch_move_another_persons_bots(self):
         self.conn["OWNER"] = "ghost"                            # OWNER answers nobody; the admin token is not bob's
