@@ -21,6 +21,8 @@ A change to behavior is a folder under `openspec/changes/<name>/`, opened as a P
 `tests/test_openspec_shape.py` checks this shape; `docs/glossary.md` owns the terminology (backticks are for things that exist in code).
 The maintainer merges specs and code with separate decisions; do not expect a proposal PR to be merged with code in it.
 
+`docs/` and `openspec/` prose is one sentence per line - a line that breaks mid-clause is a stale wrap, a reader's formatting stored as the author's data; `bin/reformat-prose <file>` re-reflows, `tests/test_prose_lines.py` keeps the whole tree honest.
+
 ## Running the tests
 
 ```bash
