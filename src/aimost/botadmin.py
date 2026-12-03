@@ -1011,6 +1011,20 @@ def _batch_owner(conn: Connection, api: Optional[Api], new: str) -> Tuple[str, s
                      "these are")
 
 
+def owner_by_id(conn: Connection, api: Optional[Api], owner_id: str, new: str) -> Tuple[str, str]:
+    """``(login, id)`` of the person ``owner_id`` names, for ``rename --all --owner-id`` (the bridge found the owner by id
+    after a login change). Refused unless the server answers that id with a person who is the connection's ``OWNER`` or
+    holds the login ``new`` — never another person's bots."""
+    if api is None:
+        raise Refused(2, "--owner-id needs a token to check the id with — none on this machine")
+    u = _get(api, f"/users/{owner_id}") if re.fullmatch(r"[a-z0-9]{26}|[A-Za-z0-9_-]{1,64}", owner_id) else None
+    if not u or u.get("is_bot") or not u.get("username"):
+        raise Refused(2, f"--owner-id {owner_id}: no person with that id on the server")
+    if u["username"] not in (conn.get("OWNER", ""), new):
+        raise Refused(2, f"--owner-id {owner_id} is @{u['username']} — neither the connection's OWNER nor @{new}")
+    return u["username"], u["id"]
+
+
 def _longer_prefixes(conn: Connection, old: str, owner_login: str) -> List[str]:
     """Prefixes longer than ``old`` that the owner also holds, as far as this side knows: their login and the
     ``BOT_OWNERS`` prefixes that belong to them."""

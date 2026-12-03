@@ -343,7 +343,10 @@ class FakeChat:
             return {"id": self.me_id}
         if method == "GET" and path.startswith("/users/"):
             uid = path.rsplit("/", 1)[1]
-            return {"id": uid, "username": next(k for k, v in self.users.items() if v["id"] == uid)}
+            who = next((k for k, v in self.users.items() if v["id"] == uid), None)
+            if who is None:
+                raise mm.HTTPError(path, 404, "nf", {}, io.BytesIO(b"{}"))
+            return dict(self.users[who], username=who)
         if method == "GET" and path.startswith("/bots/"):
             uid = path.split("/")[2].split("?")[0]
             return dict(self.bots[uid], user_id=uid)
@@ -1060,6 +1063,39 @@ class RenameAll(RenameBase):
         self.assertIn("BOT_OWNERS=anna:anna", text)
         self.assertTrue(botadmin.token_path(self.conn, "review").is_file(), "the role keeps its token file")
         self.assertIn("name unchanged — nothing to restart", out)
+
+    def _taken_login(self):
+        """ann became anna (same id); another person now has the login ann; the connection still says OWNER=ann."""
+        self._login_changed()
+        self.chat.users["ann"] = {"id": "u-new", "is_bot": False}
+
+    def _login_changed(self):
+        self.chat.users["anna"] = self.chat.users.pop("ann")
+        for bid, login in (("b-r", "ann-review"), ("b-d", "ann-deploy")):
+            self.chat.users[login] = self.chat.users.pop(self.chat.login_of(bid))
+        self.chat.users["ann-old"] = self.chat.users.pop("ep-old")
+        self.chat.users.pop("ep-person")
+        self.env_file.write_text("URL=u\nTEAM=t\nOWNER=ann\nSESSIONS=x,review,deploy\nBOT_OWNERS=ann:ann\n")
+
+    def cli_all(self, *extra):
+        with mock.patch.object(cli_bot.mattermost, "api") as api, \
+                mock.patch.dict(os.environ, {"AIMOST_ADMIN_TOKEN": "adm"}), mock.patch("sys.stderr"):
+            api.side_effect = lambda conn, m, p, b=None, token=None: self.chat(m, p, b)
+            return cli_bot.main(["rename", "--all", "ann", "anna", "--apply", "--via", "probe", *extra])
+
+    def test_owner_id_finds_the_owner_after_a_login_change(self):
+        self._taken_login()
+        self.assertEqual(self.cli_all(), 7, "by name the old login is another person: refused, nothing moves")
+        self.assertEqual(self.chat.writes, [])
+        self.assertEqual(self.cli_all("--owner-id", "u-ann"), 0)
+        self.assertEqual(self.logins(), {"b-r": "anna-review", "b-d": "anna-deploy", "b-o": "anna-old", "b-x": "ep-x"})
+
+    def test_a_wrong_owner_id_refuses_and_writes_nothing(self):
+        self._taken_login()
+        before = self.tree()
+        for bad in ("u-bob", "u-nobody", "b-r"):      # another person, no such user, a bot
+            self.assertEqual(self.cli_all("--owner-id", bad), 2, bad)
+        self.assertEqual((self.chat.writes, self.tree()), ([], before))
 
     def test_owner_is_not_rewritten_while_it_answers(self):
         self.chat.users["ann-review"] = self.chat.users.pop("ep-review")

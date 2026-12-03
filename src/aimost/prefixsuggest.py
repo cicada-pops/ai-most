@@ -199,8 +199,10 @@ def unit_name(conn_name: str, old: str) -> str:
     return f"aimost-prefix-rename-{conn_name}-{old}"
 
 
-def rename_command(conn_name: str, old: str, new: str) -> List[str]:
-    return [sys.executable, "-m", "aimost", "bot", "rename", "--all", old, new, "--apply", "--via", conn_name]
+def rename_command(conn_name: str, old: str, new: str, owner_id: str = "") -> List[str]:
+    """The batch command; ``--owner-id`` carries the owner the card found by id (``OWNER`` may be stale by then)."""
+    return [sys.executable, "-m", "aimost", "bot", "rename", "--all", old, new, "--apply", "--via", conn_name] + \
+        (["--owner-id", owner_id] if owner_id else [])
 
 
 def _say(link, m: dict, text: str) -> None:
@@ -239,7 +241,7 @@ def press(link, m: dict) -> None:
         return
     m["answer"] = "rename"
     _save(link.name, m)
-    inner = rename_command(link.name, old, new)
+    inner = rename_command(link.name, old, new, link.owner)
     argv = [sys.executable, "-m", "aimost.prefixsuggest", "--via", link.name, "--role", m["role"],
             "--channel", m["channel"], "--root", m["post"], "--"] + inner
     try:

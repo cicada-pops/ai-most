@@ -550,7 +550,8 @@ class PrefixSuggest(IsolatedTest):
         (unit, argv), = self.launched
         self.assertIn("--", argv)
         self.assertEqual(argv[argv.index("--") + 4:],
-                         ["bot", "rename", "--all", "ann", "anna", "--apply", "--via", "t"])
+                         ["bot", "rename", "--all", "ann", "anna", "--apply", "--via", "t",
+                          "--owner-id", self.ann])
         self.assertTrue(unit.startswith("aimost-prefix-rename"))
         self.assertEqual([w for w in self.chat.writes if w[0] == "PUT" and w[1].startswith("/bots/")], [],
                          "the bridge itself renames nothing: the unit does")

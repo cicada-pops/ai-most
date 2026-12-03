@@ -9,11 +9,12 @@
       admits the role itself. Without a press within the window: exit 2, nothing written, ``/bot-token`` still works.
   aimost bot rm <role> [--shared] [--prefix <p>] [--via C]   retire the bot: revoke its tokens and disable it
   aimost bot rm <role> --forget [--shared] [--prefix <p>] [--via C]   local cleanup only: token file gone, out of SESSIONS
-  aimost bot rename --all <old prefix> <new prefix> [--apply] [--local] [--via C]
+  aimost bot rename --all <old prefix> <new prefix> [--apply] [--local] [--owner-id <id>] [--via C]
       the prefix rename: every bot of the owner under ``<old>-`` — enabled or disabled — becomes ``<new>-<rest>`` by one
       operation (all or nothing on validation, pair by pair on the server, one local half for the roles named with their
       prefix and the connection's logins). The owner is ``OWNER``, or the person ``<new>`` names when ``OWNER`` no longer
-      answers. Not with ``--shared`` or ``--prefix``; the single form never changes a prefix. Without an admin token one
+      answers; ``--owner-id <id>`` (what the bridge's card passes after a login change) names the owner by their chat id —
+      checked on the server: a person who is ``OWNER`` or holds ``<new>``, else refused with 2. Not with ``--shared`` or ``--prefix``; the single form never changes a prefix. Without an admin token one
       ``bot-prefix-rename`` request goes to the edge, and after the press
       ``aimost bot rename --all <old> <new> --local --apply`` moves the local state.
   aimost bot rename <old> <new> [--apply] [--local] [--shared] [--prefix <p>] [--via C]
@@ -163,7 +164,7 @@ def _rm(argv: List[str]) -> int:
             shared, rest = True, rest[1:]
         elif a == "--forget":
             forget_only, rest = True, rest[1:]
-        elif a in ("--prefix", "--via") and len(rest) >= 2:
+        elif a in ("--prefix", "--via", "--owner-id") and len(rest) >= 2:
             o[a[2:]] = rest[1]
             rest = rest[2:]
         else:
@@ -298,7 +299,7 @@ def _rename(argv: List[str]) -> int:
     if any(a in ("-h", "--help") for a in argv):
         print(__doc__)
         return 2
-    o = {"prefix": "", "via": connections.default_name() or ""}
+    o = {"prefix": "", "via": connections.default_name() or "", "owner-id": ""}
     shared = apply = local = every = False
     rest, vals = argv[1:], []
     while rest:
@@ -311,7 +312,7 @@ def _rename(argv: List[str]) -> int:
             local, rest = True, rest[1:]
         elif a == "--all":
             every, rest = True, rest[1:]
-        elif a in ("--prefix", "--via") and len(rest) >= 2:
+        elif a in ("--prefix", "--via", "--owner-id") and len(rest) >= 2:
             o[a[2:]] = rest[1]
             rest = rest[2:]
         elif a.startswith("--"):
@@ -324,6 +325,8 @@ def _rename(argv: List[str]) -> int:
         return 2
     if every and (shared or o["prefix"]):
         return _err("--all moves a prefix: it does not go with --shared or --prefix", 2)
+    if o["owner-id"] and not every:
+        return _err("--owner-id goes with --all only", 2)
     old, new = vals
     conn = connections.connections().get(o["via"])
     if not conn:
@@ -338,7 +341,7 @@ def _rename(argv: List[str]) -> int:
 
     try:
         if every:
-            return _rename_all(conn, old, new, apply, local, admin, api_with)
+            return _rename_all(conn, old, new, apply, local, admin, api_with, o["owner-id"])
         if local:
             print("aimost bot: " + botadmin.rename(conn, None, old, new, apply=apply, local=True, **flags))
             return 0
@@ -390,14 +393,16 @@ def _ask_rename(conn, old: str, new: str, apply: bool, flags: dict) -> int:
     return 0
 
 
-def _rename_all(conn, old: str, new: str, apply: bool, local: bool, admin, api_with) -> int:
+def _rename_all(conn, old: str, new: str, apply: bool, local: bool, admin, api_with, owner_id: str = "") -> int:
     """``rename --all``: with an admin token the batch is renamed here; without one the plan reads with a token this
     machine has and ``--apply`` sends the one ``bot-prefix-rename`` request."""
     if local:
         print("aimost bot: " + botadmin.rename_all(conn, None, old, new, apply=apply, local=True))
         return 0
     if admin:
-        print("aimost bot: " + botadmin.rename_all(conn, api_with(admin), old, new, apply=apply))
+        api = api_with(admin)
+        by_id = botadmin.owner_by_id(conn, api, owner_id, new) if owner_id else None
+        print("aimost bot: " + botadmin.rename_all(conn, api, old, new, apply=apply, owner=by_id))
         return 0
     for x in (old, new):
         if not botadmin.LOGIN_RE.match(x):
@@ -406,9 +411,10 @@ def _rename_all(conn, old: str, new: str, apply: bool, local: bool, admin, api_w
         return _err(f"the new prefix is the old one ({old}) — nothing to rename", 2)
     tok = connections.bot(conn, conn.get("ADMIN_BOT") or "admin")
     api = (lambda m, p, b=None: mattermost.api(conn, m, p, b, token=tok)) if tok else None
+    by_id = botadmin.owner_by_id(conn, api, owner_id, new) if owner_id else None
     if not apply:
         try:
-            out = botadmin.rename_all(conn, api, old, new, apply=False)
+            out = botadmin.rename_all(conn, api, old, new, apply=False, owner=by_id)
         except mattermost.HTTPError:      # a bot's token may not list bots (403): plan without the server's answers
             out = botadmin.rename_all(conn, None, old, new, apply=False)
         print("aimost bot: " + out)
@@ -417,7 +423,7 @@ def _rename_all(conn, old: str, new: str, apply: bool, local: bool, admin, api_w
         from aimost_admin import request
     except ImportError:
         return _err("no admin token and no admin plugin", 2)
-    owner, _, _ = botadmin._batch_owner(conn, api, new)
+    owner = by_id[0] if by_id else botadmin._batch_owner(conn, api, new)[0]
     for r in botadmin.local_roles(conn, old):
         botadmin._live_refusal(r, new + r[len(old):])
     req = request.bot_request(conn, "", owner, "", (), False, origin=owner, prefix_rename=(old, new))

@@ -329,10 +329,14 @@ class Link:
     def person_set(self, r: dict) -> Set[str]:
         return set(self.owner_logins(r["role"])) if r["person"] == "owner" else {r["person"]}
 
+    def owner_now(self) -> str:
+        """The owner's login as the server has it now (``OWNER`` until the first refresh)."""
+        return getattr(self.ctx, "owner_login", "") or self.c.get("OWNER", "")
+
     def owner_logins(self, role: str) -> List[str]:
         """``connections.owners`` with the owner's login as the server has it now: a stale ``OWNER`` (the login changed, or
         taken by another person) is not the owner's."""
-        now = getattr(self.ctx, "owner_login", "") or self.c.get("OWNER", "")
+        now = self.owner_now()
         return [now if x == self.c.get("OWNER") else x for x in connections.owners(self.c, role)]
 
     def match(self, p: dict, who: str, ch: dict, rules: List[dict], top_only: bool = False) -> Optional[str]:
@@ -425,7 +429,7 @@ class Link:
         path = self.ctx.state("loops")
         loops = jload(path, {})
         m = looparb.valid_mark(self.c, p)
-        mine = bool(m) and self.c.get("OWNER") in (m.get("owners") or [])
+        mine = bool(m) and self.owner_now() in (m.get("owners") or [])
         if mine and loops.get(p["id"], {}).get("id") != m["id"]:
             loops[p["id"]] = {"id": m["id"], "at": m["at"], "authors": m.get("authors") or [], "channel": p.get("channel_id")}
         elif not mine and p["id"] in loops:
