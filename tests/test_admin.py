@@ -447,6 +447,15 @@ class BotRename(World):
         self.assertEqual(self.patches()[-1][2], {"username": "ann-ext-ai", "display_name": "ann-ext-ai"})
         self.assertEqual(self.journal()[-1]["action"], "rollback:bot-rename")
 
+    def test_only_the_owner_presses_a_rollback(self):
+        self.make_edge(EDGE_ADMIN_CONFIRMERS=f"{self.ann},{self.bob}")
+        self.rename()
+        self.press()
+        self.adm.command({"user_id": self.req_bot, "token": TOK}, ["rollback", self.confirm_post()["id"]])
+        r = self.press(user=self.bob)
+        self.assertIn("only its owner rolls back their own rename", r["ephemeral_text"])
+        self.assertEqual(self.c.users[self.bot_user]["username"], "ann-ai-delegate", "not renamed back")
+
     def test_rollback_keeps_a_chosen_display_name(self):
         self.c.bots[self.bot_user]["display_name"] = "Delegate"
         self.rename()
@@ -454,6 +463,13 @@ class BotRename(World):
         self.adm.command({"user_id": self.req_bot, "token": TOK}, ["rollback", self.confirm_post()["id"]])
         self.press()
         self.assertEqual(self.patches()[-1][2], {"username": "ann-ext-ai"})
+
+    def test_rollback_refusal_names_a_bot_holder_and_its_owner(self):
+        self.rename()
+        self.press()
+        self.c.user("ann-ext-ai", bot=True, owner=self.bob)       # another person's bot took the old login
+        out = self.adm.command({"user_id": self.req_bot, "token": TOK}, ["rollback", self.confirm_post()["id"]])
+        self.assertIn("held by a bot of @bob", out, "the holder's owner is read through the list, not 'outside the list'")
 
     def test_rollback_name_taken(self):
         self.rename()
@@ -652,6 +668,16 @@ class BotPrefixRename(World):
         self.assertEqual([w[1] for w in self.patches()][n:], [f"/bots/{self.review}", f"/bots/{self.deploy}"],
                          "in the reverse order")
         self.assertEqual(self.journal()[-1]["action"], "rollback:bot-prefix-rename")
+
+    def test_only_the_owner_presses_a_rollback(self):
+        self.make_edge(EDGE_ADMIN_CONFIRMERS=f"{self.ann},{self.bob}")
+        self.move()
+        self.press()
+        self.adm.command({"user_id": self.req_bot, "token": TOK}, ["rollback", self.cards()[0]["id"]])
+        n = len(self.patches())
+        r = self.press(self.cards()[-1], user=self.bob)
+        self.assertIn("only its owner rolls back their own rename", r["ephemeral_text"])
+        self.assertEqual(len(self.patches()), n, "nothing renamed back")
 
     def test_rollback_name_taken(self):
         self.move()
@@ -1079,6 +1105,10 @@ class Refusals(World):
         for act in ("bot-delete", "bot-enable", "channel-member-remove", "sidebar-category", "rollback:bot-delete",
                     "posts-delete", None):
             self.assertFalse(executor.path_ok("PUT", f"/bots/{'a' * 26}", act), f"a bot patch outside the bot actions: {act}")
+        for act in ("bot-rename", "rollback:bot-rename", "bot-prefix-rename", "rollback:bot-prefix-rename"):
+            self.assertTrue(executor.path_ok("GET", f"/bots/{'a' * 26}?include_deleted=true", act),
+                            f"the owner of a holder is read by {act}")
+        self.assertFalse(executor.path_ok("GET", f"/bots/{'a' * 26}?include_deleted=true", "posts-delete"))
         self.assertFalse(executor.path_ok("GET", "/bots?include_deleted=true", "bot-create"))
         self.assertTrue(executor.path_ok("GET", f"/bots/{'a' * 26}?include_deleted=true", "bot-rename"))
         for act in ("bot-prefix-rename", "rollback:bot-prefix-rename"):

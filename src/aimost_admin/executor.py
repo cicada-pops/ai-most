@@ -230,7 +230,8 @@ PATHS = [
     ("GET", rf"/bots/{_I}", (), None), ("PUT", rf"/bots/{_I}", (), _BOT + _REN + _PRE), ("POST", rf"/bots/{_I}/assign/{_I}", (), _BOT),
     ("POST", rf"/bots/{_I}/disable", (), _BOT + ("rollback:bot-enable", "bot-delete")),
     ("POST", rf"/teams/{_I}/members", (), _BOT),
-    ("GET", rf"/bots/{_I}", ("include_deleted",), _ENA + ("rollback:bot-enable", "bot-delete", "rollback:bot-delete", "bot-rename")),
+    ("GET", rf"/bots/{_I}", ("include_deleted",),
+     _ENA + ("rollback:bot-enable", "bot-delete", "rollback:bot-delete") + _REN + _PRE),      # a holder's owner, a bot's state
     ("POST", rf"/bots/{_I}/enable", (), _ENA + ("rollback:bot-delete",)),
     ("GET", rf"/users/{_I}/tokens", ("page", "per_page"), _ENA + ("bot-delete",)),
     ("POST", r"/users/tokens/revoke", (), _ENA + ("bot-delete", "bot-claim")),
@@ -930,7 +931,8 @@ class Admin:
                               f"The owner's local state is moved back by `aimost bot rename --all {d['new_prefix']} "
                               f"{d['prefix']} --local --apply`."],
                     "resolved": [[p["bot"], p["old"], p["new"]] for p in back],
-                    "data": {"pairs": back, "prefix": d["prefix"], "new_prefix": d["new_prefix"]}, "of": action}
+                    "data": {"pairs": back, "prefix": d["prefix"], "new_prefix": d["new_prefix"], "owner": d.get("owner")},
+                    "of": action}
         if action == "bot-delete":
             bid = undo.get("bot")
             if not bid or not ID.fullmatch(bid):
@@ -1459,6 +1461,8 @@ class Admin:
                 raise Refused("only its owner " + {"bot-enable": "enables", "bot-delete": "retires",
                                                    "bot-prefix-rename": "moves"}.get(action, "renames")
                               + (" their own bots" if action == "bot-prefix-rename" else " their own bot"))
+            if action in ("rollback:bot-rename", "rollback:bot-prefix-rename") and plan["data"].get("owner") != user:
+                raise Refused("only its owner rolls back their own rename")
             self.request, self.held, self.held_note = ctx["post"], None, None
             try:
                 bk = self.backup_write(action, req, plan)
