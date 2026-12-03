@@ -38,7 +38,7 @@ It is refused when the old name was taken in the meantime, naming who holds it; 
 `aimost bot rename <old> <new> [--shared] [--prefix <p>] [--via C]` builds both logins with `botadmin.bot_name`, so the prefix rule of D2 holds by construction; `--all` (D12) is the only form that changes a prefix.
 Without `--apply` it prints the plan: the server half, each local item with "present" or "not there", the role's open questions and unconsumed confirmations by count, the residue — and writes and sends nothing, as `aimost migrate` and `bot rm --purge` do.
 With `--apply` and an admin token it does the server half itself (D1, the refusals of D2), then the local half; with `--apply` and no admin token it sends the `bot-rename` request and says to run `--local --apply` after the press.
-`--local` touches nothing on the server and proves the server half with the role's own token: `GET /users/me` with the token file of `<old>` must answer the new login; the token file of `<new>` is no proof.
+`--local` touches nothing on the server and proves the server half with the role's own token: `GET /users/me` with the token file of `<old>` — or of `<new>` while the rename record stands, because a crash left the moved file — must answer the new login; without the record the token file of `<new>` is no proof.
 While it answers the old login the press has not happened, and `--local` is refused; when the chat cannot be asked it is refused too — the local state never runs ahead of the server.
 
 ### D5. The local state and how each piece moves

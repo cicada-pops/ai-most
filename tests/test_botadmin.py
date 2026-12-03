@@ -604,6 +604,16 @@ class ResumeNeedsProof(RenameBase):
         self.assertEqual(e.exception.code, 10)
         self.assertEqual((self.tree(), self.chat.writes), (before, []), "EXCLUDE, HOURS and THREAD_ROUTE are as they were")
 
+    def test_local_does_not_take_the_new_role_s_token_as_proof_either(self):
+        """The same purged `ghost` through `--local --apply`: the live role's token answers its own login, which is no
+        proof that ghost's rename was done, so nothing here moves."""
+        self.env_file.write_text("URL=u\nTEAM=t\nOWNER=ann\nSESSIONS=x,ext-ai,review\nEXCLUDE=ghost\n")
+        self.chat.users["ann-ext-ai"]["is_bot"] = True
+        before = self.tree()
+        out = self.rename("ghost", "ext-ai", apply=True, local=True)
+        self.assertIn("no token file on this machine", out)
+        self.assertEqual((self.tree(), self.chat.writes), (before, []), "EXCLUDE is as it was")
+
     def test_a_finished_rename_without_its_record_is_refused_not_resumed(self):
         """The record is gone and nothing of the old role is left: the new role's token alone proves nothing, so a third
         run is refused (10), never a silent no-op that could move a live role's entries."""

@@ -871,7 +871,9 @@ def _me(conn: Connection, token: str) -> str:
 
 
 def _own_token(conn: Connection, old: str, new: str) -> Optional[str]:
-    for r in (old, new):
+    """The role's own token: the old file, or the new one only while the rename record says the token file was moved
+    by this rename — without it the new role's token is no proof of anything about the old role (a live role's)."""
+    for r in (old, new) if _record(old, new) else (old,):
         p = token_path(conn, r)
         if p.is_file() and p.read_text().strip():
             return p.read_text().strip()
@@ -924,9 +926,9 @@ def rename(conn: Connection, api: Optional[Api], old: str, new: str, shared: boo
             items, warn = _local_half(conn, old, new, ol, nl)
         else:
             items, warn = rename_local(conn, old, new, True, ol, nl), []     # nothing here: no unit is stopped for it
-        _drop_record(old)
         note = ""
-        tok = _own_token(conn, old, new) if check else None
+        tok = _own_token(conn, old, new) if check else None         # the record still stands: the file has moved
+        _drop_record(old)
         if tok:
             try:
                 note = f"checked: the role's token answers @{_me(conn, tok)}"
