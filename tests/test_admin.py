@@ -445,6 +445,8 @@ class BotRename(World):
         r = self.press(user=self.bob)
         self.assertIn("only its owner renames their own bot", r["ephemeral_text"])
         self.assertEqual(self.patches(), [])
+        r = self.press()
+        self.assertIn("✅ done 1 of 1", r["update"]["message"], "the non-owner's press did not burn the owner's card")
 
     def test_rollback(self):
         self.c.bots[self.bot_user]["display_name"] = "ann-ext-ai"
@@ -465,9 +467,15 @@ class BotRename(World):
         self.rename()
         self.press()
         self.adm.command({"user_id": self.req_bot, "token": TOK}, ["rollback", self.confirm_post()["id"]])
+        card = self.confirm_post()
         r = self.press(user=self.bob)
         self.assertIn("only its owner rolls back their own rename", r["ephemeral_text"])
         self.assertEqual(self.c.users[self.bot_user]["username"], "ann-ai-delegate", "not renamed back")
+        self.press(card, user=self.bob)
+        self.assertEqual(self.c.users[self.bot_user]["username"], "ann-ai-delegate", "still not renamed back")
+        r = self.press(card)
+        self.assertIn("✅ done 1 of 1", r["update"]["message"], "the non-owner's press did not burn the owner's card")
+        self.assertEqual(self.c.users[self.bot_user]["username"], "ann-ext-ai")
 
     def test_rollback_keeps_a_chosen_display_name(self):
         self.c.bots[self.bot_user]["display_name"] = "Delegate"

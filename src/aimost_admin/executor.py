@@ -1423,6 +1423,14 @@ class Admin:
             raise Refused("the button is not on its own confirmation post")
         return own
 
+    def spend(self, nonce: str) -> None:
+        """The button's nonce is used up; a second press of it is refused. Atomic: two presses race on the file."""
+        os.makedirs(os.path.join(self.state, "used"), exist_ok=True)
+        try:
+            os.close(os.open(os.path.join(self.state, "used", nonce), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        except FileExistsError:
+            raise Refused("already pressed")
+
     def press(self, body: dict) -> dict:
         ctx = body.get("context") or {}
         try:
@@ -1438,17 +1446,17 @@ class Admin:
             if not re.fullmatch(r"[0-9a-f]{16}", str(ctx.get("nonce"))):
                 raise Refused("the button signature does not match")
             own = self.own_confirm(body, ctx)
-            os.makedirs(os.path.join(self.state, "used"), exist_ok=True)
-            try:
-                os.close(os.open(os.path.join(self.state, "used", ctx["nonce"]), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-            except FileExistsError:
+            if os.path.exists(os.path.join(self.state, "used", ctx["nonce"])):
                 raise Refused("already pressed")
-            by = self._uname(user, {})
             if ctx.get("answer") != "yes":
+                self.spend(ctx["nonce"])
+                by = self._uname(user, {})
                 self.journal(action=None, target=ctx.get("post"), confirmed_by=by, fingerprint=ctx.get("fp"),
                              result="declined")
                 return {"update": {"message": (own.get("message") or "") + f"\n\n❌ declined by @{by}",
                                    "props": {"attachments": []}}}
+            # the owner's checks come before the nonce is spent: a press that does not count (a confirmer who is not the
+            # owner) leaves the card alive for the press that does; a changed fingerprint kills the card, as before
             post = self.api("GET", f"/posts/{ctx['post']}")
             if ctx.get("rb"):
                 res = (post.get("props") or {}).get(RESULT) or {}
@@ -1459,15 +1467,17 @@ class Admin:
                 action, target = validate(req, self.origins())
                 plan = self.plan(action, target, req["origin"])
             self.no_hold = bool((req or {}).get("via")) and not ctx.get("rb")
-            fp = self.fp(action, target, plan["resolved"])
-            if not hmac.compare_digest(fp, str(ctx.get("fp"))):
-                raise Refused("the fingerprint does not match — the targets changed, none is touched")
             if action in ("bot-enable", "bot-delete", "bot-rename", "bot-prefix-rename") and plan["data"]["owner"] != user:
                 raise Refused("only its owner " + {"bot-enable": "enables", "bot-delete": "retires",
                                                    "bot-prefix-rename": "moves"}.get(action, "renames")
                               + (" their own bots" if action == "bot-prefix-rename" else " their own bot"))
             if action in ("rollback:bot-rename", "rollback:bot-prefix-rename") and plan["data"].get("owner") != user:
                 raise Refused("only its owner rolls back their own rename")
+            self.spend(ctx["nonce"])
+            by = self._uname(user, {})
+            fp = self.fp(action, target, plan["resolved"])
+            if not hmac.compare_digest(fp, str(ctx.get("fp"))):
+                raise Refused("the fingerprint does not match — the targets changed, none is touched")
             self.request, self.held, self.held_note = ctx["post"], None, None
             try:
                 bk = self.backup_write(action, req, plan)
