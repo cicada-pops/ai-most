@@ -134,8 +134,7 @@ The edge's rollback renames the whole batch back within 24 h; past it, the rever
 The batch renames every bot of the owner under `<old>-`, enabled or disabled; the dry run, the card and the CLI list a disabled bot's pair with the marker "disabled", and the bot stays disabled after its rename.
 The single `bot-rename` keeps refusing a disabled bot (D2): only the batch moves one, so a prefix is never left half-used by retired bots.
 The read that finds the batch is `GET /bots?include_deleted=true` paged, filtered by `owner_id`; the edge's `_live_bots` and the bridge's lists call `GET /bots` without it, which the server answers without disabled bots (`include_deleted` defaults to false in the `getBots` handler of `server/channels/api4/bot.go`), so the batch needs its own read and the path list gains the `include_deleted` parameter for `GET /bots`, for `bot-prefix-rename` only.
-Found in the server's source, not yet seen on a server: `App.PatchBot` loads the bot with `GetBot(…, includeDeleted=true)` and has no check on `delete_at` (`server/channels/app/bot.go`), so a patch of a disabled bot should pass; the handler's `SessionHasPermissionToManageBot` was not read for disabled bots.
-The probe of group 0 renames a disabled bot and records the answer (Q11); until it does, a disabled bot whose patch the server refuses makes the batch `partial`, naming that pair.
+The probe of group 0 saw it on a server (Q11): `PUT /bots/{id}` of a disabled bot answers `200` for the edge's token and for a non-admin owner and leaves it disabled, and `GET /bots?include_deleted=true` lists it for the edge's token only.
 
 ### D18. The bridge suggests the prefix rename after a login change (maintainer, 03.12)
 
@@ -167,12 +166,26 @@ The mark is removed when the batch finishes.
 
 ## Open questions for the maintainer
 
-- Q1. Does `PUT /bots/{id}` with a new `username` answer 400 or 409 when the name is taken, and does it check uniqueness against deleted users too (the probe records it)?
-- Q2. Does a username change leave a system post or a notification anywhere, and do old `@<old>` mentions stay plain text (the probe records it)?
-- Q3. Do the bot's tokens, preferences (the heartbeat), sidebar state and channel memberships survive a username change unchanged (the probe checks a token before and after)?
-- Q4. Does `SessionHasPermissionToManageBot` let a non-admin holder of `manage_bots` rename a bot they do not own, or does that need `manage_others_bots` (`app/bot.go` not read)?
+- Q1 (closed, probed 03.12 on Mattermost 12.1.0, `BotRenameProbe`).
+  A taken new name answers `400` with id `app.user.save.username_exists.app_error`, never `409`, and the login stays as it was.
+  A deleted user counts: a deactivated person, a disabled bot and a live bot or person are all refused alike.
+  `GET /users/username/<name>` finds the deactivated person and the disabled bot too (`200`, `delete_at` set), so the plan's "`404` means free" rule covers them.
+  The server's own name rule for a bot is wider on length and narrower on dots than the spec's: 1 to 64 of `a-z0-9._-` pass, and a leading digit or dash too, but a dot that leads, trails or doubles (`.a`, `a.`, `a..b`) answers `400` `model.user.is_valid.email.app_error`, because the bot's address is built from the login; `all`, `channel`, `system`, `matterbot`, 65 characters and the empty name answer `400` `model.user.is_valid.username.app_error`.
+  An upper-case name answers `400` `model.bot.is_valid.username.app_error` and the login is still changed, lower-cased: a patch that answers `400` can have written, so only the read-back decides.
+- Q2 (closed, probed 03.12).
+  The rename leaves no system post and no new post of any kind in the channel, and the bot's mention counter does not move.
+  An old post keeps its text `@<old>`; a new `@<old>` mention reaches nobody (the login is free at once: `GET /users/username/<old>` answers `404`), a new `@<new>` mention reaches the bot.
+- Q3 (closed, probed 03.12).
+  After `PUT /bots/{id}` by the edge's token (`username` and `display_name`) the answer is `200` with the bot record: the same `user_id` and `owner_id`, the new login and display name, the `description` untouched.
+  The bot's token answers `GET /users/me` as the new login with the same id and stays the only active token; the preference (`aimost`/`hb`), the channel membership and the sidebar categories are unchanged.
+  The same patch repeated answers `200`; the bot's own token cannot patch itself (`404`), as the edge's account being human already assumes.
+- Q4 (closed, probed 03.12).
+  A non-admin holding `manage_bots` and `create_bot` (making a bot needs both) renames its own bot (`200`) but gets `404` `store.sql_bot.get.missing.app_error` on a bot of another person, for `GET` and `PUT` alike, and the bot is untouched; no `manage_others_bots` is involved and the edge's own owner check stays the only guard that tells a refusal from a missing bot.
 - Q5. Should answers and confirmations addressed to the old name be followed — an `old → new` alias the bridge consults wherever it reads `props.agent` — instead of the plan's warning?
 - Q6. Does `claude --resume <id> -n <name>` set the resumed session's title, so the residue can give one command instead of resume plus `/rename`?
 - Q7. Is rewriting exact role entries in `CO_OWNERS`, `CONFIRMERS` and `HOURS` (D6) wanted, or should the rename only name them?
-- Q11. Does the server accept `PUT /bots/{id}` for a disabled bot, for the edge's token and for a non-admin owner holding `manage_bots`, and does `GET /bots?include_deleted=true` list disabled bots for a token without `read_others_bots` (the probe records it; D17)?
+- Q11 (closed, probed 03.12).
+  `GET /bots` as the edge's token leaves a disabled bot out and `GET /bots?include_deleted=true` lists it, found by paging with `page` and `per_page`.
+  A non-admin owner holding `manage_bots` cannot list at all: `403` with and without `include_deleted`, so the batch read is the edge's alone.
+  `PUT /bots/{id}` of a disabled bot is accepted with `200` for the edge's token and for the non-admin owner, and the user's `delete_at` is still set afterwards: the rename does not enable it.
 - Q12. After the press of the suggestion without an admin token, should the bridge also run the local half itself once the edge's batch is done, instead of naming `--local --apply` (D18)?

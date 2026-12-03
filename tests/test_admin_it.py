@@ -6,12 +6,14 @@ edge is up, every answer to the person is posted by code."""
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import secrets
 import threading
 import time
 import unittest
+import urllib.error
 
 from helpers import IsolatedTest
 from itenv import IT, requires_mattermost
@@ -303,3 +305,230 @@ class PrefixRaceChat(BotAddChat):
                     self.press_and_wait(self.confirm_for(fresh[0]))
             except Exception:
                 pass
+
+
+@requires_mattermost
+@unittest.skipUnless(IT.get("AIMOST_IT_EDGE_BOT_ID"), "no edge on the stand — re-run tests/integration/edge-up.sh")
+class BotRenameProbe(IsolatedTest):
+    """What the server does when a bot's login changes (bot-rename design Q1–Q4, Q11). A probe, not a spec test: each
+    step asserts the answer the server gave when the design recorded it, and prints it, so a different server version
+    shows up as a failure with the new answer next to it. Run from `tests/`: the stand's Mattermost 12.1.0."""
+
+    def setUp(self):
+        super().setUp()
+        self.admin = IT["AIMOST_IT_TOKEN_OWNER"]
+        self.col, self.col_id = IT["AIMOST_IT_TOKEN_COLLEAGUE"], IT["AIMOST_IT_USER_ID_COLLEAGUE"]
+        self.team, self.ch = IT["AIMOST_IT_TEAM_ID"], IT["AIMOST_IT_CHANNEL_AGENTS"]
+        self.sfx = secrets.token_hex(3)
+        self.made_bots, self.made_tokens = [], []
+        self.addCleanup(self.cleanup)
+        # the edge's own account is a human system_admin; a token of it is what the executor patches with
+        self.edge = self.mint(IT["AIMOST_IT_EDGE_BOT_ID"])
+        self.grant_manage_bots()
+
+    # the answer as a client sees it: (status, parsed body), a refusal included
+    def call(self, token, method, path, body=None):
+        try:
+            return 200, mattermost.api({"URL": IT["AIMOST_IT_URL"]}, method, path, body, token=token)
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode(errors="replace")
+            try:
+                return e.code, json.loads(raw)
+            except ValueError:
+                return e.code, raw
+
+    def note(self, what, code, body=None):
+        text = json.dumps(body, ensure_ascii=False)[:150] if body is not None else ""
+        print(f"[probe] {what}: {code} {text}")
+
+    def cleanup(self):
+        for uid in self.made_bots:
+            self.call(self.admin, "POST", f"/bots/{uid}/disable")
+        for uid in self.made_tokens:
+            _, toks = self.call(self.admin, "GET", f"/users/{uid}/tokens")
+            for t in toks if isinstance(toks, list) else []:
+                if t.get("is_active") and t.get("description") == "probe":
+                    self.call(self.admin, "POST", "/users/tokens/revoke", {"token_id": t["id"]})
+
+    def grant_manage_bots(self):
+        """A non-admin owner of bots: the stand's `system_user` role gets `manage_bots` (and `create_bot`, which making
+        a bot needs on top of it) for the run, restored after."""
+        _, role = self.call(self.admin, "GET", "/roles/name/system_user")
+        had = list(role["permissions"])
+        want = had + [p for p in ("manage_bots", "create_bot") if p not in had]
+        if want != had:
+            self.addCleanup(self.call, self.admin, "PUT", f"/roles/{role['id']}/patch", {"permissions": had})
+            self.assertEqual(self.call(self.admin, "PUT", f"/roles/{role['id']}/patch", {"permissions": want})[0], 200)
+
+    def mint(self, uid):
+        code, t = self.call(self.admin, "POST", f"/users/{uid}/tokens", {"description": "probe"})
+        self.assertEqual(code, 200, t)
+        self.made_tokens.append(uid)
+        return t["token"]
+
+    def make_bot(self, token, name, **extra):
+        code, bot = self.call(token, "POST", "/bots", {"username": name, "display_name": name, **extra})
+        self.assertEqual(code, 200, bot)
+        self.made_bots.append(bot["user_id"])
+        return bot
+
+    def join(self, uid):
+        self.call(self.admin, "POST", f"/teams/{self.team}/members", {"team_id": self.team, "user_id": uid})
+        self.assertIn(self.call(self.admin, "POST", f"/channels/{self.ch}/members", {"user_id": uid})[0], (200, 201))
+
+    def mentions(self, uid):
+        return self.call(self.admin, "GET", f"/channels/{self.ch}/members/{uid}")[1]["mention_count"]
+
+    def post(self, text):
+        return self.call(self.admin, "POST", "/posts", {"channel_id": self.ch, "message": text})[1]
+
+    def test_rename_keeps_what_the_bot_has(self):
+        """Q2, Q3: the patch passes, the id, token, preference, membership and sidebar stay, nothing is posted."""
+        old, new = f"pr{self.sfx}-old", f"pr{self.sfx}-new"
+        uid = self.make_bot(self.col, old, description="probe desc")["user_id"]
+        tok = self.mint(uid)
+        self.join(uid)
+        self.assertEqual(self.call(tok, "PUT", f"/users/{uid}/preferences",
+                                   [{"user_id": uid, "category": "aimost", "name": "hb", "value": "alive"}])[0], 200)
+        mention = self.post(f"hello @{old} please")
+        cats = f"/users/{uid}/teams/{self.team}/channels/categories"
+        cats_before = self.call(tok, "GET", cats)[1]
+        ids_before = set(self.call(self.admin, "GET", f"/channels/{self.ch}/posts?per_page=200")[1]["posts"])
+        mentions_before = self.mentions(uid)
+
+        code, body = self.call(self.edge, "PUT", f"/bots/{uid}", {"username": new, "display_name": new})
+        self.note("rename by the edge", code, body)
+        self.assertEqual(code, 200)
+        self.assertEqual((body["user_id"], body["username"], body["display_name"], body["description"],
+                          body["owner_id"]), (uid, new, new, "probe desc", self.col_id),
+                         "the answer is the bot record: same id and owner, description untouched")
+
+        posts = self.call(self.admin, "GET", f"/channels/{self.ch}/posts?per_page=200")[1]["posts"]
+        fresh = [p["type"] for i, p in posts.items() if i not in ids_before]
+        self.note("posts that appeared in the channel with the rename", len(fresh), fresh)
+        self.assertEqual(fresh, [], "no system post, no 'changed username' line")
+        self.assertEqual(self.call(self.admin, "GET", f"/posts/{mention['id']}")[1]["message"], f"hello @{old} please",
+                         "the old mention keeps its text")
+        self.assertEqual(self.mentions(uid), mentions_before, "the rename itself notified nobody")
+
+        code, me = self.call(tok, "GET", "/users/me")
+        self.note("the old token after the rename", code, me["username"])
+        self.assertEqual((code, me["id"], me["username"]), (200, uid, new), "the token answers as the new login")
+        self.assertEqual(self.call(self.admin, "GET", f"/users/username/{old}")[0], 404, "the old login is free at once")
+        self.assertEqual(self.call(self.admin, "GET", f"/users/username/{new}")[1]["id"], uid)
+        self.assertEqual(self.call(tok, "GET", f"/users/{uid}/preferences/aimost/name/hb")[1]["value"], "alive",
+                         "the preference stays")
+        self.assertEqual(self.call(self.admin, "GET", f"/channels/{self.ch}/members/{uid}")[0], 200,
+                         "the channel membership stays")
+        self.assertEqual(self.call(tok, "GET", cats)[1], cats_before, "the sidebar stays")
+        live = [t for t in self.call(self.admin, "GET", f"/users/{uid}/tokens")[1] if t["is_active"]]
+        self.assertEqual(len(live), 1, "no token was revoked or added")
+
+        before = self.mentions(uid)
+        self.post(f"@{old} after the rename")
+        self.assertEqual(self.mentions(uid), before, "a new @<old> reaches nobody")
+        self.post(f"@{new} after the rename")
+        self.assertEqual(self.mentions(uid), before + 1, "a new @<new> reaches the bot")
+        self.note("mentions: @old after / @new after", self.mentions(uid) - before, "only @new counted")
+
+        # the same patch again is accepted and changes nothing; the bot's own session cannot make it
+        self.assertEqual(self.call(self.edge, "PUT", f"/bots/{uid}", {"username": new})[0], 200)
+        code, body = self.call(tok, "PUT", f"/bots/{uid}", {"username": new + "x"})
+        self.note("the bot patches itself", code, body)
+        self.assertEqual(code, 404)
+        self.assertEqual(self.call(tok, "GET", "/users/me")[1]["username"], new)
+
+    def test_taken_names_and_the_name_rule(self):
+        """Q1: a taken name answers 400 `username_exists`, the deleted ones count too; and what else the server
+        refuses (or half-applies)."""
+        a = self.make_bot(self.col, f"pt{self.sfx}-a")["user_id"]
+        _, gone = self.call(self.admin, "POST", "/users", {"username": f"pt{self.sfx}-gone", "password": "Passw0rd-it-gone",
+                                                          "email": f"gone{self.sfx}@example.test"})
+        self.assertEqual(self.call(self.admin, "PUT", f"/users/{gone['id']}/active", {"active": False})[0], 200)
+        dead = self.make_bot(self.col, f"pt{self.sfx}-dead")["user_id"]
+        self.call(self.admin, "POST", f"/bots/{dead}/disable")
+        live = self.make_bot(self.col, f"pt{self.sfx}-live")["username"]
+
+        def now():
+            return self.call(self.admin, "GET", f"/bots/{a}")[1]["username"]
+
+        start = now()
+        for what, name in (("a person", "outsider"), ("a live bot", live), ("a deactivated person", gone["username"]),
+                           ("a disabled bot", f"pt{self.sfx}-dead")):
+            code, body = self.call(self.edge, "PUT", f"/bots/{a}", {"username": name})
+            self.note("rename onto " + what, code, body)
+            self.assertEqual((code, body["id"]), (400, "app.user.save.username_exists.app_error"), what)
+            self.assertEqual(now(), start, "a taken name changed nothing")
+            code, held = self.call(self.edge, "GET", f"/users/username/{name}")
+            self.note("   the plan's lookup GET /users/username/<name>", code, held.get("delete_at") if code == 200 else "")
+            self.assertEqual(code, 200, "the lookup the dry run makes finds it, deactivated or not: 404 means free")
+
+        # the rule: 1 to 64 of a-z0-9._-, but a bot's address is `<login>@…`, so a dot may not lead, trail or double
+        sfx = self.sfx
+        for name in ((sfx + "a" * 58), "1" + sfx, "-" + sfx, sfx + "-", sfx + "_", f"{sfx}.b_c-d"):
+            code, body = self.call(self.edge, "PUT", f"/bots/{a}", {"username": name})
+            self.assertEqual(code, 200, (name, body))
+            self.assertEqual(now(), name)
+        for one in "abcdefghijklmnopqrstuvwxyz0123456789":       # names stay taken on the stand: take the first free one
+            if self.call(self.edge, "PUT", f"/bots/{a}", {"username": one})[0] == 200:
+                break
+        self.assertEqual(len(now()), 1, "a one-character login")
+        self.note("accepted shapes", 200, "1 and 64 chars, leading digit or dash, `.` `_` `-` inside")
+        for what, name in (("trailing dot", "abc."), ("leading dot", ".abc"), ("dot only", "a."), ("double dot", "a..b"), ("65 chars", "a" * 65),
+                           ("empty", ""), ("reserved all", "all"), ("reserved channel", "channel"),
+                           ("reserved system", "system"), ("reserved matterbot", "matterbot")):
+            before = now()
+            code, body = self.call(self.edge, "PUT", f"/bots/{a}", {"username": name})
+            self.note("rename to " + what, code, body["id"] if isinstance(body, dict) else body)
+            self.assertEqual(code, 400, what)
+            self.assertEqual(now(), before, what + " changed nothing")
+        # an upper-case name is answered 400 and STILL applied, in lower case: the patch is not atomic
+        code, body = self.call(self.edge, "PUT", f"/bots/{a}", {"username": f"PT-{sfx}Up"})
+        self.note("rename to upper case", code, body["id"])
+        self.assertEqual((code, body["id"]), (400, "model.bot.is_valid.username.app_error"))
+        self.assertEqual(now(), f"pt-{sfx}up", "a refused patch left the lower-cased login behind")
+
+    def test_foreign_bot_and_disabled_bot(self):
+        """Q4: a non-admin with manage_bots on a bot it does not own; Q11: a disabled bot, listed and renamed."""
+        base = f"pq{self.sfx}"
+        mine = self.make_bot(self.col, f"{base}-mine")["user_id"]
+        foreign = self.make_bot(IT["AIMOST_IT_TOKEN_OUTSIDER"], f"{base}-foreign")["user_id"]
+        code, body = self.call(self.col, "PUT", f"/bots/{foreign}", {"username": f"{base}-fx"})
+        self.note("manage_bots patches a bot of another person", code, body)
+        self.assertEqual((code, body["id"]), (404, "store.sql_bot.get.missing.app_error"), "refused as if it did not exist")
+        self.assertEqual(self.call(self.col, "GET", f"/bots/{foreign}")[0], 404)
+        self.assertEqual(self.call(self.admin, "GET", f"/bots/{foreign}")[1]["username"], f"{base}-foreign",
+                         "the foreign bot is untouched")
+        code, body = self.call(self.col, "PUT", f"/bots/{mine}", {"username": f"{base}-m2"})
+        self.note("manage_bots patches its own bot", code, body)
+        self.assertEqual((code, body["username"], body["display_name"]), (200, f"{base}-m2", f"{base}-mine"),
+                         "own bot: renamed, the display name stays when not sent")
+
+        self.call(self.admin, "POST", f"/bots/{mine}/disable")
+        listed = {}
+        for who, tok in (("edge", self.edge), ("non-admin owner", self.col)):
+            for q in ("", "?include_deleted=true"):
+                found, page, code = False, 0, 200
+                while True:                                     # the stand holds many bots: page like the edge will
+                    code, lst = self.call(tok, "GET", f"/bots{q}{'&' if q else '?'}page={page}&per_page=200")
+                    if code != 200 or not lst:
+                        break
+                    found, page = found or any(b["user_id"] == mine for b in lst), page + 1
+                listed[(who, q)] = (code, found)
+                self.note(f"GET /bots{q} paged as {who}: lists the disabled bot", *listed[(who, q)])
+        self.assertEqual(listed[("edge", "")], (200, False), "disabled bots are left out by default")
+        self.assertEqual(listed[("edge", "?include_deleted=true")], (200, True), "include_deleted lists them")
+        for q in ("", "?include_deleted=true"):
+            self.assertEqual(listed[("non-admin owner", q)], (403, False), "a non-admin cannot list bots at all")
+
+        code, body = self.call(self.edge, "PUT", f"/bots/{mine}", {"username": f"{base}-e2"})
+        self.note("the edge patches the disabled bot", code, body)
+        self.assertEqual((code, body["username"]), (200, f"{base}-e2"))
+        code, body = self.call(self.col, "PUT", f"/bots/{mine}", {"username": f"{base}-c2"})
+        self.note("the non-admin owner patches the disabled bot", code, body)
+        self.assertEqual((code, body["username"]), (200, f"{base}-c2"))
+        user = self.call(self.admin, "GET", f"/users/{mine}")[1]
+        self.note("the disabled bot afterwards", user["username"], {"delete_at": user["delete_at"]})
+        self.assertEqual(user["username"], f"{base}-c2")
+        self.assertGreater(user["delete_at"], 0, "the rename did not enable it")
+        self.assertGreater(self.call(self.edge, "GET", f"/bots/{mine}?include_deleted=true")[1]["delete_at"], 0)

@@ -2,10 +2,10 @@
 
 ## 0. Probe the server before any code (answers design Q1–Q4 and Q11)
 
-- [ ] Against the disposable Mattermost of `tests/integration/`: create a bot with a token, a preference, a channel membership and a post that mentions it; rename it with `PUT /bots/{id}` (`username`, `display_name`) using the edge's token; record the answer for a name a person holds and for a name a deactivated user holds (Q1), any system post or notification and how the old mention renders (Q2), and whether the token, the preference and the membership survive (Q3).
-- [ ] With a non-admin user granted `manage_bots` only, patch a bot it does not own and record the answer (Q4).
-- [ ] Disable a bot, list `GET /bots` with and without `include_deleted=true` (with the edge's token and with a non-admin owner's token), rename the disabled bot with `PUT /bots/{id}`, and record whether it is listed, whether the patch is accepted, and whether it is still disabled afterwards (Q11).
-- [ ] Record the answers in `design.md` (Q1–Q4 and Q11 closed) before group 2 starts.
+- [x] Against the disposable Mattermost of `tests/integration/`: create a bot with a token, a preference, a channel membership and a post that mentions it; rename it with `PUT /bots/{id}` (`username`, `display_name`) using the edge's token; record the answer for a name a person holds and for a name a deactivated user holds (Q1), any system post or notification and how the old mention renders (Q2), and whether the token, the preference and the membership survive (Q3).
+- [x] With a non-admin user granted `manage_bots` only, patch a bot it does not own and record the answer (Q4).
+- [x] Disable a bot, list `GET /bots` with and without `include_deleted=true` (with the edge's token and with a non-admin owner's token), rename the disabled bot with `PUT /bots/{id}`, and record whether it is listed, whether the patch is accepted, and whether it is still disabled afterwards (Q11).
+- [x] Record the answers in `design.md` (Q1–Q4 and Q11 closed) before group 2 starts.
 
 Verify: `AIMOST_IT=1 python3 -m unittest tests.test_admin_it.BotRenameProbe -v` — the check must catch: a token that stops answering after the rename, a membership or preference lost, a taken name the server accepts, a disabled bot missing from the `include_deleted=true` list, a disabled bot enabled by its rename, and a recorded answer the server does not give.
 
