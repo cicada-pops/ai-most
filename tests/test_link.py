@@ -691,6 +691,8 @@ class PrefixSuggestBotToken(PrefixWorld):
         self.assertIn("@ann-deploy → @anna-deploy", card["message"])
         self.assertNotIn("@tool", card["message"], "a shared bot is not in it")
         self.assertIn("listed by the edge", card["message"])
+        self.assertIn("a disabled one included", card["message"], "the card names where the edge's batch differs")
+        self.assertIn("leaves a bot someone else owns", card["message"])
 
     def test_the_unit_of_the_button_can_run_with_a_roles_bot_only(self):
         """No admin token and no admin-role bot: the command the press launches checks `--owner-id` with a role's bot

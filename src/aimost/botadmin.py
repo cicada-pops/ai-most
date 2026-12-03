@@ -1357,7 +1357,9 @@ def _rename_all(conn: Connection, api: Optional[Api], old: str, new: str, apply:
                if api is not None else "server: not asked (no token to read with)"]
         if not listed:
             out.append("the owner's bots are listed by the edge at the press (a bot's token lists none): the pairs below "
-                       "are this machine's roles")
+                       "are this machine's roles — the edge moves every bot of the owner under the prefix, a disabled one "
+                       "included (no token here answers for it), and leaves a bot someone else owns even when its token is "
+                       "on this machine, which keeps `--local --apply` refused until that role's token file is removed here")
         out += [f"  @{p['old']} → @{p['new']}" + _mark(p) + (" — renamed earlier" if p in earlier else "") for p in pairs]
         out += [f"  stays: {x}" for x in stay]
         lines, changing, _staying = _batch_local(conn, old, new, pairs, gone, False)
