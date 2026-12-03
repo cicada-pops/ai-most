@@ -251,6 +251,20 @@ class Bridge(IsolatedTest):
         y.loop_note(self.w.c.posts[self.root])
         self.assertEqual(json.loads((self.tmp / "t.loops.json").read_text()), {}, "not mine — the line goes")
 
+    def test_the_owner_after_a_login_change_still_gets_the_line(self):
+        x = self.link("ann")                      # OWNER in the connection is stale: the server says anna now
+        x.ctx.owner_login = "anna"
+        root = self.w.c.posts[self.root]
+        m = root["props"][P("loop_pause")]
+        m["owners"] = ["anna", "bob"]             # the edge writes the logins as the server has them now
+        m["sigs"] = {"*": looparb._hm(SECRET, looparb.canon(m, root["id"]))}
+        x.loop_note(root)
+        self.assertEqual(list(json.loads((self.tmp / "t.loops.json").read_text())), [self.root])
+        y = self.link("ann")                      # the same without the refreshed login: the old name is not in the mark
+        y.ctx.owner_login = "carol"
+        y.loop_note(root)
+        self.assertEqual(json.loads((self.tmp / "t.loops.json").read_text()), {})
+
 
 if __name__ == "__main__":
     unittest.main()

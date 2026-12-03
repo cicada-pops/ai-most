@@ -11,6 +11,7 @@ import types
 import urllib.parse
 from unittest.mock import patch
 
+import test_admin
 from fakemm import FakeMM
 from helpers import IsolatedTest
 
@@ -215,6 +216,28 @@ class StatusWho(Base):
         self.assertIn("@owner-deployer", who)
         self.assertNotIn("other-bot", who)
         self.assertEqual(self.run_cmd("agent", "UO", "status"), who)
+
+    def test_renamed_bot(self):
+        """@owner-ext-ai became @owner-ai-delegate (same id): the status answers for the role's new name (status spec,
+        "Status and the directory follow a rename")."""
+        self.mm.user("BR", "owner-ext-ai", bot=True, owner="UO")
+        self.beat("BR", "running", unread=1, age_s=20, role="ext-ai")
+        self.assertIn("@owner-ext-ai (ext-ai) — running", self.run_cmd("agent", "UO", "status ext-ai"))
+        self.mm.users["BR"]["username"] = "owner-ai-delegate"          # the server renamed the bot in place
+        # before the bridge restart the heartbeat still names the old role: the new name is found by the login
+        out = self.run_cmd("agent", "UO", "status ai-delegate")
+        self.assertIn("@owner-ai-delegate (ext-ai) — running · unread 1", out)
+        self.beat("BR", "running", unread=1, age_s=5, role="ai-delegate")    # the first write after the restart
+        out = self.run_cmd("agent", "UO", "status ai-delegate")
+        self.assertIn("- @owner-ai-delegate (ai-delegate) — running · unread 1", out, "the row under the new login, new role")
+        self.assertNotIn("ext-ai", out)
+        self.assertEqual(self.run_cmd("agent", "UO", "status owner-ai-delegate"), out, "by the full login as well")
+        self.assertEqual(self.run_cmd("agent", "UO", "status ext-ai"), "No bot for role `ext-ai`.")
+        who = self.run_cmd("agent", "UO", "who")
+        self.assertIn("@owner-ai-delegate", who)
+        self.assertNotIn("owner-ext-ai", who)
+        self.assertEqual(self.run_cmd("agent", "UC", "status owner-ai-delegate"), "@owner-ai-delegate is not your bot.",
+                         "still the owner's, nobody else's")
 
     def test_machine_off(self):
         at = time.time() - 2 * H
@@ -457,3 +480,34 @@ class Register(Base):
         method, path, body = api.call_args.args[1:]
         self.assertEqual((method, path, body["trigger"], body["team_id"]), ("PUT", "/commands/C", "telegram", "T"))
         self.assertEqual(output.getvalue(), "updated /telegram\n")
+
+
+class BotPrefix(test_admin.World):
+    """``/bot prefix`` after the prefix rename (commands spec, "A claimed bot prefix replaces the login in future bot
+    names"): the old prefix is held by nobody the moment the last bot has moved."""
+
+    def setUp(self):
+        super().setUp()
+        self.make_edge(EDGE_ADMIN_ORIGINS="bot-create=*;bot-prefix-rename=*")
+        self.eve = self.c.user("eve")
+
+    def say(self, user, text):
+        form = {"user_id": user, "user_name": self.c.users[user]["username"], "team_id": self.team,
+                "channel_id": self.pub, "text": text}
+        with patch.dict(os.environ, {"AIMOST_PLUGINS": "admin"}):
+            return commands.run(self.e, "bot", form)
+
+    def test_free_after_prefix_rename(self):
+        self.say(self.ann, "prefix ep")
+        self.press()
+        self.c.user("ep-review", bot=True, owner=self.ann)
+        self.say(self.ann, "prefix pn")
+        self.press()
+        self.assertEqual(self.adm.prefix_holder("ep"), "ann", "held while a bot carries it")
+        self.assertIn("is held by @ann", self.say(self.eve, "prefix ep"))
+        self.ask("bot-prefix-rename", {"owner": "ann", "prefix": "ep", "new_prefix": "pn"})
+        self.press()
+        self.assertEqual([b["username"] for b in self.c.bots.values() if b["username"].endswith("-review")], ["pn-review"])
+        self.assertIsNone(self.adm.prefix_holder("ep"), "no hold period")
+        self.assertIn("Claim of `ep` recorded", self.say(self.eve, "prefix ep"), "a first claim, right after")
+        self.assertIn("Ordered `@pn-docs`", self.say(self.ann, 'add docs "x"'), "the mover's next bot is named pn-")

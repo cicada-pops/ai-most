@@ -38,7 +38,7 @@ It is refused when the old name was taken in the meantime, naming who holds it; 
 `aimost bot rename <old> <new> [--shared] [--prefix <p>] [--via C]` builds both logins with `botadmin.bot_name`, so the prefix rule of D2 holds by construction; `--all` (D12) is the only form that changes a prefix.
 Without `--apply` it prints the plan: the server half, each local item with "present" or "not there", the role's open questions and unconsumed confirmations by count, the residue — and writes and sends nothing, as `aimost migrate` and `bot rm --purge` do.
 With `--apply` and an admin token it does the server half itself (D1, the refusals of D2), then the local half; with `--apply` and no admin token it sends the `bot-rename` request and says to run `--local --apply` after the press.
-`--local` touches nothing on the server and proves the server half with the role's own token: `GET /users/me` with the token file of `<old>` (or, on a resumed run, of `<new>`) must answer the new login.
+`--local` touches nothing on the server and proves the server half with the role's own token: `GET /users/me` with the token file of `<old>` — or of `<new>` while the rename record stands, because a crash left the moved file — must answer the new login; without the record the token file of `<new>` is no proof.
 While it answers the old login the press has not happened, and `--local` is refused; when the chat cannot be asked it is refused too — the local state never runs ahead of the server.
 
 ### D5. The local state and how each piece moves
@@ -67,7 +67,8 @@ The routes file `<connection>.routes` and `<config>/services` are hand-written f
 The order: checks; the rename record; the server half; stop the units (D8); the local half (D5); start the units; remove the record; print the residue.
 The server goes first so a refused patch leaves the machine untouched; the local half needs no server call.
 The rename record `<state>/rename/<old>.json` (`old`, `new`, connection, bot id) is written before the first write and removed after the last; while it exists, `aimost bot rename <old> <new>` resumes instead of refusing on "the old bot is not in the chat".
-Each step checks presence first and reports "moved" or "not there"; a second run of a finished rename is a no-op that says so.
+Each step checks presence first and reports "moved" or "not there"; a rerun that finds the record finishes the rename.
+There is no resume without the record or the old role's token file: a rerun of a finished rename is refused with exit 10 ("not in the chat") and writes nothing, since the new role's token alone cannot tell a finished rename from a live role of that name while the connection file and the shared files may still name a purged one.
 Server renamed, local not (a crash, or the press without `--local`): the old login answers 404 and the role's own token answers the new login, so the run plans only the local half.
 The reverse — local state already under the new name while the server still answers the old login — cannot come from this order; when found (a hand move), the run is refused naming both sides, and `--local` is refused by D4's check.
 A collision — files of the new name that the record does not explain — is refused before any write, naming them.
@@ -116,6 +117,7 @@ A role's local state is keyed by its role name, not its login (`token_path`, `li
 
 Every target is checked before the first write; one invalid or taken target refuses the batch, and no record is written.
 The server pairs run in the order of the old logins, then one local half with the units stopped once; the record `<state>/rename/prefix-<old>.json` keeps the pairs with ids, so a rerun skips a pair whose id already answers the new login.
+Every run that writes — the server pairs and `--local --apply` alike — holds one lock per old prefix on the machine and a second run is refused (exit 1), so the button's unit and a hand-run `--local` never move the inbox and the asks twice.
 On the edge the card's fingerprint binds the pairs and ids; a partial run is one `partial` journal line, and a new request recomputes the batch from the server.
 
 ### D15. The old prefix afterwards — released at once (maintainer, 03.12)
@@ -134,21 +136,30 @@ The edge's rollback renames the whole batch back within 24 h; past it, the rever
 The batch renames every bot of the owner under `<old>-`, enabled or disabled; the dry run, the card and the CLI list a disabled bot's pair with the marker "disabled", and the bot stays disabled after its rename.
 The single `bot-rename` keeps refusing a disabled bot (D2): only the batch moves one, so a prefix is never left half-used by retired bots.
 The read that finds the batch is `GET /bots?include_deleted=true` paged, filtered by `owner_id`; the edge's `_live_bots` and the bridge's lists call `GET /bots` without it, which the server answers without disabled bots (`include_deleted` defaults to false in the `getBots` handler of `server/channels/api4/bot.go`), so the batch needs its own read and the path list gains the `include_deleted` parameter for `GET /bots`, for `bot-prefix-rename` only.
-Found in the server's source, not yet seen on a server: `App.PatchBot` loads the bot with `GetBot(…, includeDeleted=true)` and has no check on `delete_at` (`server/channels/app/bot.go`), so a patch of a disabled bot should pass; the handler's `SessionHasPermissionToManageBot` was not read for disabled bots.
-The probe of group 0 renames a disabled bot and records the answer (Q11); until it does, a disabled bot whose patch the server refuses makes the batch `partial`, naming that pair.
+The probe of group 0 saw it on a server (Q11): `PUT /bots/{id}` of a disabled bot answers `200` for the edge's token and for a non-admin owner and leaves it disabled, and `GET /bots?include_deleted=true` lists it for the edge's token only.
 
 ### D18. The bridge suggests the prefix rename after a login change (maintainer, 03.12)
 
 Where: in the bridge (`aimost link`), at its start and then once an hour per connection.
-The check: the owner id is the one id that owns the connection's bots named under `OWNER` (`GET /bots/{id}` of each bot the connection holds a token for, shared bots left out); `GET /users/{owner id}` answers the person's current login; the login changed when it differs from `OWNER` — `OWNER` answering 404 or another person's id both count.
+The check: the owner id is the person `OWNER` names, remembered by id in `<state>/link/<connection>.owner.json` (the login and the id it answered) the first time it answers as a person; a later start whose `OWNER` is the remembered login takes that id, `GET /users/{owner id}` answers the person's current login, and the login changed when it differs from `OWNER` — `OWNER` answering 404 or another person's id both count.
+Without a memory (a bridge started after the login change) the person `OWNER` answers as is the owner and is remembered; the bots' owner, as the admin token of this machine reads it (`GET /bots/{id}`), never takes that place away, because an earlier admin's ownership of the bots, or bots made before the account existed, say nothing about whose words are the owner's.
+One stop remains, for a stranger who took the stale login of a single-person install: the admin token's own holder made every bot named under `OWNER`, is another person than the one `OWNER` answers as, and that account's `create_at` is later than the earliest `create_at` of those bots (both milliseconds as the server answers them, verified on Mattermost 12.1.0 for users and bot records).
+The bridge then stops, naming `OWNER` and the one action that helps: set `OWNER` to the holder's login, or write the owner's id into `<state>/link/<connection>.owner.json`.
+Where `OWNER` answers nobody, the one id other than the admin token's holder that owns the bots is the owner; with none, the bridge stops as today.
+Accepted: without a memory, a stranger who took the stale login passes as the owner unless the stop applies — a machine with no admin token, bots made by another account than the holder's, or a stranger older than the bots; only the memory tells them apart then.
+A bot's own token reads no bot record (Q13), so a bridge with neither a memory nor an admin token takes the person `OWNER` answers as, as it did before this change.
 Today the bridge stops at start when `OWNER` answers 404 ("renamed?", `link.py`); with this change it resolves the owner by that id instead, counts only that id's words as the owner's (never the stale login, which another person may take), and serves as usual while the suggestion waits.
-When the bots name no common owner id, the bridge stops as today.
+When `OWNER` answers nobody and the bots name no one owner, or the one stop above applies, the bridge stops as today.
 Who gets the card: the owner alone, in the direct messages between the owner (by id) and the connection's service bot (`BOT_SERVICE`), or the first bot of the batch by login order when there is none.
 The card's text: "Your login changed: `<old>` → `<new>`", then the dry run of `aimost bot rename --all <old> <new>` — every `@<old>-<rest> → @<new>-<rest>` pair, a disabled bot's pair marked "disabled", the bots that stay and why, every target already taken with its holder, the roles whose names change — what stays (ids, tokens, posts, threads, channels), and the command it stands for; the buttons are "✅ Rename" and "❌ Not now".
 When the dry run refuses (a taken target, an empty batch), the card says why and carries no rename button.
 Dedup: the bridge keeps `<state>/prefix-suggest/<connection>.json` (`old`, `new`, the pairs with ids, the post id, the answer); a card is posted once per `old → new` and is not posted again by a restart or the hourly check while the mark names the same change, nor after "❌ Not now"; a new card comes only for a different `new`, and none while a batch record `prefix-<old>.json` exists.
 The press counts only by the owner's id — co-owners and confirmers of the connection do not count.
 The press runs the batch through the same path as the owner typing `aimost bot rename --all <old> <new> --apply`, in a transient user unit (`systemd-run --user`), because that path stops the bridge's own unit: with an admin token the run renames the pairs and moves the local state; without one it sends the one `bot-prefix-rename` request, whose card and ✅ at the edge are the same confirmation as from the CLI, and the result in the direct messages names `aimost bot rename --all <old> <new> --local --apply` for after that press.
+The command carries `--owner-id <id>` of the owner the card found by id, because `OWNER` may be stale after a login change: the server must answer that id with a person who is `OWNER` or holds `<new>`, else the run is refused with 2 and nothing is written.
+The check reads `GET /users/{id}` with the admin token, else the admin role's bot, else any bot of this machine (Q13: every bot token answers it).
+The request itself goes only through the admin role's bot (`ADMIN_BOT`, else `admin`), the one account the edge takes admin requests from, so a machine with neither an admin token nor that bot gets the card without a button: it says what is missing and names the command to run where the admin token is.
+A role's bot cannot stand in for the admin role's bot, so a machine with only role bots offers no button; the card is offered again once the admin role's bot or an admin token is there.
 The card's fingerprint binds the pairs and ids: a press after the batch changed is refused, and the card is replaced by one with the fresh dry run.
 Nothing is renamed and nothing local moves until the press.
 The mark is removed when the batch finishes.
@@ -167,12 +178,31 @@ The mark is removed when the batch finishes.
 
 ## Open questions for the maintainer
 
-- Q1. Does `PUT /bots/{id}` with a new `username` answer 400 or 409 when the name is taken, and does it check uniqueness against deleted users too (the probe records it)?
-- Q2. Does a username change leave a system post or a notification anywhere, and do old `@<old>` mentions stay plain text (the probe records it)?
-- Q3. Do the bot's tokens, preferences (the heartbeat), sidebar state and channel memberships survive a username change unchanged (the probe checks a token before and after)?
-- Q4. Does `SessionHasPermissionToManageBot` let a non-admin holder of `manage_bots` rename a bot they do not own, or does that need `manage_others_bots` (`app/bot.go` not read)?
+- Q1 (closed, probed 03.12 on Mattermost 12.1.0, `BotRenameProbe`).
+  A taken new name answers `400` with id `app.user.save.username_exists.app_error`, never `409`, and the login stays as it was.
+  A deleted user counts: a deactivated person, a disabled bot and a live bot or person are all refused alike.
+  `GET /users/username/<name>` finds the deactivated person and the disabled bot too (`200`, `delete_at` set), so the plan's "`404` means free" rule covers them.
+  The server's own name rule for a bot is wider on length and narrower on dots than the spec's: 1 to 64 of `a-z0-9._-` pass, and a leading digit or dash too, but a dot that leads, trails or doubles (`.a`, `a.`, `a..b`) answers `400` `model.user.is_valid.email.app_error`, because the bot's address is built from the login; `all`, `channel`, `system`, `matterbot`, 65 characters and the empty name answer `400` `model.user.is_valid.username.app_error`.
+  An upper-case name answers `400` `model.bot.is_valid.username.app_error` and the login is still changed, lower-cased: a patch that answers `400` can have written, so only the read-back decides.
+- Q2 (closed, probed 03.12).
+  The rename leaves no system post and no new post of any kind in the channel, and the bot's mention counter does not move.
+  An old post keeps its text `@<old>`; a new `@<old>` mention reaches nobody (the login is free at once: `GET /users/username/<old>` answers `404`), a new `@<new>` mention reaches the bot.
+- Q3 (closed, probed 03.12).
+  After `PUT /bots/{id}` by the edge's token (`username` and `display_name`) the answer is `200` with the bot record: the same `user_id` and `owner_id`, the new login and display name, the `description` untouched.
+  The bot's token answers `GET /users/me` as the new login with the same id and stays the only active token; the preference (`aimost`/`hb`), the channel membership and the sidebar categories are unchanged.
+  The same patch repeated answers `200`; the bot's own token cannot patch itself (`404`), as the edge's account being human already assumes.
+- Q4 (closed, probed 03.12).
+  A non-admin holding `manage_bots` and `create_bot` (making a bot needs both) renames its own bot (`200`) but gets `404` `store.sql_bot.get.missing.app_error` on a bot of another person, for `GET` and `PUT` alike, and the bot is untouched; no `manage_others_bots` is involved and the edge's own owner check stays the only guard that tells a refusal from a missing bot.
 - Q5. Should answers and confirmations addressed to the old name be followed — an `old → new` alias the bridge consults wherever it reads `props.agent` — instead of the plan's warning?
 - Q6. Does `claude --resume <id> -n <name>` set the resumed session's title, so the residue can give one command instead of resume plus `/rename`?
 - Q7. Is rewriting exact role entries in `CO_OWNERS`, `CONFIRMERS` and `HOURS` (D6) wanted, or should the rename only name them?
-- Q11. Does the server accept `PUT /bots/{id}` for a disabled bot, for the edge's token and for a non-admin owner holding `manage_bots`, and does `GET /bots?include_deleted=true` list disabled bots for a token without `read_others_bots` (the probe records it; D17)?
+- Q11 (closed, probed 03.12).
+  `GET /bots` as the edge's token leaves a disabled bot out and `GET /bots?include_deleted=true` lists it, found by paging with `page` and `per_page`.
+  A non-admin owner holding `manage_bots` cannot list at all: `403` with and without `include_deleted`, so the batch read is the edge's alone.
+  `PUT /bots/{id}` of a disabled bot is accepted with `200` for the edge's token and for the non-admin owner, and the user's `delete_at` is still set afterwards: the rename does not enable it.
+- Q13 (closed, probed 03.12 on Mattermost 12.1.0, the disposable stack).
+  A bot's own token, the only credential the bridge holds without an admin token, gets: `GET /bots/{own id}` `404` `store.sql_bot.get.missing.app_error` (a bot is not its own owner), with and without `include_deleted`; `GET /bots/{another bot's id}` `404` alike; `GET /bots` and `GET /bots?include_deleted=true` `403` `api.context.permissions.app_error`; `GET /users/{id}` `200` for itself and for another bot (`is_bot`, `username`, `bot_description`, no owner field); `GET /users/me` and `GET /users/username/<login>` `200`.
+  The admin token reads `GET /bots/{id}` with `owner_id`.
+  A non-admin person cannot create a bot (`POST /bots` `403`) without `create_bot`, so a bot's owner is an admin or a person given that permission.
+  So no bot token can read who owns a bot: the owner is remembered by id (D18) or read with the admin token, and the bot-token paths that list bots (`GET /bots…`) are refused on a real server and need the admin token or the edge.
 - Q12. After the press of the suggestion without an admin token, should the bridge also run the local half itself once the edge's batch is done, instead of naming `--local --apply` (D18)?

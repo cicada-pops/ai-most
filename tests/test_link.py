@@ -15,11 +15,14 @@ from contextlib import redirect_stderr
 from datetime import datetime
 from unittest import mock
 
+import fakechat
 from helpers import IsolatedTest
 from itenv import IT, requires_mattermost
 
-from aimost import askstore, commands, heartbeat, hours, inbox, link, linkctx, paths
+from aimost import (askstore, cli_bot, commands, connections, dispatch, heartbeat, hours, inbox, link, linkctx, paths,
+                    prefixsuggest, services)
 from aimost import mattermost as mm
+from aimost_admin import request
 
 
 # ── offline: routes and the rules a pass applies ───────────────────────────────────────────────────────────────────────
@@ -416,6 +419,475 @@ class RefusedAlert(IsolatedTest):
 def owner_api(method, path, body=None, token=None):
     return mm.api({"NAME": "it", "URL": IT["AIMOST_IT_URL"]}, method, path, body,
                   token=token or IT["AIMOST_IT_TOKEN_OWNER"])
+
+
+class PrefixWorld(IsolatedTest):
+    """The world of the prefix-rename suggestion (status spec, "The bridge suggests the prefix rename after the owner's
+    login changed"): a fake server where the owner's id answers a new login and a bot's token reads no bot record, like the
+    real one (design Q13); the unit that runs the rename is a recorded seam — nothing real starts. ``ADMIN`` — this machine
+    holds an admin token (an account that lists bots); else it holds only the bots' tokens and remembers the owner."""
+
+    ADMIN = True
+
+    ENV = "URL=http://srv\nTEAM=t\nOWNER=ann\nSESSIONS=review,deploy,tool\nBOT_SERVICE=ann-deploy\nCO_OWNERS=*:cathy\n"
+
+    def setUp(self):
+        super().setUp()
+        linkctx._ctx.clear()
+        self.addCleanup(linkctx._ctx.clear)
+        os.environ["AIMOST_NO_RESTART"] = "1"
+        self.addCleanup(os.environ.pop, "AIMOST_NO_RESTART", None)
+        self.chat = fakechat.Chat()
+        self.team = self.chat.team("t")
+        self.ann = self.chat.user("ann")
+        self.cathy = self.chat.user("cathy")
+        self.bot = {"review": self.chat.user("ann-review", bot=True, owner=self.ann),
+                    "deploy": self.chat.user("ann-deploy", bot=True, owner=self.ann),
+                    "tool": self.chat.user("tool", bot=True, owner=self.cathy)}       # shared: no prefix, someone else's
+        self.old = self.chat.user("ann-old", bot=True, owner=self.ann, deleted=True)
+        self.root = self.chat.user("root")                  # the admin account: a person's token lists bots
+        self.tok = {"tok-" + r: i for r, i in self.bot.items()}
+        self.tok["tok-root"] = self.root
+        cfg = self.tmp / "config"
+        (cfg / "connections").mkdir(parents=True)
+        (cfg / "connections" / "t.env").write_text(self.ENV)
+        (cfg / "bots" / "t").mkdir(parents=True)
+        if self.ADMIN:
+            (cfg / "admin").mkdir(parents=True)
+            (cfg / "admin" / "t").write_text("tok-root")
+        for r in self.bot:
+            (cfg / "bots" / "t" / r).write_text("tok-" + r)
+        ib = self.tmp / "state" / "inbox"
+        ib.mkdir(parents=True)
+        (ib / "review.jsonl").write_text('{"n":1}\n')
+        if not self.ADMIN:
+            linkctx.remember_owner({"NAME": "t", "OWNER": "ann"}, self.ann)   # an earlier start saw `ann` answer as this person
+        self.chat.users[self.ann]["username"] = "anna"      # the server renamed the person; the connection still says ann
+        self.launched = []
+        for p in (mock.patch.object(mm, "api", self._api),
+                  mock.patch.object(dispatch, "agents_list", lambda: []),
+                  mock.patch.object(services, "served", lambda: {}),
+                  mock.patch.object(prefixsuggest, "launch", lambda unit, argv: self.launched.append((unit, argv)))):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _api(self, conn, method, path, body=None, token=None):
+        if token in self.tok:
+            self.chat.me = self.tok[token]
+        if path == "/users/me":
+            return self.chat.users[self.chat.me]
+        return self.chat(method, path, body)
+
+    def conn(self):
+        return connections.connections()["t"]
+
+    def link(self):
+        return link.Link(self.conn())
+
+    def cards(self):
+        return [p for p in self.chat.posts.values() if p["props"].get("aimost_question")]
+
+    def posted(self):
+        return [w for w in self.chat.writes if w[0] == "POST" and w[1] == "/posts"]
+
+    def local_tree(self):
+        return {str(p.relative_to(self.tmp)): p.read_bytes() for p in sorted(self.tmp.rglob("*"))
+                if p.is_file() and "state/link" not in str(p) and "prefix-suggest" not in str(p)}
+
+    def press(self, x, uid, option, card=None):
+        card = card or self.cards()[-1]
+        by = self.chat.users[uid]["username"]
+        card["props"]["aimost_answers"] = {"1": {"option": option, "by": by, "user_id": uid, "at": int(time.time() * 1000)}}
+        card["update_at"] = card["create_at"] + 5
+        x.on_post(json.loads(json.dumps(card)), card["props"]["agent"], {"since": 0, "seen": [], "got": []},
+                  {"type": "D"}, 0)
+
+class PrefixSuggest(PrefixWorld):
+    def test_login_change_one_card(self):
+        before = self.local_tree()
+        x = self.link()                       # the old code stops here: OWNER=ann does not answer as the owner
+        self.assertEqual(x.owner, self.ann, "the owner is found by the id that owns the bots, shared bots left out")
+        prefixsuggest.tick(x)
+        (card,) = self.cards()
+        self.assertEqual(self.chat.members[card["channel_id"]], {self.ann, self.bot["deploy"]},
+                         "the direct messages of the owner and the service bot")
+        self.assertEqual(card["user_id"], self.bot["deploy"])
+        m = card["message"]
+        self.assertIn("Your login changed: `ann` → `anna`", m)
+        self.assertIn("@ann-review → @anna-review", m)
+        self.assertIn("disabled", next(l for l in m.splitlines() if "@ann-old → @anna-old" in l))
+        names = [a["name"] for att in card["props"]["attachments"] for a in att.get("actions", [])]
+        self.assertEqual(names[:2], ["✅ Rename", "❌ Not now"])
+        self.assertEqual([w for w in self.chat.writes if w[0] in ("PUT", "DELETE")], [], "no bot patched, no post edited")
+        self.assertEqual(len(self.posted()), 1, "no request posted either: one card and nothing else")
+        self.assertEqual(self.local_tree(), before, "no local file moved")
+        self.assertEqual(self.launched, [], "nothing runs before the press")
+        mark = json.loads((self.tmp / "state" / "prefix-suggest" / "t.json").read_text())
+        self.assertEqual((mark["old"], mark["new"], mark["post"], mark["answer"]), ("ann", "anna", card["id"], ""))
+        self.assertEqual(sorted(p["old"] for p in mark["pairs"]), ["ann-deploy", "ann-old", "ann-review"])
+
+    def test_card_only_to_the_owner(self):
+        x = self.link()
+        prefixsuggest.tick(x)
+        direct = [w for w in self.chat.writes if w[1] == "/channels/direct"]
+        self.assertEqual([sorted(w[2]) for w in direct], [sorted([self.bot["deploy"], self.ann])])
+        self.assertNotIn(self.cathy, self.chat.members[self.cards()[0]["channel_id"]])
+
+    def test_dedup(self):
+        for _ in range(3):                                     # restarts
+            linkctx._ctx.clear()
+            prefixsuggest.tick(self.link())
+        x = self.link()
+        for t in (1000.0, 1000.0 + prefixsuggest.CHECK_S + 1, 1000.0 + 2 * prefixsuggest.CHECK_S + 2):    # hourly checks
+            prefixsuggest.tick(x, now=t)
+        self.assertEqual(len(self.cards()), 1)
+        self.press(x, self.ann, 2)                             # ❌ Not now
+        for t in (9000.0, 9000.0 + prefixsuggest.CHECK_S + 1):
+            prefixsuggest.tick(x, now=t)
+        linkctx._ctx.clear()
+        prefixsuggest.tick(self.link())
+        self.assertEqual(len(self.cards()), 1, "none after Not now")
+        self.assertEqual(self.launched, [])
+        self.chat.users[self.ann]["username"] = "annie"        # a different change: one new card
+        prefixsuggest.tick(x, now=99000.0)
+        self.assertEqual(len(self.cards()), 2)
+        self.assertIn("`ann` → `annie`", self.cards()[-1]["message"])
+
+    def test_press_runs_the_batch(self):
+        x = self.link()
+        prefixsuggest.tick(x)
+        self.press(x, self.cathy, 1)                           # a co-owner's press
+        self.assertEqual(self.launched, [], "changes nothing")
+        self.press(x, self.ann, 1)
+        (unit, argv), = self.launched
+        self.assertIn("--", argv)
+        self.assertEqual(argv[argv.index("--") + 4:],
+                         ["bot", "rename", "--all", "ann", "anna", "--apply", "--via", "t",
+                          "--owner-id", self.ann])
+        self.assertTrue(unit.startswith("aimost-prefix-rename"))
+        self.assertEqual([w for w in self.chat.writes if w[0] == "PUT" and w[1].startswith("/bots/")], [],
+                         "the bridge itself renames nothing: the unit does")
+        said = [p for p in self.chat.posts.values() if p["root_id"] == self.cards()[0]["id"]]
+        self.assertEqual(len(said), 1, "the owner is told in the card's thread that it started")
+        self.press(x, self.ann, 1)
+        self.assertEqual(len(self.launched), 1, "a press is taken once")
+
+    def test_only_the_owners_press_counts(self):
+        x = self.link()
+        prefixsuggest.tick(x)
+        self.press(x, self.bot["tool"], 1)                     # not even a person
+        self.press(x, self.chat.user("mallory"), 1)
+        self.assertEqual(self.launched, [])
+
+    def test_changed_before_press(self):
+        x = self.link()
+        prefixsuggest.tick(x)
+        first = self.cards()[0]
+        self.chat.user("ann-new", bot=True, owner=self.ann)    # between the card and the press
+        self.press(x, self.ann, 1)
+        self.assertEqual(self.launched, [], "refused: nothing is renamed")
+        (fresh,) = self.cards()            # the old one lost its question marks: it can no longer be pressed
+        self.assertNotEqual(fresh["id"], first["id"], "replaced by a card with the fresh dry run")
+        self.assertIn("@ann-new → @anna-new", fresh["message"])
+        self.assertIn("Replaced", first["message"], "the old card says so and carries no buttons")
+        self.assertEqual(first["props"]["attachments"], [])
+        self.press(x, self.ann, 1, card=fresh)
+        self.assertEqual(len(self.launched), 1, "the fresh card runs")
+
+    def test_a_refused_dry_run_has_no_rename_button(self):
+        self.chat.user("anna-review")                          # a target a person holds
+        x = self.link()
+        prefixsuggest.tick(x)
+        (post,) = [p for p in self.chat.posts.values() if "Your login changed" in p["message"]]
+        self.assertIn("anna-review", post["message"])
+        self.assertFalse(post["props"].get("attachments"), "no buttons")
+
+    def test_no_card_while_a_batch_record_exists_and_the_mark_goes_with_the_change(self):
+        rec = self.tmp / "state" / "rename" / "prefix-ann.json"
+        rec.parent.mkdir(parents=True)
+        rec.write_text(json.dumps({"old": "ann", "new": "anna", "pairs": []}))
+        x = self.link()
+        prefixsuggest.tick(x, now=1000.0)
+        self.assertEqual(self.cards(), [])
+        rec.unlink()
+        prefixsuggest.tick(x, now=5000.0)
+        self.assertEqual(len(self.cards()), 1)
+        mark = self.tmp / "state" / "prefix-suggest" / "t.json"
+        self.assertTrue(mark.is_file())
+        (self.tmp / "config" / "connections" / "t.env").write_text(self.ENV.replace("OWNER=ann", "OWNER=anna"))
+        linkctx._ctx.clear()
+        prefixsuggest.tick(self.link())                         # the batch finished: OWNER follows the login
+        self.assertFalse(mark.exists(), "removed when the batch finishes")
+
+    def test_no_common_owner_stops_as_before(self):
+        self.chat.bots[self.bot["deploy"]]["owner_id"] = self.cathy        # the bots name two owners
+        self.chat.users[self.ann]["username"] = "someone-else"
+        c = self.conn()
+        with self.assertRaises(SystemExit) as e:
+            link.Link(c)
+        self.assertIn("OWNER=ann", str(e.exception))
+
+    def test_the_hook_runs_in_the_pass(self):
+        x = self.link()
+        self.assertIn(prefixsuggest.tick, link.TICK_HOOKS)
+        with redirect_stderr(io.StringIO()):
+            x.once()                                           # the fake has no channel list: the passes fail, the hook runs
+        self.assertEqual(len(self.cards()), 1)
+
+    def test_the_unit_posts_the_result_in_the_cards_thread(self):
+        x = self.link()
+        prefixsuggest.tick(x)
+        self.press(x, self.ann, 1)
+        (unit, argv), = self.launched
+        done = types.SimpleNamespace(returncode=0, stdout="prefix ann → anna: 3 bot(s)\nresidue:\n", stderr="")
+        with mock.patch.object(prefixsuggest.subprocess, "run", return_value=done):
+            self.assertEqual(prefixsuggest.main(argv[argv.index("-m") + 2:]), 0)
+        last = max(self.chat.posts.values(), key=lambda p: p["create_at"])
+        self.assertEqual(last["root_id"], self.cards()[0]["id"])
+        self.assertIn("finished", last["message"])
+        self.assertIn("3 bot(s)", last["message"])
+
+
+    def test_a_refusal_card_is_offered_again_once_the_cause_is_gone(self):
+        p = self.chat.user("anna-review")                      # a taken target: a card without a button
+        x = self.link()
+        prefixsuggest.tick(x, now=1000.0)
+        (refusal,) = [q for q in self.chat.posts.values() if "Your login changed" in q["message"]]
+        prefixsuggest.tick(x, now=1000.0 + prefixsuggest.CHECK_S + 1)
+        self.assertEqual(len(self.chat.posts), 1, "still refused for the same cause: no second card")
+        self.chat.users[p]["username"] = "zz-moved"            # the owner fixed it
+        prefixsuggest.tick(x, now=1000.0 + 2 * prefixsuggest.CHECK_S + 2)
+        (card,) = self.cards()
+        self.assertIn("Replaced", self.chat.posts[refusal["id"]]["message"], "the refusal card says it is replaced")
+        self.assertIn("@ann-review → @anna-review", card["message"], "a card with the button")
+        self.press(x, self.ann, 2)                             # Not now: nothing more after it
+        prefixsuggest.tick(x, now=1000.0 + 3 * prefixsuggest.CHECK_S + 3)
+        self.assertEqual(len(self.cards()), 1)
+
+
+class PrefixSuggestBotToken(PrefixWorld):
+    """A machine with only the bots' tokens — what a bridge has without an admin token: no bot record is readable
+    (design Q13), so the owner comes from the memory and the card names this machine's roles."""
+
+    ADMIN = False
+
+    def setUp(self):
+        super().setUp()
+        self.admin_bot = self.chat.user("ann-admin", bot=True, owner=self.ann)       # the admin role's bot: it sends the request
+        self.tok["tok-admin"] = self.admin_bot
+        (self.tmp / "config" / "bots" / "t" / "admin").write_text("tok-admin")
+
+    def test_without_a_memory_and_an_admin_token_the_person_owner_answers_as_is_the_owner(self):
+        """Design D18: such a bridge cannot tell a stranger who took the stale login from the owner, and takes the person
+        OWNER answers as, as before the login-change work."""
+        (self.tmp / "state" / "link" / "t.owner.json").unlink()
+        stranger = self.chat.user("ann")
+        x = self.link()
+        self.assertEqual(x.owner, stranger)
+
+    def test_without_an_admin_token_and_an_admin_role_bot_the_card_has_no_button(self):
+        """The press would run a command that cannot send its request (`request.send` needs the admin role's bot, exit 2):
+        the card says what is missing and offers no button — and the real `request.send` agrees with it."""
+        (self.tmp / "config" / "bots" / "t" / "admin").unlink()
+        x = self.link()
+        prefixsuggest.tick(x)
+        self.assertEqual(self.cards(), [], "no card with buttons")
+        (card,) = [q for q in self.chat.posts.values() if "Your login changed" in q["message"]]
+        self.assertEqual(card["props"].get("attachments", []), [])
+        self.assertIn("neither an admin token nor a bot of the admin role", card["message"])
+        with self.assertRaises(request.RequestError) as e:                  # the command of the button: no way to send
+            request.send(self.conn(), request.bot_request(self.conn(), "", self.ann, "", (), False, origin=self.ann,
+                                                           prefix_rename=("ann", "anna")))
+        self.assertIn("no bot of the admin role", str(e.exception))
+        prefixsuggest.tick(x, now=1000.0 + prefixsuggest.CHECK_S + 1)
+        self.assertEqual(len(self.chat.posts), 1, "the hourly check does not post it again while the mark stands")
+
+    def test_the_admin_role_bot_alone_gives_the_card_its_button(self):
+        x = self.link()
+        prefixsuggest.tick(x)
+        (card,) = self.cards()
+        self.assertEqual([a["name"] for att in card["props"]["attachments"] for a in att.get("actions", [])][:2],
+                         ["✅ Rename", "❌ Not now"])
+
+    def test_the_stale_login_is_not_the_owners(self):
+        stranger = self.chat.user("ann")                       # another person takes the login the connection still names
+        x = self.link()
+        self.assertEqual(x.owner, self.ann)
+        self.assertEqual(x.role(stranger), "person", "a stale OWNER's words are not the owner's")
+        self.assertEqual(x.role(self.ann), "owner")
+        self.assertEqual(x.person_set({"person": "owner", "role": "review"}), {"anna", "cathy"})
+
+    def test_a_bot_token_finds_the_owner_by_the_memory_and_the_card_has_a_button(self):
+        x = self.link()                                        # GET /bots/{id} is 404 for a bot, GET /bots 403
+        self.assertEqual(x.owner, self.ann)
+        self.assertEqual(x.ctx.owner_login, "anna")
+        prefixsuggest.tick(x)
+        (card,) = self.cards()
+        names = [a["name"] for att in card["props"]["attachments"] for a in att.get("actions", [])]
+        self.assertEqual(names[:2], ["✅ Rename", "❌ Not now"], "the edge path is reachable: a card with the button")
+        self.assertIn("@ann-review → @anna-review", card["message"])
+        self.assertIn("@ann-deploy → @anna-deploy", card["message"])
+        self.assertNotIn("@tool", card["message"], "a shared bot is not in it")
+        self.assertIn("listed by the edge", card["message"])
+        self.assertIn("a disabled one included", card["message"], "the card names where the edge's batch differs")
+        self.assertIn("leaves a bot someone else owns", card["message"])
+
+    def test_the_unit_of_the_button_can_run_with_a_roles_bot_only(self):
+        """No admin token: the command the press launches checks `--owner-id` with a role's bot
+        (`GET /users/{id}` answers a bot token, design Q13) and sends the one request."""
+        x = self.link()
+        prefixsuggest.tick(x)
+        self.press(x, self.ann, 1)
+        (unit, argv), = self.launched
+        inner = argv[argv.index("-m", argv.index("--")) + 2:]          # after `python -m aimost`
+        sent = []
+        err = io.StringIO()
+        with mock.patch.object(request, "send", lambda conn, req, **kw: sent.append(req) or "admin: dry run ready, confirmation post x waits for a press."), \
+                mock.patch("sys.stdout"), mock.patch("sys.stderr", err):
+            rc = cli_bot.main(inner[1:])
+        self.assertEqual((rc, err.getvalue()), (0, ""))
+        self.assertEqual(len(sent), 1)
+        self.assertEqual((sent[0]["action"], sent[0]["target"]),
+                         ("bot-prefix-rename", {"owner": "anna", "prefix": "ann", "new_prefix": "anna"}))
+
+    def test_the_card_is_computed_the_way_the_unit_runs(self):
+        """The unit keeps no AIMOST_ADMIN_TOKEN (``launch`` drops secrets): a token only in the bridge's environment does
+        not make the card read the batch with it — the unit would take the edge path."""
+        with mock.patch.dict(os.environ, {"AIMOST_ADMIN_TOKEN": "tok-root"}):
+            x = self.link()
+            prefixsuggest.tick(x)
+        (card,) = self.cards()
+        self.assertIn("listed by the edge", card["message"])
+
+    def test_one_unit_per_old_prefix_and_only_unit_safe_characters(self):
+        self.assertEqual(prefixsuggest.unit_name("one", "ann"), prefixsuggest.unit_name("two", "ann"))
+        self.assertEqual(prefixsuggest.unit_name("a b/c", "x y;z"), "aimost-prefix-rename-x_y_z")
+
+    def test_without_a_memory_and_an_admin_token_the_bridge_stops(self):
+        (self.tmp / "state" / "link" / "t.owner.json").unlink()
+        with self.assertRaises(SystemExit) as e:
+            link.Link(self.conn())
+        self.assertIn("OWNER=ann", str(e.exception))
+
+    def test_a_memory_whose_person_is_gone_stops_and_keeps_the_memory(self):
+        """The remembered person answers 404: the login, which another person may hold now, does not take its place."""
+        self.chat.user("ann")
+        del self.chat.users[self.ann]
+        before = (self.tmp / "state" / "link" / "t.owner.json").read_text()
+        with self.assertRaises(SystemExit) as e:
+            link.Link(self.conn())
+        self.assertIn("not on the server any more", str(e.exception))
+        self.assertEqual((self.tmp / "state" / "link" / "t.owner.json").read_text(), before)
+
+    def test_a_memory_of_another_login_is_none(self):
+        linkctx.remember_owner({"NAME": "t", "OWNER": "someone"}, self.cathy)
+        with self.assertRaises(SystemExit):
+            link.Link(self.conn())
+
+    def test_the_first_start_remembers_the_owner(self):
+        (self.tmp / "state" / "link" / "t.owner.json").unlink()
+        self.chat.users[self.ann]["username"] = "ann"          # nothing changed yet: OWNER answers
+        self.assertEqual(self.link().owner, self.ann)
+        self.chat.users[self.ann]["username"] = "anna"         # the login changes afterwards
+        linkctx._ctx.clear()
+        self.assertEqual(self.link().owner, self.ann, "found by the id remembered, with no admin token")
+
+
+class PrefixSuggestOwnerOfBots(PrefixWorld):
+    """With the admin token the bots' owner is read — but only when ``OWNER`` answers as no person."""
+
+    def test_the_owner_answering_still_wins_over_the_bots_owner(self):
+        for b in (self.bot["review"], self.bot["deploy"]):     # bots made with another account's admin token
+            self.chat.bots[b]["owner_id"] = self.root
+        self.chat.users[self.ann]["username"] = "ann"          # nothing changed: OWNER=ann answers
+        x = self.link()
+        prefixsuggest.tick(x)
+        self.assertEqual(x.owner, self.ann)
+        self.assertEqual(self.cards(), [], "no 'ann → root' card")
+
+    def test_the_bots_owner_is_read_with_the_admin_token_when_owner_answers_nobody(self):
+        self.assertEqual(self.link().owner, self.ann)          # `ann` is a 404 on the server: the bots name anna's id
+
+    def test_the_admin_tokens_holder_is_no_candidate_for_the_owner(self):
+        """Bots made with another account's admin token belong to that account: no memory, the login unanswered —
+        the bridge stops naming OWNER instead of making the holder the owner and offering "ann -> root"."""
+        for b in (self.bot["review"], self.bot["deploy"]):
+            self.chat.bots[b]["owner_id"] = self.root
+        with self.assertRaises(SystemExit) as e:
+            self.link()
+        self.assertIn("OWNER=ann", str(e.exception))
+        self.assertEqual(self.cards(), [])
+        self.assertFalse((self.tmp / "state" / "link" / "t.owner.json").exists(), "nothing remembered")
+
+    def test_a_stranger_holding_the_stale_login_is_accepted_when_the_holder_did_not_make_the_bots(self):
+        """Accepted gap (design D18): no memory, the bots belong to another account than the token holder's, the person
+        OWNER answers as is a stranger — only the memory tells them apart, and none exists."""
+        stranger = self.chat.user("ann")
+        x = self.link()
+        self.assertEqual(x.owner, stranger)
+        self.assertEqual(json.loads((self.tmp / "state" / "link" / "t.owner.json").read_text())["id"], stranger)
+
+    def test_bots_made_before_the_account_existed_do_not_take_the_owner_who_answers(self):
+        """An earlier admin (ops, not the token holder) pre-provisioned the bots before ann's account existed: ann is
+        younger than the bots, OWNER=ann answers, no memory — ann is the owner, no card "ann -> ops"."""
+        ops = self.chat.user("ops")
+        for b in (self.bot["review"], self.bot["deploy"]):
+            self.chat.bots[b]["owner_id"] = ops
+        self.chat.bots[self.bot["review"]]["create_at"] = 1
+        self.chat.users[self.ann]["username"] = "ann"
+        x = self.link()
+        prefixsuggest.tick(x)
+        self.assertEqual(x.owner, self.ann)
+        self.assertEqual(self.cards(), [])
+        self.assertEqual(json.loads((self.tmp / "state" / "link" / "t.owner.json").read_text())["id"], self.ann)
+
+    def test_the_owner_with_their_own_admin_token_does_not_stop_when_a_bot_is_older_than_the_account(self):
+        self.chat.users[self.ann]["username"] = "ann"
+        self.tok["tok-root"] = self.ann
+        self.chat.bots[self.bot["review"]]["create_at"] = 1
+        self.assertEqual(self.link().owner, self.ann)
+
+    def test_the_stop_names_the_one_action_that_helps(self):
+        self.tok["tok-root"] = self.ann
+        self.chat.user("ann")
+        with self.assertRaises(SystemExit) as e:
+            self.link()
+        self.assertIn("set OWNER=anna", str(e.exception))
+        self.assertIn("link/t.owner.json", str(e.exception))
+
+    def test_an_earlier_admins_bots_do_not_take_the_owner_who_answers(self):
+        """The bots were made long ago with another admin's token (ops); OWNER=ann still answers, older than the bots, and
+        nothing changed: no memory, yet ann stays the owner — no card "ann -> ops"."""
+        ops = self.chat.user("ops")
+        for b in (self.bot["review"], self.bot["deploy"]):
+            self.chat.bots[b]["owner_id"] = ops
+        self.chat.users[self.ann]["username"] = "ann"
+        x = self.link()
+        prefixsuggest.tick(x)
+        self.assertEqual(x.owner, self.ann)
+        self.assertEqual(self.cards(), [])
+        self.assertEqual(json.loads((self.tmp / "state" / "link" / "t.owner.json").read_text())["id"], self.ann)
+
+    def test_a_person_made_after_the_bots_cannot_be_their_owner(self):
+        """The owner's own admin token made the bots; the login changed ann -> anna and a stranger took `ann` later; no
+        memory. The holder is no candidate, the stranger is younger than the bots: the bridge stops naming OWNER and
+        remembers nobody."""
+        self.tok["tok-root"] = self.ann
+        self.chat.user("ann")
+        with self.assertRaises(SystemExit) as e:
+            self.link()
+        self.assertIn("OWNER=ann", str(e.exception))
+        self.assertNotIn("memory", str(e.exception))
+        self.assertFalse((self.tmp / "state" / "link" / "t.owner.json").exists(), "nothing remembered")
+
+    def test_an_account_without_a_birth_time_keeps_the_old_order(self):
+        """A server answer that carries no ``create_at`` leaves the rule out: the person OWNER answers keeps the place."""
+        self.chat.users[self.ann]["username"] = "ann"
+        for b in (self.bot["review"], self.bot["deploy"]):
+            self.chat.bots[b]["owner_id"] = self.chat.user("ops")
+        for rec in list(self.chat.users.values()) + list(self.chat.bots.values()):
+            rec.pop("create_at", None)
+        self.assertEqual(self.link().owner, self.ann)
 
 
 @requires_mattermost

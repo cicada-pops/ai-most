@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import re
 import urllib.parse
-from typing import Optional
+from typing import Optional, Tuple
 
 from aimost import connections, mattermost
 
@@ -53,12 +53,41 @@ def send(conn: dict, req: dict, channel: str = "", thread: str = "", ids: bool =
         raise RequestError(f"the chat answered {e.code}", 3)
     except OSError as e:
         raise RequestError(f"the chat is unreachable ({type(e).__name__})", 3)
-    text = r.get("text") or "no answer — see the request thread"
+    text = r.get("text") or NO_ANSWER
     line = f"admin: request {post['id']} in ~{name}; edge: {text}"
     if not ids:
         return line
     conf = re.search(r"confirmation post ([a-z0-9]{26})", text)
     return line, {"request": post["id"], "confirm": conf.group(1) if conf else ""}
+
+
+NO_ANSWER = "no answer — see the request thread"
+
+# The edge's refusal text of a rename dry run → the exit code the local run of the same rename gives (status spec).
+_REFUSED = re.compile(re.escape(executor.REFUSED_AS) + r"(.*)", re.S)
+_CODES = ((9, re.compile(r"is taken|refused as a whole")),
+          (7, re.compile(r"someone else's|carries no prefix|must keep the prefix|is not @\S+'s|of @\S+ is not ")),
+          (10, re.compile(r"owns no bot|is retired")),
+          (4, re.compile(r"is not a bot")))
+
+
+def refusal(out: str) -> Optional[Tuple[int, str]]:
+    """``(exit code, the reason)`` unless the edge answered a request with its dry run (``send`` returns the answer as a
+    plain line), else None. Only the dry run is success: anything else is no step taken. Codes as the local rename
+    gives them for a refusal: 9 a taken name, 7 not the asker's, 10 no bot to move, 4 a person's account, else 2; 3 for
+    no answer at all."""
+    out = out or ""
+    if executor.DRY_RUN_READY in out:
+        return None
+    m = _REFUSED.search(out)
+    if m:
+        why = m.group(1).strip()
+        return next((c for c, rx in _CODES if rx.search(why)), 2), why
+    if NO_ANSWER in out:
+        return 3, "the edge gave no answer — see the request thread in the admin log channel"
+    if executor.TOKEN_MISMATCH in out:
+        return 2, "the edge's command token does not match the one in the edge's configuration"
+    return 2, "the edge's answer is not a dry run: " + out.split("edge: ", 1)[-1].strip()[:200]
 
 
 def claim(conn: dict, request_id: str) -> str:
@@ -82,10 +111,19 @@ def claim(conn: dict, request_id: str) -> str:
 
 
 def bot_request(conn: dict, role_bot: str, owner: str, desc: str, channels, enable: bool, delete: bool = False,
-                origin: Optional[str] = None) -> dict:
+                origin: Optional[str] = None, rename: Optional[str] = None,
+                prefix_rename: Optional[Tuple[str, str]] = None) -> dict:
     """The request ``aimost bot add``/``rm`` sends without an admin token: create a role's bot, enable a disabled one,
-    or retire one."""
+    or retire one, or rename one to the login ``rename``, or (``prefix_rename`` = old, new) move all of the owner's bots
+    to another prefix — one request for the batch, which the edge derives from the server."""
     who = origin or conn.get("OWNER") or owner
+    if prefix_rename:
+        old, new = prefix_rename
+        return {"action": "bot-prefix-rename", "origin": who, "why": f"move the bots of {owner} from the prefix {old} to {new}",
+                "target": {"owner": owner, "prefix": old, "new_prefix": new}}
+    if rename:
+        return {"action": "bot-rename", "origin": who, "why": f"rename the role bot {role_bot} to {rename}",
+                "target": {"username": role_bot, "new_username": rename}}
     if enable:
         return {"action": "bot-enable", "origin": who, "why": f"enable the role bot {role_bot}",
                 "target": {"username": role_bot}}

@@ -26,15 +26,21 @@ class Chat:
         self.users, self.bots, self.teams, self.channels, self.members = {}, {}, {}, {}, {}
         self.posts, self.prefs, self.cats, self.tokens, self.team_members = {}, {}, {}, {}, {}
         self.calls = []
-        self.me = self.user("edge", bot=True)
+        self.born = 1_000_000_000_000    # ms: every account and bot gets the next one, like the server's ``create_at``
+        self.writes = []                 # (method, path, body) of every call that is not a GET
+        self.patch_quirk = None          # None | "silent" (200, nothing changed) | "applied_400" (changed, but answers 400)
+        self.me = self.edge = self.user("edge", bot=True)     # the edge's account: a bot here, a person's (admin) on a server
         self.t = int(time.time() * 1000) - 50000   # ms, like Mattermost: the arbiter reads posts since "now - 60 s"
 
     # building the world
-    def user(self, name, bot=False, owner=None, deleted=False):
+    def user(self, name, bot=False, owner=None, deleted=False, at=None):
         uid = nid()
-        self.users[uid] = {"id": uid, "username": name, "is_bot": bot, "roles": "system_user"}
+        self.born += 1000
+        at = self.born if at is None else at
+        self.users[uid] = {"id": uid, "username": name, "is_bot": bot, "roles": "system_user", "create_at": at}
         if bot:
-            self.bots[uid] = {"user_id": uid, "username": name, "owner_id": owner or "", "delete_at": 1 if deleted else 0}
+            self.bots[uid] = {"user_id": uid, "username": name, "owner_id": owner or "", "delete_at": 1 if deleted else 0,
+                              "create_at": at + 1}
         return uid
 
     def team(self, name):
@@ -60,6 +66,8 @@ class Chat:
     # the API
     def __call__(self, method, path, body=None):
         self.calls.append((method, path))
+        if method != "GET":
+            self.writes.append((method, path, body))
         p, _, q = path.partition("?")
         qs = urllib.parse.parse_qs(q)
         m = lambda rx: re.fullmatch(rx, p)  # noqa: E731
@@ -81,13 +89,19 @@ class Chat:
                 if u["username"] == n:
                     return u
             raise err(path, 404)
+        # a bot's own token reads no bot record at all (design Q13, probed on Mattermost 12.1.0): 403 on the list, 404 on
+        # a bot — its own too; the admin's token (any non-bot caller here) reads them
+        caller_is_bot = self.users[self.me]["is_bot"] and self.me != self.edge
         if method == "GET" and p == "/bots":
+            if caller_is_bot:
+                raise err(path, 403)
             page = int((qs.get("page") or ["0"])[0])
-            out = [b for b in self.bots.values() if not b["delete_at"]]
+            # like the server: disabled bots only with include_deleted (and only for a caller that may list them)
+            out = [b for b in self.bots.values() if "include_deleted" in qs or not b["delete_at"]]
             return out[page * 200:(page + 1) * 200]
         if method == "GET" and m(rf"/bots/{I}"):
             b = self.bots.get(m(rf"/bots/{I}").group(1))
-            if not b or (b["delete_at"] and "include_deleted" not in qs):
+            if caller_is_bot or not b or (b["delete_at"] and "include_deleted" not in qs):
                 raise err(path, 404)
             return b
         if method == "POST" and p == "/bots":
@@ -117,8 +131,15 @@ class Chat:
             b = self.bots.get(m(rf"/bots/{I}").group(1))
             if not b:
                 raise err(path, 404)
+            new = (body or {}).get("username")
+            if new is not None and self.patch_quirk != "silent":
+                if any(u["username"] == new and u["id"] != b["user_id"] for u in self.users.values()):
+                    raise err(path, 400)            # the server: 400 app.user.save.username_exists.app_error
+                b["username"] = self.users[b["user_id"]]["username"] = new
+                if self.patch_quirk == "applied_400":
+                    raise err(path, 400)
             for k in ("display_name", "description"):
-                if body and k in body:
+                if body and k in body and self.patch_quirk != "silent":
                     b[k] = body[k]
             return b
         if method == "DELETE" and m(rf"/users/{I}"):

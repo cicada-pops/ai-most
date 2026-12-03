@@ -54,7 +54,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from . import (activity, askstore, commands, connections, heartbeat, hours, inbox, linkctx, mattermost, paths,
-               waiting, ws, looparb)
+               prefixsuggest, waiting, ws, looparb)
 from .names import P
 
 Connection = connections.Connection
@@ -77,7 +77,8 @@ MARK_PROPS = waiting.MARK_PROPS + (P("confirm"),)
 COMMAND_SINK = "aimost:command"
 
 # ── extension points ───────────────────────────────────────────────────────────────────────────────────────────────────
-TICK_HOOKS: List[Callable[["Link"], None]] = [lambda x: waiting.tick(x.c)]    # deadlines, the pin, reminders
+TICK_HOOKS: List[Callable[["Link"], None]] = [lambda x: waiting.tick(x.c),    # deadlines, the pin, reminders
+                                              prefixsuggest.tick]             # the owner's login changed: the card
 POST_HOOKS: List[Callable[["Link", dict, str], None]] = []
 
 
@@ -204,6 +205,15 @@ class Link:
         self.relay = c.get("RELAY", "").strip()
         try:
             self.ctx = linkctx.context(c)          # bots, ids, handles, owner, co-owners — shared with ``waiting``
+        except linkctx.OwnerGone as e:
+            if isinstance(e, linkctx.OwnerNotTheirs):
+                raise SystemExit(f"aimost link: [{self.name}] {e} — if {e.holder} is the owner, set OWNER={e.holder} in "
+                                 f"connections/{self.name}.env, else write the owner's id into `link/{self.name}.owner.json` "
+                                 f"in the state directory ({{\"login\": \"{c.get('OWNER')}\", \"id\": \"<owner id>\"}}); "
+                                 f"then restart the bridge")
+            raise SystemExit(f"aimost link: [{self.name}] {e} — the memory is "
+                             f"`link/{self.name}.owner.json` in the state directory: remove it only if the owner is "
+                             f"the person OWNER names now, then restart the bridge")
         except urllib.error.HTTPError as e:
             if e.code != 404:
                 raise
@@ -326,7 +336,17 @@ class Link:
         return out
 
     def person_set(self, r: dict) -> Set[str]:
-        return set(connections.owners(self.c, r["role"])) if r["person"] == "owner" else {r["person"]}
+        return set(self.owner_logins(r["role"])) if r["person"] == "owner" else {r["person"]}
+
+    def owner_now(self) -> str:
+        """The owner's login as the server has it now (``OWNER`` until the first refresh)."""
+        return getattr(self.ctx, "owner_login", "") or self.c.get("OWNER", "")
+
+    def owner_logins(self, role: str) -> List[str]:
+        """``connections.owners`` with the owner's login as the server has it now: a stale ``OWNER`` (the login changed, or
+        taken by another person) is not the owner's."""
+        now = self.owner_now()
+        return [now if x == self.c.get("OWNER") else x for x in connections.owners(self.c, role)]
 
     def match(self, p: dict, who: str, ch: dict, rules: List[dict], top_only: bool = False) -> Optional[str]:
         """The first rule that matched for role ``who`` (the reason as a word) or None. top_only — no ``thread``."""
@@ -351,7 +371,7 @@ class Link:
                 if hit:
                     return "representative"
             if cond == "top" and not root and r["chan"] == chn and ch.get("type") != "D" and p.get("user_id") not in ours:
-                others = self.humans(m - set(connections.owners(self.c, who)))
+                others = self.humans(m - set(self.owner_logins(who)))
                 if not others or self.handle[who] in m:
                     return "channel"
             if cond == "thread" and root and not top_only:
@@ -418,7 +438,7 @@ class Link:
         path = self.ctx.state("loops")
         loops = jload(path, {})
         m = looparb.valid_mark(self.c, p)
-        mine = bool(m) and self.c.get("OWNER") in (m.get("owners") or [])
+        mine = bool(m) and self.owner_now() in (m.get("owners") or [])
         if mine and loops.get(p["id"], {}).get("id") != m["id"]:
             loops[p["id"]] = {"id": m["id"], "at": m["at"], "authors": m.get("authors") or [], "channel": p.get("channel_id")}
         elif not mine and p["id"] in loops:
@@ -731,8 +751,11 @@ class Link:
         if not own_bot:
             props = {k: v for k, v in props.items() if k not in MARK_PROPS}
         else:
-            if props.get(P("answers")) and (props.get(P("ask")) or {}).get("sink") == COMMAND_SINK:
+            sink = (props.get(P("ask")) or {}).get("sink") if props.get(P("answers")) else None
+            if sink == COMMAND_SINK:
                 self.on_command_answer(p, who)       # "the command is old — still needed?"
+            elif sink == prefixsuggest.SINK:
+                prefixsuggest.on_answer(self, p, who)    # the prefix rename card: the owner's press only
             else:
                 waiting.on_post(self.c, p, who)      # answers, "not relevant", snoozes, discussions
             for fn in list(POST_HOOKS):

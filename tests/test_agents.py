@@ -33,6 +33,37 @@ class Table(IsolatedTest):
                                 "| @ann-b | @ann | does b |"])
         self.assertTrue(t.rstrip().endswith("@buttons"))
 
+    def test_renamed_bot(self):
+        """A bot renamed in place: the directory carries it under the new login, owner and description unchanged."""
+        conn = {"BOT_OWNERS": "ann:ann"}
+        before = [{"username": "ann-ext-ai", "bot_description": "ext-ai does things"},
+                  {"username": "ann-review", "bot_description": "reviews"}]
+        after = [dict(before[0], username="ann-ai-delegate"), before[1]]       # same account, same description
+        rows = lambda users: [r for r in agents.table(conn, users).splitlines() if r.startswith("| @")]
+        self.assertEqual(rows(after), ["| @ann-ai-delegate | @ann | ext-ai does things |",
+                                       "| @ann-review | @ann | reviews |"])
+        self.assertEqual([r for r in rows(before) if "ext-ai" in r], ["| @ann-ext-ai | @ann | ext-ai does things |"])
+        self.assertNotIn("@ann-ext-ai", agents.table(conn, after))
+
+    def test_renamed_bot_through_the_server_list(self):
+        """What the publication reads from the server: the same account answers under the new login, so the directory has
+        the new row and no old one, and the description (the profile's, not the login's) is as it was."""
+        acct = {"id": "b1", "username": "ann-ext-ai", "is_bot": True, "delete_at": 0, "bot_description": "ext-ai does things"}
+
+        def api(method, path, body=None):
+            if path.startswith("/teams/name/"):
+                return {"id": "T1"}
+            if path.startswith("/users?in_team=T1"):
+                return [dict(acct)]
+            raise AssertionError(path)
+        conn = {"NAME": "t", "TEAM": "t", "BOT_OWNERS": "ann:ann"}
+        first = agents.table(conn, agents.bots(conn, api))
+        self.assertIn("| @ann-ext-ai | @ann | ext-ai does things |", first)
+        acct["username"] = "ann-ai-delegate"                            # PUT /bots/b1 {"username": …}
+        second = agents.table(conn, agents.bots(conn, api))
+        self.assertIn("| @ann-ai-delegate | @ann | ext-ai does things |", second)
+        self.assertNotIn("ann-ext-ai", second)
+
     def test_long_description_cut(self):
         self.assertEqual(len(agents.clean("x" * 500)), agents.DESC_MAX + 1)
 
