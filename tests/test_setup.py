@@ -9,7 +9,7 @@ import unittest
 
 from helpers import IsolatedTest
 
-from aimost import firstrun, install
+from aimost import firstrun, install, wake_registry
 
 PLUGIN = "ai-most@ai-most"
 STALE = "0.9.8"
@@ -102,7 +102,7 @@ class FirstRun(IsolatedTest):
     def test_fix_adds_wake_lines_and_prints_the_residue(self):
         printed = []
         firstrun.fix(out=printed.append)
-        self.assertIn("review\n", (self.tmp / "wake.list").read_text())
+        self.assertEqual(sorted(wake_registry.load(self.tmp / "wake.list").entries), ["review"])
         residue = "\n".join(printed)
         for frag in ("aimost bot add", "/bot-token", "aimost commands register", "crossSessionInbound"):
             self.assertIn(frag, residue, "the residue names the manual step as a command")
