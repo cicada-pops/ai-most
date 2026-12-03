@@ -91,6 +91,25 @@ class OwnerKeys(World):
         urls = {a["integration"]["url"] for att in r["update"]["props"]["attachments"] for a in att.get("actions", [])}
         self.assertEqual(urls, {"http://edge:1/action"}, "the same action URL as the bridge side draws")
 
+    def test_rename_keeps_buttons(self):
+        """A button the bot posted before its rename: bound to the bot's user id and its owner, which a rename leaves
+        alone — accepted, with the same Edge (its owner cache) and with a fresh one (a new lookup)."""
+        e = self.edge(EDGE_SECRET="s3")
+        kid, key, _ = self.issue(e)
+        before = self.q1(kid, key)
+        self.assertEqual(self.press(e, "PB", before)[0], 200)
+        self.mm.users["BB"]["username"] = "bob-reviewer"                  # the bot renamed in place: same id, same owner
+        self.assertEqual(self.press(e, "PB", dict(before, option=2))[0], 200, "the button of the old post, cached owner")
+        e2 = self.edge(EDGE_SECRET="s3")
+        code, r = self.press(e2, "PB", dict(before, part=2))
+        self.assertEqual(code, 200, f"a new owner lookup does not fail: {r}")
+        self.assertEqual(r["update"]["props"]["agent"], "deployer", "the post keeps the role it was asked under")
+        self.assertEqual(self.press(e2, "PA", before)[0], 403, "still not another owner's")
+        # the whole prefix moved with the owner's login (a login change + the batch rename): the key is the owner's id's
+        self.mm.users["UB"]["username"] = "robert"
+        self.mm.users["BB"]["username"] = "robert-reviewer"
+        self.assertEqual(self.press(self.edge(EDGE_SECRET="s3"), "PB", dict(before, part=1, option=1))[0], 200)
+
     def test_shared_key_and_edge_owner(self):
         nk = {"secret": "s3", "q": "ask-1", "part": 1, "option": 1}
         self.assertEqual(self.press(self.edge(EDGE_SECRET="s3"), "PB", nk)[0], 200, "single owner: any bot")

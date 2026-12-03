@@ -217,6 +217,28 @@ class StatusWho(Base):
         self.assertNotIn("other-bot", who)
         self.assertEqual(self.run_cmd("agent", "UO", "status"), who)
 
+    def test_renamed_bot(self):
+        """@owner-ext-ai became @owner-ai-delegate (same id): the status answers for the role's new name (status spec,
+        "Status and the directory follow a rename")."""
+        self.mm.user("BR", "owner-ext-ai", bot=True, owner="UO")
+        self.beat("BR", "running", unread=1, age_s=20, role="ext-ai")
+        self.assertIn("@owner-ext-ai (ext-ai) — running", self.run_cmd("agent", "UO", "status ext-ai"))
+        self.mm.users["BR"]["username"] = "owner-ai-delegate"          # the server renamed the bot in place
+        # before the bridge restart the heartbeat still names the old role: the new name is found by the login
+        out = self.run_cmd("agent", "UO", "status ai-delegate")
+        self.assertIn("@owner-ai-delegate (ext-ai) — running · unread 1", out)
+        self.beat("BR", "running", unread=1, age_s=5, role="ai-delegate")    # the first write after the restart
+        out = self.run_cmd("agent", "UO", "status ai-delegate")
+        self.assertIn("- @owner-ai-delegate (ai-delegate) — running · unread 1", out, "the row under the new login, new role")
+        self.assertNotIn("ext-ai", out)
+        self.assertEqual(self.run_cmd("agent", "UO", "status owner-ai-delegate"), out, "by the full login as well")
+        self.assertEqual(self.run_cmd("agent", "UO", "status ext-ai"), "No bot for role `ext-ai`.")
+        who = self.run_cmd("agent", "UO", "who")
+        self.assertIn("@owner-ai-delegate", who)
+        self.assertNotIn("owner-ext-ai", who)
+        self.assertEqual(self.run_cmd("agent", "UC", "status owner-ai-delegate"), "@owner-ai-delegate is not your bot.",
+                         "still the owner's, nobody else's")
+
     def test_machine_off(self):
         at = time.time() - 2 * H
         self.beat("BD", "running", age_s=2 * H)

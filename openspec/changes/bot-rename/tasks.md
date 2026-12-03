@@ -68,7 +68,7 @@ Verify: `AIMOST_IT=0 python3 -m unittest tests.test_link -v` — the check must 
 
 ## 6. Status, directory and buttons afterwards
 
-- [ ] Write `tests/test_commands.py` (StatusWho.test_renamed_bot), `tests/test_agents.py` (Table.test_renamed_bot) and `tests/test_edge.py` (OwnerKeys.test_rename_keeps_buttons) against a fake server where the bot's id answers the new login.
+- [x] Write `tests/test_commands.py` (StatusWho.test_renamed_bot), `tests/test_agents.py` (Table.test_renamed_bot) and `tests/test_edge.py` (OwnerKeys.test_rename_keeps_buttons) against a fake server where the bot's id answers the new login.
 
 Verify: `AIMOST_IT=0 python3 -m unittest tests.test_commands tests.test_agents tests.test_edge -v` — the check must catch: `/agent status <new>` not finding the bot, a directory row under the old login or with a changed description, and a button from before the rename refused.
 
