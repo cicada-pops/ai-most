@@ -23,6 +23,11 @@ def _wanted(conn: dict) -> set:
     return {n for n in connections.bots(conn) if n == relay or connections.admitted(conn, n)}
 
 
+class OwnerGone(RuntimeError):
+    """The owner remembered for ``OWNER`` is no longer on the server (404): the bridge cannot tell whose words are the
+    owner's, and the login must not take the memory's place — another person may hold it."""
+
+
 class Ctx:
     """The connection's bots (admitted roles and the relay), their user ids, the owner's id, small caches."""
 
@@ -102,6 +107,7 @@ class Ctx:
             except urllib.error.HTTPError as e:
                 if e.code != 404:
                     raise
+                raise OwnerGone(f"the owner remembered for OWNER={login} ({mem}) is not on the server any more")
         u = self._person_by_login(login)
         found = self._bots_owner() or (u["id"] if u else self.user_by_name(login)["id"])
         remember_owner(self.c, found)

@@ -205,6 +205,10 @@ class Link:
         self.relay = c.get("RELAY", "").strip()
         try:
             self.ctx = linkctx.context(c)          # bots, ids, handles, owner, co-owners — shared with ``waiting``
+        except linkctx.OwnerGone as e:
+            raise SystemExit(f"aimost link: [{self.name}] {e} — the memory is "
+                             f"`link/{self.name}.owner.json` in the state directory: remove it only if the owner is "
+                             f"the person OWNER names now, then restart the bridge")
         except urllib.error.HTTPError as e:
             if e.code != 404:
                 raise

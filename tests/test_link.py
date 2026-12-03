@@ -710,6 +710,16 @@ class PrefixSuggestBotToken(PrefixWorld):
             link.Link(self.conn())
         self.assertIn("OWNER=ann", str(e.exception))
 
+    def test_a_memory_whose_person_is_gone_stops_and_keeps_the_memory(self):
+        """The remembered person answers 404: the login, which another person may hold now, does not take its place."""
+        self.chat.user("ann")
+        del self.chat.users[self.ann]
+        before = (self.tmp / "state" / "link" / "t.owner.json").read_text()
+        with self.assertRaises(SystemExit) as e:
+            link.Link(self.conn())
+        self.assertIn("not on the server any more", str(e.exception))
+        self.assertEqual((self.tmp / "state" / "link" / "t.owner.json").read_text(), before)
+
     def test_a_memory_of_another_login_is_none(self):
         linkctx.remember_owner({"NAME": "t", "OWNER": "someone"}, self.cathy)
         with self.assertRaises(SystemExit):
