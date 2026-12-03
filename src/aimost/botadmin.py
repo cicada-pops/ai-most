@@ -14,11 +14,16 @@ here — the owner takes one with ``/bot-token <bot>`` (commands spec); the admi
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
+import io
 import json
 import os
 import re
+import stat
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -296,24 +301,69 @@ def rename_names(conn: Connection, old: str, new: str, shared: bool = False, pre
     return ol, nl
 
 
+def _record_path(old: str) -> Path:
+    return paths.state_dir() / "rename" / f"{old}.json"
+
+
 def _record(old: str, new: str) -> Optional[dict]:
-    """The unfinished rename of ``old`` → ``new`` (written by the local half, see ``rename_local``), if any."""
+    """The unfinished rename of ``old`` → ``new`` (written by ``_write_record``), if any."""
     try:
-        r = json.loads((paths.state_dir() / "rename" / f"{old}.json").read_text(encoding="utf-8"))
+        r = json.loads(_record_path(old).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     return r if isinstance(r, dict) and r.get("new") == new else None
 
 
+def _write_record(conn: Connection, old: str, new: str, bot_id: str) -> None:
+    """The rename record: written before the first write of a run, removed after the last (``_drop_record``)."""
+    p = _record_path(old)
+    paths.private_dir(p.parent)
+    _atomic_text(p, json.dumps({"old": old, "new": new, "connection": conn["NAME"], "id": bot_id, "at": int(time.time())}))
+
+
+def _drop_record(old: str) -> None:
+    p = _record_path(old)
+    try:
+        p.unlink()
+        p.parent.rmdir()
+    except OSError:
+        pass
+
+
+def _atomic_text(p: Path, text: str) -> None:
+    """Replace a file by a temp file beside it, the mode kept (0600 when the file is new)."""
+    try:
+        mode = stat.S_IMODE(p.stat().st_mode)
+    except OSError:
+        mode = 0o600
+    fd, tmp = tempfile.mkstemp(dir=str(p.parent), prefix="." + p.name + ".")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(tmp, mode)
+        os.replace(tmp, p)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+INBOX_EXT = ("jsonl", "cursor", "mode", "mute", "follow", "held")
+MARK_EXT = ("chat", "peer", "owner-words", "owner-at")
+UNITS = ("aimost-link.service", "aimost-dispatch.service")
+
+
 def _local_files(conn: Connection, role: str) -> List[Tuple[str, Path]]:
-    """What a role keeps on this machine, in the order of the spec's local half."""
+    """What a role keeps on this machine as whole files, in the order of the spec's local half."""
+    from . import activity
     ib, mk, st = paths.inbox_dir(), paths.marks_dir(), paths.state_dir()
     out = [("token file", token_path(conn, role))]
-    out += [(f"inbox .{e}" if e != "jsonl" else "inbox log", ib / f"{role}.{e}")
-            for e in ("jsonl", "cursor", "mode", "mute", "follow", "held")]
-    out += [(f"mark .{e}", mk / f"{role}.{e}") for e in ("chat", "peer", "owner-words", "owner-at")]
+    out += [(f"inbox .{e}" if e != "jsonl" else "inbox log", ib / f"{role}.{e}") for e in INBOX_EXT]
+    out += [(f"mark .{e}", mk / f"{role}.{e}") for e in MARK_EXT]
     out += [("confirmation records", mk / role),
-            ("activity", st / "activity" / f"{role}.json"), ("hours", st / "hours" / f"{role}.json"),
+            ("activity", activity.activity_dir() / f"{role}.json"), ("hours", st / "hours" / f"{role}.json"),
             ("asks", askstore.asks_dir() / f"{role}.jsonl"),
             ("bridge cursor", paths.link_state_dir() / f"{conn['NAME']}.{role}.json")]
     return out
@@ -330,13 +380,336 @@ def _sessions_has(conn: Connection, role: str) -> bool:
     return False
 
 
+# the connection file: which keys name a role, and where in an entry the role stands
+#   plain — the entry is the role; head — the role stands before the first separator; tail — after it
+_ENV_KEYS = {"SESSIONS": ("plain", ","), "EXCLUDE": ("plain", ","), "RELAY": ("plain", ","), "ADMIN_BOT": ("plain", ","),
+             "CO_OWNERS": ("head:", ","), "CONFIRMERS": ("head:", ","), "HOURS": ("head:", ";"),
+             "CHANNEL_OWNERS": ("tail:", ","), "BOT_SHARED": ("tail:", ","), "THREAD_ROUTE": ("head=", ","),
+             "BOT_SERVICE": ("login", ",")}
+
+
+def _is_pattern(s: str) -> bool:
+    return any(c in s for c in "*?[")
+
+
+def _env_rewrite(text: str, old: str, new: str, ol: str, nl: str) -> Tuple[str, List[Tuple[str, str, bool]]]:
+    """The connection file's text with every entry that names ``old`` exactly rewritten in place (the login ``ol`` →
+    ``nl`` in BOT_SERVICE), and the pattern entries — ``(key, entry, matches the new name)`` — left as they were."""
+    import fnmatch
+    out: List[str] = []
+    pats: List[Tuple[str, str, bool]] = []
+    for line in text.splitlines(keepends=True):
+        body = line.rstrip("\r\n")
+        k, eq, v = body.partition("=")
+        key = k.strip()
+        if not eq or key.startswith("#") or key not in _ENV_KEYS:
+            out.append(line)
+            continue
+        kind, sep = _ENV_KEYS[key]
+        want, repl = (ol, nl) if kind == "login" else (old, new)
+        pieces, changed = [], False
+        for piece in v.split(sep):
+            m = re.match(r"^(\s*)(.*?)(\s*)$", piece, re.S)
+            lead, core, trail = m.group(1), m.group(2), m.group(3)
+            role, a, b = core, "", ""
+            if kind in ("head:", "head="):
+                i = core.find(kind[-1])
+                role, a, b = (core[:i].strip(), "", core[i:]) if i > 0 else ("", "", "")
+            elif kind == "tail:":
+                i = core.find(":")
+                role, a, b = (core[i + 1:].strip(), core[:i + 1], "") if i >= 0 else ("", "", "")
+            if role and " " not in role:
+                if role == want:
+                    core, changed = a + repl + b, True
+                elif _is_pattern(role) and kind != "login" and not (key == "HOURS" and role == "*"):
+                    pats.append((key, role, fnmatch.fnmatchcase(new, role)))
+            pieces.append(lead + core + trail)
+        if kind == "plain" or kind == "login":      # the new name already listed: one entry, in the old one's place
+            seen_new = [i for i, p in enumerate(pieces) if p.strip() == repl]
+            if changed and len(seen_new) > 1:
+                keep = [i for i in seen_new if v.split(sep)[i].strip() == want][0]
+                pieces = [p for i, p in enumerate(pieces) if i == keep or i not in seen_new]
+        out.append(k + "=" + sep.join(pieces) + line[len(body):] if changed else line)
+    return "".join(out), pats
+
+
+def _conn_file(conn: Connection) -> Path:
+    return paths.config_dir() / "connections" / f"{conn['NAME']}.env"
+
+
+def _conn_state(conn: Connection, old: str, new: str, ol: str, nl: str):
+    """``(rewritten text or None when no entry names the role, pattern entries)``; ``(None, [])`` without the file."""
+    try:
+        text = _conn_file(conn).read_text(encoding="utf-8")
+    except OSError:
+        return None, []
+    out, pats = _env_rewrite(text, old, new, ol, nl)
+    return (out if out != text else None), pats
+
+
+def _wake_writer():
+    """``aimost wake``'s entry point, the registry's only writer; None on a bridge that has none."""
+    try:
+        from . import cli_wake, wake_registry  # noqa: F401
+    except ImportError:
+        return None
+    return cli_wake.main
+
+
+def _wake_entry(role: str):
+    """``(entry or None, error or "")`` of the role in the wake registry, read as ``aimost wake show`` reads it."""
+    from . import wake_registry as wr
+    r = wr.load(paths.wake_list())
+    if r.error:
+        return None, r.error
+    if role in r.unknown_field_entries:
+        return None, f"the entry {role!r} has fields this bridge does not know — `aimost wake add` would drop them"
+    return r.entries.get(role), ""
+
+
+def _wake_move(old: str, new: str) -> str:
+    entry, err = _wake_entry(old)
+    if err:
+        raise Refused(3, f"the wake list {paths.wake_list()}: {err}")
+    if entry is None:
+        return "not there"
+    writer = _wake_writer()
+    if writer is None:
+        return (f"not touched: this bridge has no registry writer — the wake list {paths.wake_list()} names the role "
+                f"`{old}`; edit it by hand")
+    argv = ["add", new, "--adapter", str(entry.get("adapter") or "claude")]
+    if entry.get("model"):
+        argv += ["--model", str(entry["model"])]
+    argv += [f"--args={a}" for a in entry.get("args") or []]
+    argv += [f"--cmd={c}" for c in entry.get("cmd") or []]
+    if entry.get("relaunch") not in (None, "", "warn"):
+        argv += ["--relaunch", str(entry["relaunch"])]
+    for step in (argv, ["rm", old]):          # add before remove: a stop between leaves both, never none
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            rc = writer(step)
+        if rc != 0:
+            raise Refused(3, f"`aimost wake {step[0]} {step[1]}` refused: {buf.getvalue().strip() or rc} — the old entry "
+                             "stays; fix that and run the same command again")
+    return "moved"
+
+
+def _move(src: Path, dst: Path, merge: bool = False) -> str:
+    """Rename ``src`` to ``dst``. Both there: an event log is appended to the new one, anything else is named and left."""
+    if not (src.exists() or src.is_symlink()):
+        return "not there"
+    if dst.exists():
+        if not merge:
+            return f"left: {src} stays beside {dst} — merge by hand"
+        data = src.read_bytes()
+        with open(dst, "ab") as f:
+            if dst.stat().st_size and not _ends_with_newline(dst):
+                f.write(b"\n")
+            f.write(data)
+        src.unlink()
+        return f"appended to {dst.name}"
+    os.rename(str(src), str(dst))
+    return "moved"
+
+
+def _ends_with_newline(p: Path) -> bool:
+    with open(p, "rb") as f:
+        f.seek(-1, os.SEEK_END)
+        return f.read(1) == b"\n"
+
+
+def _rekey(p: Path, fn: Callable[[str], Optional[str]]) -> str:
+    """The keys ``fn`` renames in a shared JSON object, by atomic replace; every other key keeps its place and value."""
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "not there"
+    if not isinstance(d, dict):
+        return "not there"
+    out: dict = {}
+    changed = False
+    for k, v in d.items():
+        nk = fn(k)
+        if nk is None or nk == k:
+            out[k] = v
+        else:
+            changed = True
+            if nk not in d:
+                out[nk] = v
+    if not changed:
+        return "not there"
+    _atomic_text(p, json.dumps(out, ensure_ascii=False))
+    return "moved"
+
+
+def _inbox_moves(old: str, new: str, res: Dict[str, str]) -> None:
+    """The inbox files move under the old inbox's flock (the one ``inbox`` takes to hand an event out)."""
+    ib = paths.inbox_dir()
+    lock = ib / f"{old}.lock"
+    held, had_lock = None, lock.exists()
+    if had_lock or any((ib / f"{old}.{e}").exists() for e in INBOX_EXT):
+        held = open(lock, "a")
+        fcntl.flock(held, fcntl.LOCK_EX)
+    try:
+        for e in INBOX_EXT:
+            res["inbox log" if e == "jsonl" else f"inbox .{e}"] = _move(ib / f"{old}.{e}", ib / f"{new}.{e}", e == "jsonl")
+        mode = ib / ".modes" / old
+        res["inbox mode cache"] = "removed" if mode.exists() else "not there"
+        if mode.exists():
+            mode.unlink()
+    finally:
+        if held:
+            fcntl.flock(held, fcntl.LOCK_UN)
+            held.close()
+    res["inbox lock"] = "removed" if had_lock or lock.exists() and held else "not there"
+    if lock.exists():
+        lock.unlink()
+
+
+def _activity_move(src: Path, dst: Path, old: str, new: str) -> str:
+    if not src.exists():
+        return "not there"
+    if dst.exists():
+        return f"left: {src} stays beside {dst} — merge by hand"
+    try:
+        d = json.loads(src.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        d = None
+    if isinstance(d, dict) and d.get("name") == old:
+        d["name"] = new
+        _atomic_text(src, json.dumps(d, ensure_ascii=False))      # in place first: a stop after it leaves one coherent file
+    os.rename(str(src), str(dst))
+    return "moved"
+
+
+def _plan_items(conn: Connection, role: str, ol: str = "", nl: str = "") -> List[Tuple[str, bool]]:
+    """``(item, present)`` in the order of the spec's local half."""
+    from . import activity
+    files = dict(_local_files(conn, role))
+    ib, ad = paths.inbox_dir(), activity.activity_dir()
+    cn = conn["NAME"]
+    rewritten, _ = _conn_state(conn, role, role + "\0", ol or role, (ol or role) + "\0")
+    wake, _err = _wake_entry(role)
+    out = [("token file", files["token file"].exists()), ("connection file entries", rewritten is not None),
+           ("wake registry entry", wake is not None)]
+    out += [(l, files[l].exists()) for l in ("inbox log", "inbox .cursor", "inbox .mode", "inbox .mute", "inbox .follow",
+                                             "inbox .held")]
+    out += [("inbox lock", (ib / f"{role}.lock").exists()), ("inbox mode cache", (ib / ".modes" / role).exists()),
+            ("wake-failures.json keys", _rekey_present(ib / "wake-failures.json", _wf_key(role, role + "\0")))]
+    out += [(l, files[l].exists()) for l in ("mark .chat", "mark .peer", "mark .owner-words", "mark .owner-at",
+                                             "confirmation records", "activity")]
+    out += [("activity/status.json keys", _rekey_present(ad / "status.json", _role_key(cn, role, role + "\0"))),
+            ("activity/waiting.json keys", _rekey_present(ad / "waiting.json", _role_key(cn, role, role + "\0")))]
+    out += [(l, files[l].exists()) for l in ("hours", "asks", "bridge cursor")]
+    return out
+
+
+def _wf_key(old: str, new: str) -> Callable[[str], Optional[str]]:
+    from . import adapters
+    kinds = ("internal", "cmd", "-p", "resume", adapters.KIND)
+    return lambda k: new + k[len(old):] if any(k == old + x for x in kinds) else None
+
+
+def _role_key(cn: str, old: str, new: str) -> Callable[[str], Optional[str]]:
+    return lambda k: new if k == old else (f"{cn}:{new}" if k == f"{cn}:{old}" else None)
+
+
+def _rekey_present(p: Path, fn: Callable[[str], Optional[str]]) -> bool:
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(d, dict) and any(fn(k) not in (None, k) for k in d)
+
+
 def local_state(conn: Connection, role: str) -> List[Tuple[str, bool]]:
     """(item, present) for every local item of the role — the plan and the "is anything here" test."""
-    out = [(label, p.exists()) for label, p in _local_files(conn, role)[:1]]
-    out.append(("connection file entries (SESSIONS)", _sessions_has(conn, role)))
-    out.append(("wake registry entry", False))      # read through `aimost wake` by the local half
-    out += [(label, p.exists()) for label, p in _local_files(conn, role)[1:]]
-    return out
+    return _plan_items(conn, role, "", "")
+
+
+def rename_local(conn: Connection, old: str, new: str, apply: bool = False, ol: str = "", nl: str = "") -> List[Tuple[str, str]]:
+    """The local half: ``(item, state)`` in the order of the spec. Without ``apply`` the state is "will move" / "not
+    there" and nothing is touched. With it every step checks presence first and reports "moved" or "not there" (a step
+    that cannot finish raises; the caller keeps the rename record, so the same command resumes). The caller stops and
+    starts the units (``_local_half``)."""
+    ol = ol or old
+    _, pats = _conn_state(conn, old, new, ol, nl or new)
+    notes = [("connection file pattern", f"{k}: `{e}` {'matches' if m else 'does not match'} the new name — not rewritten")
+             for k, e, m in pats]
+    plan = _plan_items(conn, old, ol, nl or new)
+    if not apply:
+        wr_note = "" if _wake_writer() else " (no registry writer: the wake list will be named, not touched)"
+        return [(label, ("will move" + (wr_note if label == "wake registry entry" else "")) if present else "not there")
+                for label, present in plan] + notes
+    from . import activity
+    res: Dict[str, str] = {}
+    files = dict(_local_files(conn, old))
+    newf = dict(_local_files(conn, new))
+    res["token file"] = _move(files["token file"], newf["token file"])
+    rewritten, _ = _conn_state(conn, old, new, ol, nl or new)
+    if rewritten is not None:
+        _atomic_text(_conn_file(conn), rewritten)
+    res["connection file entries"] = "moved" if rewritten is not None else "not there"
+    res["wake registry entry"] = _wake_move(old, new)
+    ib, ad, cn = paths.inbox_dir(), activity.activity_dir(), conn["NAME"]
+    _inbox_moves(old, new, res)
+    res["wake-failures.json keys"] = _rekey(ib / "wake-failures.json", _wf_key(old, new))
+    for e in MARK_EXT:
+        res[f"mark .{e}"] = _move(files[f"mark .{e}"], newf[f"mark .{e}"])
+    res["confirmation records"] = _move(files["confirmation records"], newf["confirmation records"])
+    res["activity"] = _activity_move(files["activity"], newf["activity"], old, new)
+    res["activity/status.json keys"] = _rekey(ad / "status.json", _role_key(cn, old, new))
+    res["activity/waiting.json keys"] = _rekey(ad / "waiting.json", _role_key(cn, old, new))
+    res["hours"] = _move(files["hours"], newf["hours"])
+    res["asks"] = _move(files["asks"], newf["asks"], merge=True)
+    res["bridge cursor"] = _move(files["bridge cursor"], newf["bridge cursor"])
+    return [(label, res.get(label, "not there")) for label, _ in plan] + notes
+
+
+def _unit_active(unit: str) -> bool:
+    if os.environ.get("AIMOST_NO_RESTART"):
+        return False
+    from . import install
+    try:
+        return subprocess.run([install.systemctl(), "--user", "is-active", "-q", unit], capture_output=True,
+                              timeout=30).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _unit_ctl(action: str, unit: str) -> None:
+    from . import install
+    try:
+        r = subprocess.run([install.systemctl(), "--user", action, unit], capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise OSError(f"systemctl --user {action} {unit}: {e}")
+    if r.returncode != 0:
+        raise OSError(f"systemctl --user {action} {unit} exited {r.returncode}")
+
+
+def _local_half(conn: Connection, old: str, new: str, ol: str, nl: str) -> Tuple[List[Tuple[str, str]], List[str]]:
+    """Stop the units that are active, move the state, start exactly those again — also when a step fails.
+    Returns the items and the warnings (a unit that did not start)."""
+    active = [u for u in UNITS if _unit_active(u)]
+    warn: List[str] = []
+    items: List[Tuple[str, str]] = []
+    try:
+        try:
+            for u in active:
+                _unit_ctl("stop", u)
+            items = rename_local(conn, old, new, True, ol, nl)
+        finally:
+            for u in active:
+                try:
+                    _unit_ctl("start", u)
+                except OSError as e:
+                    warn.append(f"{u} did not start ({e}) — run `systemctl --user start {u}`")
+    except Refused as e:
+        raise Refused(e.code, str(e) + "".join("; " + w for w in warn))
+    except OSError as e:
+        raise Refused(3, f"a local step failed: {e}; the rename record stays — run the same command again to finish"
+                         + "".join("; " + w for w in warn))
+    return items, warn
 
 
 def _live_refusal(old: str, new: str) -> None:
@@ -354,12 +727,17 @@ def _live_refusal(old: str, new: str) -> None:
             raise Refused(8, f"the service {unit} of {r} is active — stop it first")
 
 
-def _collision(conn: Connection, old: str, new: str) -> None:
-    if _record(old, new):
+def _collision(conn: Connection, old: str, new: str, server_old: bool = True) -> None:
+    """Refused before any write: files of the new name that no unfinished rename explains, while the server still
+    answers the old login (a rename done by hand, or another bot's files) — after the server half the new files are the
+    rename's own, and an old-name file beside one is a stray (``rename_local`` appends or names it)."""
+    if _record(old, new) or not server_old:
         return
     held = [label for label, p in _local_files(conn, new) if p.exists()]
     if _sessions_has(conn, new):
         held.append("SESSIONS entry")
+    if _wake_entry(new)[0] is not None:
+        held.append("wake registry entry")
     if held:
         raise Refused(9, f"local state under the new name {new} that no unfinished rename explains: " + ", ".join(held))
 
@@ -371,27 +749,37 @@ def _taken_by(api: Api, login: str) -> Optional[str]:
     return ("a bot" if u.get("is_bot") else "a person") + (" (deactivated or disabled)" if u.get("delete_at") else "")
 
 
-def _server_checks(conn: Connection, api: Api, old: str, new: str, ol: str) -> dict:
-    """The checks that read the server; Refused(4, 7, 9, 10). Reads only."""
+def _allowed_owners(conn: Connection, api: Api) -> set:
+    me = api("GET", "/users/me") or {}
+    owner_login = conn.get("OWNER", "")
+    ou = _get(api, f"/users/username/{owner_login}") if owner_login else None
+    return {me.get("id")} | ({ou["id"]} if ou else set())
+
+
+def _server_checks(conn: Connection, api: Api, old: str, new: str, ol: str, nl: str) -> dict:
+    """The checks that read the server; Refused(4, 7, 10). Reads only. ``resume`` — the bot already answers the new
+    login (a rename finished on the server by an earlier run or by the press): the patch is skipped."""
+    owner_login = conn.get("OWNER", "")
+    foreign = (f"neither {owner_login or 'the connection OWNER'} nor the holder of the admin token — "
+               "not renaming someone else's bot")
     u = _get(api, f"/users/username/{ol}")
-    resumable = _record(old, new) is not None
     if not u:
-        if resumable:
-            return {"id": "", "bot": {}, "resume": True}
-        raise Refused(10, f"@{ol} is not in the chat — no bot to rename")
+        n = _get(api, f"/users/username/{nl}")
+        if n and n.get("is_bot"):
+            b = api("GET", f"/bots/{n['id']}?include_deleted=true") or {}
+            if b.get("owner_id") not in _allowed_owners(conn, api):
+                raise Refused(7, f"@{nl}'s owner is {foreign}")
+            return {"id": n["id"], "bot": b, "resume": True}
+        raise Refused(10, f"@{ol} is not in the chat" + (f" and neither is a bot @{nl}" if _record(old, new) else "") +
+                          " — no bot to rename")
     if not u.get("is_bot"):
         raise Refused(4, f"@{ol} is a person's account — a person is never renamed here")
-    owner_login = conn.get("OWNER", "")
-    me = api("GET", "/users/me") or {}
-    ou = _get(api, f"/users/username/{owner_login}") if owner_login else None
-    allowed = {me.get("id")} | ({ou["id"]} if ou else set())
     b = api("GET", f"/bots/{u['id']}?include_deleted=true") or {}
-    if b.get("owner_id") not in allowed:
-        raise Refused(7, f"@{ol}'s owner is neither {owner_login or 'the connection OWNER'} nor the holder of the admin "
-                         "token — not renaming someone else's bot")
-    if b.get("delete_at") and not resumable:
+    if b.get("owner_id") not in _allowed_owners(conn, api):
+        raise Refused(7, f"@{ol}'s owner is {foreign}")
+    if b.get("delete_at"):
         raise Refused(10, f"@{ol} is disabled — enable it first (`aimost bot add <role> --enable`)")
-    return {"id": u["id"], "bot": b, "resume": resumable}
+    return {"id": u["id"], "bot": b, "resume": False}
 
 
 def _open_counts(conn: Connection, role: str) -> Tuple[int, int]:
@@ -449,46 +837,6 @@ def rename_residue(conn: Connection, old: str, new: str, ol: str, nl: str, here:
     return out
 
 
-def rename_local(conn: Connection, old: str, new: str, apply: bool = False) -> List[Tuple[str, str]]:
-    """The local half: ``(item, state)`` in the order of the spec. Without ``apply`` the state is "will move" / "not
-    there" and nothing is touched. With it, the token file and the SESSIONS entry move here; everything else the spec
-    names (units stopped, the rest of the connection file, wake entry, inbox, marks, state files, the rename record,
-    resume) is the work of the local-half group and reported as such — never as "moved"."""
-    out: List[Tuple[str, str]] = []
-    for label, present in local_state(conn, old):
-        if not apply:
-            out.append((label, "will move" if present else "not there"))
-        elif label == "token file":
-            src, dst = token_path(conn, old), token_path(conn, new)
-            if src.exists():
-                os.rename(str(src), str(dst))
-            out.append((label, "moved" if present else "not there"))
-        elif label.startswith("connection file"):
-            moved = False
-            if present:
-                moved = _rename_session(paths.config_dir() / "connections" / f"{conn['NAME']}.env", old, new)
-            out.append((label, "moved" if moved else "not there"))
-        else:
-            out.append((label, "not moved by this build" if present else "not there"))
-    if apply:
-        restart_bridge()
-    return out
-
-
-def _rename_session(conn_file: Path, old: str, new: str) -> bool:
-    """``old`` → ``new`` in SESSIONS, in place and in position; False when it was not there."""
-    lines = conn_file.read_text(encoding="utf-8").splitlines()
-    for i, line in enumerate(lines):
-        if line.strip().startswith("SESSIONS="):
-            cur = [x.strip() for x in line.split("=", 1)[1].split(",") if x.strip()]
-            if old not in cur:
-                return False
-            lines[i] = "SESSIONS=" + ",".join(new if x == old else x for x in cur if x != new or x == old)
-            conn_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
-            return True
-    return False
-
-
 def _me(conn: Connection, token: str) -> str:
     from . import mattermost
     return mattermost.api(conn, "GET", "/users/me", token=token)["username"]
@@ -510,21 +858,23 @@ def rename(conn: Connection, api: Optional[Api], old: str, new: str, shared: boo
            apply: bool = False, local: bool = False) -> str:
     """Plan (no ``apply``: nothing written, nothing sent) or do a rename; returns the text to print. Raises Refused.
     ``api`` is a token that may read the server (the admin's, with ``apply`` also write); with ``local`` it is not used —
-    the role's own token proves the server half."""
+    the role's own token proves the server half. The order: checks; the rename record; the server half; the units
+    stopped; the local half; the units started; the record removed (``_local_half``, status spec)."""
     ol, nl = rename_names(conn, old, new, shared, prefix)
     info: dict = {"id": "", "bot": {}, "resume": False}
     if api is not None and not local:
-        info = _server_checks(conn, api, old, new, ol)
+        info = _server_checks(conn, api, old, new, ol, nl)
     _live_refusal(old, new)
-    taken = _taken_by(api, nl) if (api is not None and not local and not info["resume"]) else None
+    server_old = api is not None and not local and not info["resume"]
+    taken = _taken_by(api, nl) if server_old else None
     if taken:
         raise Refused(9, f"@{nl} is already held by {taken} — choose another name")
-    _collision(conn, old, new)
+    _collision(conn, old, new, server_old)
 
-    here = any(present for _, present in local_state(conn, old))
+    todo = any(present for _, present in local_state(conn, old))
     desc = (info["bot"] or {}).get("description") or ""
     flags = (" --shared" if shared else "") + (f" --prefix {prefix}" if prefix else "")
-    resid = rename_residue(conn, old, new, ol, nl, here, desc, flags)
+    resid = rename_residue(conn, old, new, ol, nl, todo, desc, flags)
     if not apply:
         asks, conf = _open_counts(conn, old)
         out = [f"plan: @{ol} → @{nl} (role {old} → {new}); nothing is written and nothing is sent",
@@ -532,12 +882,30 @@ def rename(conn: Connection, api: Optional[Api], old: str, new: str, shared: boo
                 if not local else "server: not touched (--local)")]
         if not local and api is None:
             out[-1] += " (not asked: no token to read with)"
-        out += ["local items:"] + _render_items(rename_local(conn, old, new, False))
+        out += ["local items:"] + _render_items(rename_local(conn, old, new, False, ol, nl))
         out.append(f"open questions: {asks}, unconsumed confirmations: {conf}" +
                    (" — answers to them go to the old name, settle them first" if asks or conf else ""))
         out += ["residue:"] + [f"  - {r}" for r in resid]
         out.append("run it with --apply")
         return "\n".join(out)
+
+    def finish(head: str, check: bool = False) -> str:
+        if todo and _record(old, new) is None:
+            _write_record(conn, old, new, info["id"])
+        if todo:
+            items, warn = _local_half(conn, old, new, ol, nl)
+        else:
+            items, warn = rename_local(conn, old, new, True, ol, nl), []     # nothing here: no unit is stopped for it
+        _drop_record(old)
+        note = ""
+        tok = _own_token(conn, old, new) if check else None
+        if tok:
+            try:
+                note = f"checked: the role's token answers @{_me(conn, tok)}"
+            except (HTTPError, OSError) as e:
+                note = f"the role's token does not answer: {e}"
+        return "\n".join([head] + _render_items(items) + ([note] if note else []) +
+                          [f"WARNING: {w}" for w in warn] + ["residue:"] + [f"  - {r}" for r in resid])
 
     if local:
         tok = _own_token(conn, old, new)
@@ -554,12 +922,15 @@ def rename(conn: Connection, api: Optional[Api], old: str, new: str, shared: boo
         if me != nl:
             raise Refused(3, f"the role's own token still answers @{me}, not @{nl} — the server half is not done "
                              "(wait for the press); the local state stays")
-        items = rename_local(conn, old, new, True)
-        return "\n".join([f"{old} → {new}: the chat answers @{nl}; local half"] + _render_items(items) +
-                          ["residue:"] + [f"  - {r}" for r in resid])
+        return finish(f"{old} → {new}: the chat answers @{nl}; local half")
 
     # the server half, with the admin token
-    if not info["resume"]:
+    if info["resume"]:
+        head = f"{old} → {new}: @{nl} already, same id; local half"
+    else:
+        made = _record(old, new) is None
+        if made:
+            _write_record(conn, old, new, info["id"])       # before the first write
         body = {"username": nl}
         if (info["bot"].get("display_name") or "") == ol:
             body["display_name"] = nl
@@ -568,15 +939,8 @@ def rename(conn: Connection, api: Optional[Api], old: str, new: str, shared: boo
         except HTTPError:
             pass      # a 400 can have written (the server lower-cases): only the read-back decides
         if (api("GET", f"/users/{info['id']}") or {}).get("username") != nl or _get(api, f"/users/username/{ol}"):
+            if made:
+                _drop_record(old)
             raise Refused(3, f"the chat did not rename @{ol} to @{nl} (read back: not done) — nothing local moved")
-    items = rename_local(conn, old, new, True)
-    line = f"{old} → {new}: @{ol} is now @{nl}" + (", same id" if info["id"] else "") + "; local half"
-    tok = _own_token(conn, old, new)
-    check = ""
-    if tok:
-        try:
-            check = f"checked: the role's token answers @{_me(conn, tok)}"
-        except (HTTPError, OSError) as e:
-            check = f"the role's token does not answer: {e}"
-    return "\n".join([line] + _render_items(items) + ([check] if check else []) +
-                     ["residue:"] + [f"  - {r}" for r in resid])
+        head = f"{old} → {new}: @{ol} is now @{nl}, same id; local half"
+    return finish(head, True)

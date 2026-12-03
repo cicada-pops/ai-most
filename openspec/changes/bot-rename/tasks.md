@@ -34,13 +34,13 @@ Verify: `AIMOST_IT=0 python3 -m unittest tests.test_botadmin tests.test_admin -v
 
 ## 3. The local half: order, resume, neighbours (red first)
 
-- [ ] Write the failing tests first: `tests/test_botadmin.py` (RenameLocal: resume and twice, units restarted on failure, neighbour untouched, stray event merged).
-- [ ] The rename record under the state directory: written before the first write, removed after the last; a run that finds it resumes.
-- [ ] Stop the active units among `aimost-link.service` and `aimost-dispatch.service`, start exactly those again in a `finally`.
-- [ ] The ordered moves of the spec, each "moved" / "not there"; the inbox moved under the old inbox's flock; keys of shared JSON files renamed by atomic replace; `activity/<new>.json`'s `name` rewritten.
-- [ ] The connection file: exact entries rewritten in place, pattern entries named.
-- [ ] The wake entry through `aimost wake show`, `add`, `rm` of the `wake-adapters` change, add before remove; without that writer the wake list named, not touched.
-- [ ] Stray old-name event logs appended to the new ones; other stray files named.
+- [x] Write the failing tests first: `tests/test_botadmin.py` (RenameLocal: resume and twice, units restarted on failure, neighbour untouched, stray event merged).
+- [x] The rename record under the state directory: written before the first write, removed after the last; a run that finds it resumes.
+- [x] Stop the active units among `aimost-link.service` and `aimost-dispatch.service`, start exactly those again in a `finally`.
+- [x] The ordered moves of the spec, each "moved" / "not there"; the inbox moved under the old inbox's flock; keys of shared JSON files renamed by atomic replace; `activity/<new>.json`'s `name` rewritten.
+- [x] The connection file: exact entries rewritten in place, pattern entries named.
+- [x] The wake entry through `aimost wake show`, `add`, `rm` of the `wake-adapters` change, add before remove; without that writer the wake list named, not touched.
+- [x] Stray old-name event logs appended to the new ones; other stray files named.
 
 Verify: `AIMOST_IT=0 python3 -m unittest tests.test_botadmin -v` — the check must catch: a step that fails on a second run, a run stopped after the server half that does not finish, a unit left stopped after a failed step, a changed byte in another role's files, keys or connection entries, a pattern entry rewritten, a wake entry written past the registry writer, and a stray event lost or put before the cursor.
 

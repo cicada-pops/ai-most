@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import stat
 import uuid
@@ -316,8 +317,8 @@ class FakeChat:
         raise AssertionError((method, path))
 
 
-class Rename(IsolatedTest):
-    """``aimost bot rename`` on a fake chat (status spec: "The owner renames a role's bot in place")."""
+class RenameBase(IsolatedTest):
+    """A fake chat, a connection and one role's files — shared by the rename tests."""
 
     def setUp(self):
         super().setUp()
@@ -361,6 +362,10 @@ class Rename(IsolatedTest):
         self.assertEqual(self.tree(), before, "nothing written on disk")
         self.assertEqual(self.chat.writes, writes, "nothing written on the server")
         return str(e.exception)
+
+
+class Rename(RenameBase):
+    """``aimost bot rename`` on a fake chat (status spec: "The owner renames a role's bot in place")."""
 
     def test_plan_writes_nothing(self):
         (self.tmp / "state" / "asks").mkdir()
@@ -494,3 +499,325 @@ class Rename(IsolatedTest):
         with mock.patch.object(request, "send", lambda *a, **k: self.fail("sent")), \
                 mock.patch.object(cli_bot.connections, "bot", lambda c, n: None):
             self.assertEqual(cli_bot.main(["rename", "ext-ai", "ai-delegate", "--apply", "--via", "probe"]), 8)
+
+
+class RenameLocal(RenameBase):
+    """The local half of a rename: order, resume, neighbours (status spec: "A rename moves the role's local state in a
+    fixed order and resumes")."""
+
+    ENV = ("URL=u\nTEAM=t\nOWNER=ann\nSESSIONS=x,ext-ai,review\nEXCLUDE=ext-ai\nADMIN_BOT=ext-ai\n"
+           "CO_OWNERS=ext-ai:bob,review:eve\nCONFIRMERS=ext-ai:ann,review:bob\n"
+           "HOURS=mon-fri 10-19;ext-ai:sat,sun 11-18;review:*\nCHANNEL_OWNERS=ops:ext-ai,dev:review\n"
+           "BOT_SHARED=ext-*:ext-ai\nTHREAD_ROUTE=ext-ai=cmd a,review=cmd b\nBOT_SERVICE=ann-ext-ai,ann-hook\n")
+    ROLES = ("ext-ai", "review")
+
+    def setUp(self):
+        super().setUp()
+        st = self.tmp / "state"
+        self.env_file.write_text(self.ENV)
+        for r in self.ROLES:
+            botadmin.write_secret(botadmin.token_path(self.conn, r), f"tok-{r}")
+            ib = st / "inbox"
+            (ib / f"{r}.jsonl").write_text(f'{{"n":"{r}1"}}\n{{"n":"{r}2"}}\n')
+            for e in ("cursor", "mode", "mute", "follow", "held", "lock"):
+                (ib / f"{r}.{e}").write_text(f"{e}-{r}\n")
+            (ib / ".modes").mkdir(exist_ok=True)
+            (ib / ".modes" / r).write_text("bot")
+            mk = st / "marks"
+            (mk / r).mkdir(parents=True, exist_ok=True)
+            (mk / r / "c1.json").write_text(f'{{"used": false, "agent": "{r}"}}')
+            for e in ("chat", "peer", "owner-words", "owner-at"):
+                (mk / f"{r}.{e}").write_text(f"{e}-{r}")
+            (st / "activity").mkdir(exist_ok=True)
+            (st / "activity" / f"{r}.json").write_text(json.dumps({"name": r, "step": 3}))
+            (st / "hours").mkdir(exist_ok=True)
+            (st / "hours" / f"{r}.json").write_text(json.dumps({"until": 5, "by": r}))
+            (st / "asks").mkdir(exist_ok=True)
+            (st / "asks" / f"{r}.jsonl").write_text(f'{{"q": "{r}-q"}}\n')
+            (st / "link").mkdir(exist_ok=True)
+            (st / "link" / f"probe.{r}.json").write_text(f'{{"cursor": "{r}"}}')
+        (st / "inbox" / "wake-failures.json").write_text(json.dumps(
+            {"ext-aicmd": {"streak": 2}, "reviewcmd": {"streak": 1}, "review-pcmd": {"streak": 4}}))
+        (st / "activity" / "status.json").write_text(json.dumps(
+            {"probe:ext-ai": ["x", "t"], "probe:review": ["y", "u"]}))
+        (st / "activity" / "waiting.json").write_text(json.dumps({"sess-1": {"since": 1}, "probe:review": {"since": 2}}))
+        for r in self.ROLES:
+            self.wake("add", r, "--adapter", "claude", "--model", f"m-{r}", "--args=-C", "--args=/w/" + r)
+        self.units = {"aimost-link.service": True, "aimost-dispatch.service": True}
+        self.unit_calls = []
+        for p in (mock.patch.object(botadmin, "_unit_active", lambda u: self.units.get(u, False)),
+                  mock.patch.object(botadmin, "_unit_ctl", self._ctl)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.fault = None
+
+    def _ctl(self, action, unit):
+        self.unit_calls.append((action, unit))
+
+    def wake(self, *argv):
+        from aimost import cli_wake
+        with mock.patch("sys.stdout", io.StringIO()):
+            self.assertEqual(cli_wake.main(list(argv)), 0)
+
+    def role_files(self, role):
+        return {str(p.relative_to(self.tmp)): p.read_bytes() for p in sorted(self.tmp.rglob("*"))
+                if p.is_file() and (p.name.startswith(role + ".") or role in p.parts or p.name == role
+                                    or p.name.startswith(f"probe.{role}."))
+                and "state/rename" not in str(p) and "config/wake" not in str(p)}
+
+    def server_done(self):
+        self.chat.users["ann-ai-delegate"] = self.chat.users.pop("ann-ext-ai")
+
+    def record(self):
+        return self.tmp / "state" / "rename" / "ext-ai.json"
+
+    def at(self, name):
+        return self.tmp / "state" / name
+
+    def failing(self, suffix):
+        """os.rename fails for a path ending in ``suffix`` — a step that breaks halfway."""
+        real = os.rename
+
+        def rename(src, dst, *a, **k):
+            if str(src).endswith(suffix):
+                raise OSError(28, "No space left on device")
+            return real(src, dst, *a, **k)
+        return mock.patch.object(botadmin.os, "rename", rename)
+
+    def test_resume_and_twice(self):
+        with self.failing("ext-ai.chat"), self.assertRaises(botadmin.Refused) as e:
+            self.rename(apply=True)                    # patched the bot, moved the early steps, broke on a mark
+        self.assertEqual(e.exception.code, 3)
+        self.assertIn("run the same command again", str(e.exception))
+        self.assertIn("ann-ai-delegate", self.chat.users, "the server half is done")
+        self.assertTrue(self.record().is_file(), "the record stays until the last step")
+        self.assertEqual(json.loads(self.record().read_text())["new"], "ai-delegate")
+        self.chat.writes.clear()
+        out = self.rename(apply=True)
+        self.assertEqual(self.chat.writes, [], "no second patch")
+        self.assertIn("@ann-ai-delegate already, same id", out)
+        self.assertIn("mark .chat: moved", out)
+        self.assertFalse(self.record().exists())
+        self.assertEqual(self.role_files("ext-ai"), {})
+        self.assertEqual(self.at("inbox/ai-delegate.jsonl").read_text(), '{"n":"ext-ai1"}\n{"n":"ext-ai2"}\n')
+        self.assertEqual(botadmin.token_path(self.conn, "ai-delegate").read_text(), "tok-ext-ai")
+        third = self.rename(apply=True)
+        self.assertNotIn("moved", third.replace("not moved", ""))
+        self.assertIn("token file: not there", third)
+        self.assertIn("inbox log: not there", third)
+        self.assertEqual(self.chat.writes, [])
+        self.assertFalse(self.record().exists())
+
+    def test_resume_when_the_patch_never_happened(self):
+        """The record was written, then the run died before the patch: the rerun patches, it does not skip it."""
+        self.record().parent.mkdir(parents=True)
+        self.record().write_text(json.dumps({"old": "ext-ai", "new": "ai-delegate", "connection": "probe", "id": "b-1"}))
+        out = self.rename(apply=True)
+        self.assertEqual([w[0] for w in self.chat.writes], ["PUT"])
+        self.assertIn("ann-ai-delegate", self.chat.users)
+        self.assertIn("token file: moved", out)
+        self.assertFalse(self.record().exists())
+
+    def test_record_written_before_the_first_write(self):
+        seen = []
+        real = FakeChat.__call__
+
+        def spy(s, method, path, body=None):
+            if method == "PUT":
+                seen.append(self.record().is_file())
+            return real(s, method, path, body)
+        with mock.patch.object(FakeChat, "__call__", spy):
+            self.rename(apply=True)
+        self.assertEqual(seen, [True])
+        rec_gone = not self.record().exists()
+        self.assertTrue(rec_gone)
+
+    def test_refused_patch_leaves_no_record(self):
+        self.chat.__class__ = type("Dead", (FakeChat,), {"__call__": lambda s, m, p, b=None:
+                                   {} if m == "PUT" else FakeChat.__call__(s, m, p, b)})
+        with self.assertRaises(botadmin.Refused):
+            self.rename(apply=True)
+        self.assertFalse(self.record().exists())
+
+    def test_units_restarted_on_failure(self):
+        order = []
+        self._ctl = lambda action, unit: order.append((action, unit))
+        with mock.patch.object(botadmin, "_unit_ctl", self._ctl), self.failing("ext-ai.peer"), \
+                self.assertRaises(botadmin.Refused):
+            self.rename(apply=True)
+        self.assertEqual(order, [("stop", "aimost-link.service"), ("stop", "aimost-dispatch.service"),
+                                 ("start", "aimost-link.service"), ("start", "aimost-dispatch.service")])
+        self.assertTrue(self.record().is_file())
+
+    def test_only_the_active_units_are_touched(self):
+        self.units["aimost-dispatch.service"] = False
+        order = []
+        with mock.patch.object(botadmin, "_unit_ctl", lambda a, u: order.append((a, u))):
+            self.rename(apply=True)
+        self.assertEqual(order, [("stop", "aimost-link.service"), ("start", "aimost-link.service")])
+
+    def test_units_stopped_before_the_first_local_move(self):
+        order = []
+        real = os.rename
+        with mock.patch.object(botadmin, "_unit_ctl", lambda a, u: order.append(a + ":" + u)), \
+                mock.patch.object(botadmin.os, "rename", lambda s, d, *a: order.append("move") or real(s, d, *a)):
+            self.rename(apply=True)
+        self.assertEqual(order[:2], ["stop:aimost-link.service", "stop:aimost-dispatch.service"])
+        self.assertEqual(order[-2:], ["start:aimost-link.service", "start:aimost-dispatch.service"])
+        self.assertNotIn("stop:aimost-link.service", order[2:])
+
+    def test_moves_land_where_the_spec_says(self):
+        out = self.rename(apply=True)
+        for rel in ("inbox/ai-delegate.jsonl", "inbox/ai-delegate.cursor", "inbox/ai-delegate.mode",
+                    "inbox/ai-delegate.mute", "inbox/ai-delegate.follow", "inbox/ai-delegate.held",
+                    "marks/ai-delegate.chat", "marks/ai-delegate.peer", "marks/ai-delegate.owner-words",
+                    "marks/ai-delegate.owner-at", "marks/ai-delegate/c1.json", "hours/ai-delegate.json",
+                    "asks/ai-delegate.jsonl", "link/probe.ai-delegate.json"):
+            self.assertTrue(self.at(rel).exists(), rel)
+        self.assertFalse(self.at("inbox/ext-ai.lock").exists())
+        self.assertFalse(self.at("inbox/.modes/ext-ai").exists())
+        self.assertTrue(self.at("inbox/.modes/review").exists())
+        self.assertEqual(json.loads(self.at("activity/ai-delegate.json").read_text()), {"name": "ai-delegate", "step": 3})
+        self.assertEqual(json.loads(self.at("inbox/wake-failures.json").read_text()),
+                         {"ai-delegatecmd": {"streak": 2}, "reviewcmd": {"streak": 1}, "review-pcmd": {"streak": 4}})
+        self.assertEqual(json.loads(self.at("activity/status.json").read_text()),
+                         {"probe:ai-delegate": ["x", "t"], "probe:review": ["y", "u"]})
+        self.assertEqual(json.loads(self.at("activity/waiting.json").read_text()),
+                         {"sess-1": {"since": 1}, "probe:review": {"since": 2}})
+        self.assertEqual(stat.S_IMODE(botadmin.token_path(self.conn, "ai-delegate").stat().st_mode), 0o600)
+        self.assertIn("inbox log: moved", out)
+        self.assertIn("activity: moved", out)
+
+    def test_connection_file_entries_in_place(self):
+        self.rename(apply=True)
+        self.assertEqual(self.env_file.read_text(), (
+            "URL=u\nTEAM=t\nOWNER=ann\nSESSIONS=x,ai-delegate,review\nEXCLUDE=ai-delegate\nADMIN_BOT=ai-delegate\n"
+            "CO_OWNERS=ai-delegate:bob,review:eve\nCONFIRMERS=ai-delegate:ann,review:bob\n"
+            "HOURS=mon-fri 10-19;ai-delegate:sat,sun 11-18;review:*\nCHANNEL_OWNERS=ops:ai-delegate,dev:review\n"
+            "BOT_SHARED=ext-*:ai-delegate\nTHREAD_ROUTE=ai-delegate=cmd a,review=cmd b\n"
+            "BOT_SERVICE=ann-ai-delegate,ann-hook\n"))
+
+    def test_pattern_entries_are_named_not_rewritten(self):
+        self.env_file.write_text(self.ENV.replace("CO_OWNERS=ext-ai:bob,review:eve",
+                                                  "CO_OWNERS=ai-*:bob,ext-*:ann,ext-ai:cy,review:eve"))
+        out = self.rename(apply=True)
+        line = [x for x in self.env_file.read_text().splitlines() if x.startswith("CO_OWNERS=")][0]
+        self.assertEqual(line, "CO_OWNERS=ai-*:bob,ext-*:ann,ai-delegate:cy,review:eve")
+        self.assertIn("CO_OWNERS: `ai-*` matches the new name", out)
+        self.assertIn("CO_OWNERS: `ext-*` does not match the new name", out)
+
+    def test_connection_file_untouched_when_nothing_names_the_role(self):
+        self.env_file.write_text("URL=u\nOWNER=ann\nSESSIONS=review")
+        self.rename(apply=True)
+        self.assertEqual(self.env_file.read_text(), "URL=u\nOWNER=ann\nSESSIONS=review", "not even a newline added")
+
+    def test_wake_entry_added_before_removed(self):
+        from aimost import cli_wake
+        calls = []
+        real = cli_wake.main
+        with mock.patch.object(cli_wake, "main", lambda argv: calls.append(argv[:2]) or real(argv)), \
+                mock.patch("sys.stdout", io.StringIO()):
+            out = self.rename(apply=True)
+        self.assertEqual(calls, [["add", "ai-delegate"], ["rm", "ext-ai"]])
+        from aimost import wake_registry as wr
+        r = wr.load(self.tmp / "config" / "wake.list")
+        self.assertEqual(sorted(r.entries), ["ai-delegate", "review"])
+        self.assertEqual(r.entries["ai-delegate"]["model"], "m-ext-ai")
+        self.assertEqual(r.entries["ai-delegate"]["args"], ["-C", "/w/ext-ai"])
+        self.assertEqual(r.entries["review"]["model"], "m-review")
+        self.assertIn("wake registry entry: moved", out)
+
+    def test_wake_stop_between_add_and_remove(self):
+        from aimost import cli_wake, wake_registry as wr
+        real = cli_wake.main
+        with mock.patch.object(cli_wake, "main", lambda argv: 2 if argv[0] == "rm" else real(argv)), \
+                mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()), \
+                self.assertRaises(botadmin.Refused):
+            self.rename(apply=True)
+        self.assertEqual(sorted(wr.load(self.tmp / "config" / "wake.list").entries),
+                         ["ai-delegate", "ext-ai", "review"], "both stay, never none")
+        with mock.patch("sys.stdout", io.StringIO()):
+            self.rename(apply=True)
+        self.assertEqual(sorted(wr.load(self.tmp / "config" / "wake.list").entries), ["ai-delegate", "review"])
+
+    def test_without_the_registry_writer_the_wake_list_is_named(self):
+        wl = self.tmp / "config" / "wake.list"
+        before = wl.read_bytes()
+        with mock.patch.object(botadmin, "_wake_writer", lambda: None):
+            out = self.rename(apply=True)
+        self.assertEqual(wl.read_bytes(), before)
+        self.assertIn(str(wl), out)
+        self.assertIn("not touched", out)
+        self.assertFalse(self.record().exists(), "the rest finished")
+
+    def test_neighbour_untouched(self):
+        before = self.role_files("review")
+        shared = {n: json.loads(self.at(n).read_text()) for n in ("activity/status.json", "activity/waiting.json",
+                                                                 "inbox/wake-failures.json")}
+        env_before = self.env_file.read_text().splitlines()
+        self.rename(apply=True)
+        self.assertEqual(self.role_files("review"), before, "every byte of review's files")
+        for n, d in shared.items():
+            now = json.loads(self.at(n).read_text())
+            for k in d:
+                if "review" in k or k.startswith("sess"):
+                    self.assertEqual(now[k], d[k], (n, k))
+        self.assertIn("CONFIRMERS=ai-delegate:ann,review:bob", self.env_file.read_text())
+        for a, b in zip(env_before, self.env_file.read_text().splitlines()):
+            if "ext-ai" not in a:
+                self.assertEqual(a, b)
+        self.assertEqual(botadmin.token_path(self.conn, "review").read_text(), "tok-review")
+
+    def test_inbox_moved_under_the_old_lock(self):
+        import fcntl
+        held = []
+        real = fcntl.flock
+
+        def spy(fd, op):
+            held.append((getattr(fd, "name", fd), op))
+            return real(fd, op)
+        with mock.patch.object(botadmin.fcntl, "flock", spy):
+            self.rename(apply=True)
+        self.assertTrue(any(str(n).endswith("ext-ai.lock") and op == fcntl.LOCK_EX for n, op in held), held)
+
+    def test_stray_event_merged(self):
+        self.rename(apply=True)
+        cur = self.at("inbox/ai-delegate.cursor").read_bytes()
+        self.at("inbox/ext-ai.jsonl").write_text('{"n":"late"}\n')
+        self.at("inbox/ext-ai.lock").write_text("")
+        self.at("asks/ext-ai.jsonl").write_text('{"q": "late-q"}\n')
+        self.at("inbox/ext-ai.mute").write_text("stray-mute")
+        out = self.rename(apply=True)
+        self.assertEqual(self.at("inbox/ai-delegate.jsonl").read_text(),
+                         '{"n":"ext-ai1"}\n{"n":"ext-ai2"}\n{"n":"late"}\n')
+        self.assertFalse(self.at("inbox/ext-ai.jsonl").exists())
+        self.assertEqual(self.at("inbox/ai-delegate.cursor").read_bytes(), cur, "the cursor is unchanged")
+        self.assertEqual(self.at("asks/ai-delegate.jsonl").read_text(), '{"q": "ext-ai-q"}\n{"q": "late-q"}\n')
+        self.assertIn("appended", out)
+        self.assertTrue(self.at("inbox/ext-ai.mute").exists(), "another stray file is left")
+        self.assertIn("ext-ai.mute", out, "and named")
+        self.assertEqual(self.at("inbox/ai-delegate.mute").read_text(), "mute-ext-ai\n")
+
+    def test_stray_event_without_a_newline_at_the_end(self):
+        self.rename(apply=True)
+        p = self.at("inbox/ai-delegate.jsonl")
+        p.write_text(p.read_text().rstrip("\n"))
+        self.at("inbox/ext-ai.jsonl").write_text('{"n":"late"}\n')
+        self.rename(apply=True)
+        self.assertEqual(p.read_text().splitlines()[-2:], ['{"n":"ext-ai2"}', '{"n":"late"}'])
+
+    def test_the_plan_sees_the_wake_entry_and_writes_nothing(self):
+        before = self.tree()
+        out = self.rename()
+        self.assertEqual(self.tree(), before)
+        self.assertIn("wake registry entry: will move", out)
+        self.assertEqual(self.unit_calls, [])
+
+    def test_local_run_moves_everything_too(self):
+        self.server_done()
+        out = self.rename(api=None, apply=True, local=True)
+        self.assertEqual(self.chat.writes, [])
+        self.assertEqual(self.role_files("ext-ai"), {})
+        self.assertIn("wake registry entry: moved", out)
+        self.assertFalse(self.record().exists())
+        self.assertIn(("stop", "aimost-link.service"), self.unit_calls)
