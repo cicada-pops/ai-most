@@ -1,0 +1,57 @@
+# Tasks — renaming a role's bot in place
+
+## 0. Probe the server before any code (answers design Q1–Q4)
+
+- [ ] Against the disposable Mattermost of `tests/integration/`: create a bot with a token, a preference, a channel membership and a post that mentions it; rename it with `PUT /bots/{id}` (`username`, `display_name`) using the edge's token; record the answer for a name a person holds and for a name a deactivated user holds (Q1), any system post or notification and how the old mention renders (Q2), and whether the token, the preference and the membership survive (Q3).
+- [ ] With a non-admin user granted `manage_bots` only, patch a bot it does not own and record the answer (Q4).
+- [ ] Record the answers in `design.md` (Q1–Q4 closed) before group 2 starts.
+
+Verify: `AIMOST_IT=1 python3 -m unittest tests.test_admin_it.BotRenameProbe -v` — the check must catch: a token that stops answering after the rename, a membership or preference lost, a taken name the server accepts, and a recorded answer the server does not give.
+
+## 1. The executor action `bot-rename` (red first)
+
+- [ ] Write the failing tests first: `tests/test_admin.py` (BotRename: rename own, display name kept, refusals, rollback, rollback name taken; AnyPerson.test_rename_own_and_foreign; Refusals.test_api_paths for a bot patch outside the bot actions).
+- [ ] Add `bot-rename` to `ACTIONS` and `ACTIONS_HELP`; `validate` takes `{"username", "new_username"}`, both under `NAME` and the server's username rule, not equal.
+- [ ] `plan`: the ownership and origin checks of `bot-delete`, a disabled bot refused, the new name free (`GET /users/username/<new>` answers 404), the prefix rule against the owner's login and `prefix_holder`; the lines of the dry run, the edge's own settings naming the old login.
+- [ ] Path list: `PUT /bots/{id}` for `bot-create`, `rollback:bot-create`, `bot-rename` and `rollback:bot-rename` only.
+- [ ] `execute`: the patch (no `description`; `display_name` only when it equals the old login), read again, `done` only when both reads agree; the copy keeps the old login and display name.
+- [ ] `rollback_plan` and `execute_rollback`: the old name free, patch back, read again; refused naming the holder otherwise.
+- [ ] `request.bot_request` builds the `bot-rename` request; the press counts only by the bot's owner.
+
+Verify: `AIMOST_IT=0 python3 -m unittest tests.test_admin -v` — the check must catch: a rename of a foreign bot or a person reaching a write, a patch that sends `description` or overwrites a chosen display name, a new login under another person's prefix accepted, a taken name reaching the patch, a `done` while the old login still answers, a bot patch sent by any other action, and a rollback onto a taken name.
+
+## 2. The CLI `aimost bot rename` (red first)
+
+- [ ] Write the failing tests first: `tests/test_botadmin.py` (Rename: plan writes nothing, with an admin token, local waits for the server, refusals), `tests/test_admin.py` (Requester.test_bot_rename_asks).
+- [ ] Parse `rename <old> <new>`, `--apply`, `--local`, `--shared`, `--prefix`, `--via` in `cli_bot`; update the module docstring and exit codes (8 a live role, 9 the new name is taken, 10 no bot to rename).
+- [ ] Without `--apply`: the plan from the server's answers and the local items, the open questions and unconsumed confirmations by count, the residue; nothing written or sent.
+- [ ] With an admin token: `botadmin.rename` — the checks, the live-role refusal, the patch and the read-back, then the local half of group 3.
+- [ ] Without one: send the request; `--local --apply` checks `GET /users/me` with the role's own token and refuses while it answers the old login or the chat cannot be asked.
+- [ ] The residue: the session's name, routes and `services` lines, pattern entries, the description, the edge's settings, `aimost agents publish`, and `--local --apply` on the owner's machine when nothing was here to move.
+
+Verify: `AIMOST_IT=0 python3 -m unittest tests.test_botadmin tests.test_admin -v` — the check must catch: a plan that touches a file or sends an API write, a `--local` that moves state while the role's token answers the old login, a rename of a live role or with a silent live-session view that writes anything, and a taken new name that reaches the server.
+
+## 3. The local half: order, resume, neighbours (red first)
+
+- [ ] Write the failing tests first: `tests/test_botadmin.py` (RenameLocal: resume and twice, units restarted on failure, neighbour untouched, stray event merged).
+- [ ] The rename record under the state directory: written before the first write, removed after the last; a run that finds it resumes.
+- [ ] Stop the active units among `aimost-link.service` and `aimost-dispatch.service`, start exactly those again in a `finally`.
+- [ ] The ordered moves of the spec, each "moved" / "not there"; the inbox moved under the old inbox's flock; keys of shared JSON files renamed by atomic replace; `activity/<new>.json`'s `name` rewritten.
+- [ ] The connection file: exact entries rewritten in place, pattern entries named.
+- [ ] The wake entry through `aimost wake show`, `add`, `rm` of the `wake-adapters` change, add before remove; without that writer the wake list named, not touched.
+- [ ] Stray old-name event logs appended to the new ones; other stray files named.
+
+Verify: `AIMOST_IT=0 python3 -m unittest tests.test_botadmin -v` — the check must catch: a step that fails on a second run, a run stopped after the server half that does not finish, a unit left stopped after a failed step, a changed byte in another role's files, keys or connection entries, a pattern entry rewritten, a wake entry written past the registry writer, and a stray event lost or put before the cursor.
+
+## 4. Status, directory and buttons afterwards
+
+- [ ] Write `tests/test_commands.py` (StatusWho.test_renamed_bot), `tests/test_agents.py` (Table.test_renamed_bot) and `tests/test_edge.py` (OwnerKeys.test_rename_keeps_buttons) against a fake server where the bot's id answers the new login.
+
+Verify: `AIMOST_IT=0 python3 -m unittest tests.test_commands tests.test_agents tests.test_edge -v` — the check must catch: `/agent status <new>` not finding the bot, a directory row under the old login or with a changed description, and a button from before the rename refused.
+
+## 5. Over the disposable Mattermost, and the spec gates
+
+- [ ] `tests/test_admin_it.py` (BotRename.test_rename_on_a_real_server) and `tests/test_botadmin.py` (Real) for the admin-token rename.
+- [ ] Spec gates green after the delta is applied.
+
+Verify: `AIMOST_IT=1 python3 -m unittest tests.test_admin_it tests.test_botadmin -v` and `AIMOST_IT=0 python3 -m unittest tests.test_glossary tests.test_openspec_shape tests.test_prose_lines -v` — the check must catch: a token that does not answer the new login after a real rename, a membership lost, and a requirement without its `Test:` line.

@@ -1,0 +1,72 @@
+## ADDED Requirements
+
+### Requirement: The owner renames a role's bot in place
+`aimost bot rename <old> <new>` SHALL rename the role's own bot on the server without creating a new one — the same user id, tokens, posts, threads, channels and owner (admin spec, "Renaming a bot keeps its account") — and move the role's local state from `<old>` to `<new>`; both logins SHALL be built by the rule of `aimost bot add` with the same `--shared` and `--prefix`, so the new login keeps the old one's prefix.
+Without `--apply` it SHALL print the plan — both logins, the server step, each local item with "present" or "not there", the role's open questions and unconsumed confirmations by count with the advice to settle them first, and the residue — and write nothing and send nothing.
+With `--apply` and an admin token the CLI SHALL patch the bot and check by reading again that the new login answers with the same id and the old one answers 404, then move the local state; with `--apply` and no admin token it SHALL send a `bot-rename` request of the admin plugin (admin spec) and say that after the press `aimost bot rename <old> <new> --local --apply` moves the local state.
+`--local` SHALL touch nothing on the server and SHALL be refused unless the role's own token answers `GET /users/me` with the new login, and when the chat cannot be asked.
+The rename MUST NOT happen, before any write, for: a name outside the role rule or a bot login outside the server's username rule, or the same name (exit code 2); an old login that is a person's account (exit code 4); a bot owned by someone else (exit code 7); a live session named `<old>` or `<new>` in the [bridge](../../../../../docs/glossary.md#bridge)'s live-session view, an active `services` unit of the role, or a view that does not answer (exit code 8, naming what to end first); a new login any user or bot holds, or local state under the new name that no unfinished rename explains (exit code 9, naming it); an old bot that is not in the chat or is disabled while no unfinished rename of it is recorded (exit code 10).
+The result SHALL end with the manual residue, each with its exact command: give the role's session the new name (`/rename <new>` in the resumed session, or `claude -n <new>`), the lines naming the role in the routes file and in `<config>/services`, pattern entries of the connection file, a bot description that names the old role, the edge's settings that name the old login, and `aimost agents publish` for the directory; executed on a machine without the role's local state, it SHALL name `--local --apply` on the [owner](../../../../../docs/glossary.md#owner)'s machine. Test: `tests/test_botadmin.py` (Rename), `tests/test_admin.py` (Requester.test_bot_rename_asks) — NEW
+
+#### Scenario: the plan first
+- **WHEN** the owner runs `aimost bot rename ext-ai ai-delegate` with no `--apply`
+- **THEN** the plan names @owner-ext-ai → @owner-ai-delegate, each local item with its state, "open questions: 1 — answers to them go to the old name, settle them first", and the residue; no file changed, no request posted, no API write sent
+Test: `tests/test_botadmin.py` (Rename.test_plan_writes_nothing) — NEW
+
+#### Scenario: rename with an admin token
+- **WHEN** the owner runs `aimost bot rename ext-ai ai-delegate --apply` and holds an admin token
+- **THEN** `GET /users/{id}` answers `owner-ai-delegate` with the old id, the token file is `bots/<connection>/ai-delegate` and answers `GET /users/me`, `ai-delegate` stands in `SESSIONS` where `ext-ai` stood, every local item is under the new name, and the result ends with the residue
+Test: `tests/test_botadmin.py` (Rename.test_with_admin_token), `tests/test_botadmin.py` (Real, on the disposable Mattermost) — NEW
+
+#### Scenario: rename through the admin plugin
+- **WHEN** the owner runs `aimost bot rename ext-ai ai-delegate --apply` without an admin token
+- **THEN** a `bot-rename` request in the admin log channel and the hint to run `--local --apply` after the press; that command run before the press is refused because the role's token still answers `owner-ext-ai`, and run after it moves the local state
+Test: `tests/test_admin.py` (Requester.test_bot_rename_asks), `tests/test_botadmin.py` (Rename.test_local_waits_for_the_server) — NEW
+
+#### Scenario: refusals
+- **WHEN** the new name is `ai_delegate!`, or equals the old one, or @owner-ai-delegate is a person's account, or the bot belongs to someone else, or the session named ext-ai is open, or `claude agents --json` does not answer
+- **THEN** exit codes 2, 2, 9, 7, 8 and 8; nothing written on the server or on disk
+Test: `tests/test_botadmin.py` (Rename.test_refusals) — NEW
+
+### Requirement: A rename moves the role's local state in a fixed order and resumes
+The local half of a rename SHALL, with the units `aimost-link.service` and `aimost-dispatch.service` that were active stopped for its duration and started again afterwards (also when a step fails), move in this order: the token file and the connection file's entries naming the role exactly (`SESSIONS`, `EXCLUDE`, `RELAY`, `ADMIN_BOT`, `CO_OWNERS`, `CONFIRMERS`, `HOURS`, `CHANNEL_OWNERS`, `BOT_SHARED`, `THREAD_ROUTE`, and the login in `BOT_SERVICE`), rewritten in place; the wake registry entry through `aimost wake show`, `add` and `rm`, the new entry added before the old one is removed; under the inbox directory `<old>.jsonl`, `.cursor`, `.mode`, `.mute`, `.follow`, `.held` and the role's keys in `wake-failures.json`; under the marks directory `<old>.chat`, `.peer`, `.owner-words`, `.owner-at` and the directory `<old>/`; under the state directory `activity/<old>.json` with its `name` field, the role's keys in `activity/status.json` and `activity/waiting.json`, `hours/<old>.json`, `asks/<old>.jsonl` and `link/<connection>.<old>.json`.
+Entries of the connection file that are patterns SHALL be named, not rewritten; on a bridge without the registry writer the wake list SHALL be named, not touched.
+A rename record under the state directory SHALL exist from before the first write until after the last, so a run stopped anywhere — the server renamed and nothing local moved included — finishes on the next run of the same command.
+Each step SHALL check presence first and report "moved" or "not there"; a second run of a finished rename SHALL succeed as a no-op that says so.
+An event log appended under the old name after the move SHALL be appended to the new one by the next run; any other old-name file found next to its new-name file SHALL be named and left.
+Files of other roles and the keys of other roles in the shared files MUST NOT change. Test: `tests/test_botadmin.py` (RenameLocal) — NEW
+
+#### Scenario: stopped after the server, run again
+- **WHEN** the first run patched the bot and failed before moving the token file, and the owner runs the same command again
+- **THEN** the second run reports the server step done ("@owner-ai-delegate already, same id"), moves every local item, starts the units it stopped and exits 0; a third run reports everything "not there" and exits 0
+Test: `tests/test_botadmin.py` (RenameLocal.test_resume_and_twice) — NEW
+
+#### Scenario: the units are stopped meanwhile
+- **WHEN** the bridge and the dispatcher are active and a step of the local half fails
+- **THEN** both were stopped before the first local move and are active again after the run
+Test: `tests/test_botadmin.py` (RenameLocal.test_units_restarted_on_failure) — NEW
+
+#### Scenario: a neighbour role is untouched
+- **WHEN** roles ext-ai and review share the inbox, marks and activity directories and the `CONFIRMERS` key, and ext-ai is renamed
+- **THEN** every file of review and its keys and entries are byte-identical before and after, and `CONFIRMERS=ext-ai:ann,review:bob` becomes `CONFIRMERS=ai-delegate:ann,review:bob`
+Test: `tests/test_botadmin.py` (RenameLocal.test_neighbour_untouched) — NEW
+
+#### Scenario: a stray old-name event
+- **WHEN** after a finished rename another session appends an event to `ext-ai` and the owner runs the command again
+- **THEN** the event is appended to `ai-delegate.jsonl` after its last line, `ext-ai.jsonl` is gone, and the cursor is unchanged
+Test: `tests/test_botadmin.py` (RenameLocal.test_stray_event_merged) — NEW
+
+### Requirement: Status and the directory follow a rename
+After a rename `/agent status <new>` SHALL answer for the bot under its new login, and the heartbeat SHALL name the new role from its first write after the bridge restart.
+The agent directory SHALL carry the bot under its new login from its next publication on, with its description unchanged; the rename's result SHALL name `aimost agents publish`.
+Buttons posted by the bot before the rename SHALL keep working: they are bound to its user id and owner, which a rename does not change. Test: `tests/test_commands.py` (StatusWho.test_renamed_bot), `tests/test_agents.py` (Table.test_renamed_bot), `tests/test_edge.py` (OwnerKeys.test_rename_keeps_buttons) — NEW
+
+#### Scenario: after the rename
+- **WHEN** @owner-ext-ai was renamed to @owner-ai-delegate and the owner calls `/agent status ai-delegate`
+- **THEN** the answer is the bot's row under @owner-ai-delegate; the next `aimost agents publish` shows that login with the old description
+Test: `tests/test_commands.py` (StatusWho.test_renamed_bot), `tests/test_agents.py` (Table.test_renamed_bot) — NEW
+
+#### Scenario: a button from before the rename
+- **WHEN** the owner presses a confirmation button the bot posted under its old login
+- **THEN** the edge accepts it as before, without a new owner lookup failing
+Test: `tests/test_edge.py` (OwnerKeys.test_rename_keeps_buttons) — NEW
