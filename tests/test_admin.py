@@ -448,6 +448,28 @@ class BotRename(World):
         r = self.press()
         self.assertIn("✅ done 1 of 1", r["update"]["message"], "the non-owner's press did not burn the owner's card")
 
+    def test_a_non_owner_confirmers_refusal_does_not_burn_the_owners_card(self):
+        self.make_edge(EDGE_ADMIN_CONFIRMERS=f"{self.ann},{self.bob}")
+        self.rename()
+        card = self.confirm_post()
+        r = self.press(card, answer="no", user=self.bob)
+        self.assertIn("only its owner renames their own bot", r["ephemeral_text"])
+        self.assertNotIn("update", r)
+        self.assertEqual(self.patches(), [])
+        r = self.press(card)
+        self.assertIn("✅ done 1 of 1", r["update"]["message"], "the owner's card is alive after the confirmer's ❌")
+
+    def test_the_owners_own_refusal_still_ends_the_card(self):
+        self.rename()
+        card = self.confirm_post()
+        yes = next(a["integration"]["context"] for a in card["props"]["attachments"][0]["actions"]
+                   if a["integration"]["context"]["answer"] == "yes")
+        r = self.press(card, answer="no")
+        self.assertIn("declined", r["update"]["message"])
+        again = self.adm.press({"user_id": self.ann, "post_id": card["id"], "context": yes})
+        self.assertIn("refused", again["ephemeral_text"])
+        self.assertEqual(self.patches(), [], "the card is over: nothing renamed")
+
     def test_rollback(self):
         self.c.bots[self.bot_user]["display_name"] = "ann-ext-ai"
         self.rename()

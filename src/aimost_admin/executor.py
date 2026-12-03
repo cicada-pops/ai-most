@@ -84,6 +84,13 @@ class Refused(Exception):
     """A refusal: nothing is done, only a journal line."""
 
 
+OWNER_ONLY = ("bot-enable", "bot-delete", "bot-rename", "bot-prefix-rename")       # the owner's own bots only
+
+
+class NotOwner(Refused):
+    """The press of a confirmer who is not the owner of an owner-only action: it does not count and spends nothing."""
+
+
 # ── the request form (also used by ``aimost admin request`` on the owner's machine — one source of rules) ──────────────
 def code(s, n=MAX_WHY) -> str:
     """The requester's text in a post — one line in `code`: no markup, mentions, links, line breaks, invisible chars."""
@@ -1431,6 +1438,26 @@ class Admin:
         except FileExistsError:
             raise Refused("already pressed")
 
+    def card_plan(self, ctx: dict, user: str):
+        """The card's request, action and plan, read-only; NotOwner when the action is the owner's alone and ``user`` is
+        not the owner. → (the request post, the request, the action, its target, the plan)."""
+        post = self.api("GET", f"/posts/{ctx['post']}")
+        if ctx.get("rb"):
+            res = (post.get("props") or {}).get(RESULT) or {}
+            plan = self.rollback_plan(res)
+            action, req, target = "rollback:" + str(res.get("action")), res.get("request") or {}, {"result_post": ctx["post"]}
+        else:
+            req = (post.get("props") or {}).get(REQ)
+            action, target = validate(req, self.origins())
+            plan = self.plan(action, target, req["origin"])
+        if action in OWNER_ONLY and plan["data"]["owner"] != user:
+            raise NotOwner("only its owner " + {"bot-enable": "enables", "bot-delete": "retires",
+                                                "bot-prefix-rename": "moves"}.get(action, "renames")
+                           + (" their own bots" if action == "bot-prefix-rename" else " their own bot"))
+        if action in ("rollback:bot-rename", "rollback:bot-prefix-rename") and plan["data"].get("owner") != user:
+            raise NotOwner("only its owner rolls back their own rename")
+        return post, req, action, target, plan
+
     def press(self, body: dict) -> dict:
         ctx = body.get("context") or {}
         try:
@@ -1449,6 +1476,14 @@ class Admin:
             if os.path.exists(os.path.join(self.state, "used", ctx["nonce"])):
                 raise Refused("already pressed")
             if ctx.get("answer") != "yes":
+                try:                      # a refusal by a confirmer who is not the owner does not count either
+                    req = (self.api("GET", f"/posts/{ctx['post']}").get("props") or {}).get(REQ) or {}
+                    if ctx.get("rb") or req.get("action") in OWNER_ONLY:
+                        self.card_plan(ctx, user)
+                except NotOwner:
+                    raise
+                except Exception:         # a card that cannot be read or planned any more may still be declined
+                    pass
                 self.spend(ctx["nonce"])
                 by = self._uname(user, {})
                 self.journal(action=None, target=ctx.get("post"), confirmed_by=by, fingerprint=ctx.get("fp"),
@@ -1457,22 +1492,9 @@ class Admin:
                                    "props": {"attachments": []}}}
             # the owner's checks come before the nonce is spent: a press that does not count (a confirmer who is not the
             # owner) leaves the card alive for the press that does; a changed fingerprint kills the card, as before
-            post = self.api("GET", f"/posts/{ctx['post']}")
-            if ctx.get("rb"):
-                res = (post.get("props") or {}).get(RESULT) or {}
-                plan = self.rollback_plan(res)
-                action, req, target = "rollback:" + str(res.get("action")), res.get("request") or {}, {"result_post": ctx["post"]}
-            else:
-                req = (post.get("props") or {}).get(REQ)
-                action, target = validate(req, self.origins())
-                plan = self.plan(action, target, req["origin"])
+            post, req, action, target, plan = self.card_plan(ctx, user)
+            res = (post.get("props") or {}).get(RESULT) or {}
             self.no_hold = bool((req or {}).get("via")) and not ctx.get("rb")
-            if action in ("bot-enable", "bot-delete", "bot-rename", "bot-prefix-rename") and plan["data"]["owner"] != user:
-                raise Refused("only its owner " + {"bot-enable": "enables", "bot-delete": "retires",
-                                                   "bot-prefix-rename": "moves"}.get(action, "renames")
-                              + (" their own bots" if action == "bot-prefix-rename" else " their own bot"))
-            if action in ("rollback:bot-rename", "rollback:bot-prefix-rename") and plan["data"].get("owner") != user:
-                raise Refused("only its owner rolls back their own rename")
             self.spend(ctx["nonce"])
             by = self._uname(user, {})
             fp = self.fp(action, target, plan["resolved"])
