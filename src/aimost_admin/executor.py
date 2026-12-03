@@ -61,6 +61,11 @@ RESERVED_LOGINS = ("all", "channel", "matterbot", "system")
 ANY = "*"  # in EDGE_ADMIN_ORIGINS: any person; a bot is then created, enabled or retired only for the person who asks
 CLOSED_HINT = "a private channel: people are added to private channels by their members — ask a member of that channel"
 REQ, CONFIRM, RESULT = P("admin"), P("admin_confirm"), P("admin_result")
+# The answers a requester's CLI tells apart (``request.refusal``): the one success of a request and the refusal of a
+# wrong command token; the refusal of a check starts with ``REFUSED_AS``.
+DRY_RUN_READY = "admin: dry run ready"
+TOKEN_MISMATCH = "admin: the command token does not match — refused."
+REFUSED_AS = "admin: refused — "
 
 ACTIONS_HELP = """posts-delete            target {"post_ids": [id…≤100]} — permanent delete; a root takes its thread replies
 system-messages-delete  target {"team", "channel", "since": ms, "until": ms, "types": [system_…]?} — permanent delete
@@ -1149,7 +1154,7 @@ class Admin:
         want = self.env.get("EDGE_ADMIN_CMD_TOKEN", "")
         if not want or not hmac.compare_digest(str(form.get("token", "")).encode(), want.encode()):
             self.journal(action="bot-claim", result="refused", why="command token", requester=uid)
-            return "admin: the command token does not match — refused."
+            return TOKEN_MISMATCH
         try:
             self.secret()
             caller = self.caller(uid)
@@ -1282,7 +1287,7 @@ class Admin:
         want = self.env.get("EDGE_ADMIN_CMD_TOKEN", "")
         if not want or not hmac.compare_digest(str(form.get("token", "")).encode(), want.encode()):
             self.journal(action=None, result="refused", why="command token", requester=uid)
-            return "admin: the command token does not match — refused."
+            return TOKEN_MISMATCH
         if not args or args[0] == "help":
             return HELP()
         try:
@@ -1353,7 +1358,7 @@ class Admin:
         self.journal(action=action, target=post["id"], requester=caller_name, origin=req.get("origin"), dry=True,
                      fingerprint=fp, result="asked", confirm_post=p.get("id"),
                      **({"token": target["token"]} if action == "bot-prefix-claim" else {}))
-        return f"admin: dry run ready, confirmation post {p.get('id')} waits for a press."
+        return f"{DRY_RUN_READY}, confirmation post {p.get('id')} waits for a press."
 
     def announce_owner(self, plan: dict, target: dict) -> None:
         """A bot ordered with `/bot add` is announced to its owner by the edge itself: the person has no session and

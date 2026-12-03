@@ -325,6 +325,19 @@ class BotRename(World):
         self.assertEqual(self.patches(), [], "nothing patched")
         self.assertEqual(self.journal()[-1]["result"], "refused")
 
+    def test_every_answer_a_requester_gets_is_told_apart(self):
+        """Drift guard: the texts the executor really gives, through the CLI's reading of them (``request.refusal``)."""
+        said = lambda text: f"admin: request {'p' * 26} in ~log; edge: {text}"
+        pid, ok = self.rename()
+        self.assertIsNone(request.refusal(said(ok)), "the dry run is the one success")
+        _, no = self.rename(old="ann-nobody", new="ann-else")
+        self.assertIn("refused", no)
+        self.assertIsNotNone(request.refusal(said(no)), "a refusal of a check is one")
+        bad = self.adm.command({"user_id": self.req_bot, "token": "not-" + TOK}, [pid])
+        self.assertEqual(request.refusal(said(bad))[0], 2, "a wrong command token is no success")
+        self.assertEqual(request.refusal(said(request.NO_ANSWER))[0], 3)
+        self.assertEqual(request.refusal(said("something else"))[0], 2, "an answer nobody knows is no success")
+
     def test_rename_own(self):
         self.assertIn("dry run ready", self.rename()[1])
         msg = self.confirm_post()["message"]
@@ -1164,7 +1177,7 @@ class Requester(IsolatedTest):
         cfg.mkdir(parents=True)
         (cfg / "c.env").write_text("URL=u\nTEAM=t\nOWNER=ann\nSESSIONS=x\n")
         sent = []
-        with mock.patch.object(request, "send", lambda conn, req, **kw: sent.append(req) or "edge: ready"), \
+        with mock.patch.object(request, "send", lambda conn, req, **kw: sent.append(req) or "admin: dry run ready, confirmation post x waits for a press."), \
                 mock.patch.object(dispatch, "agents_list", lambda: []), mock.patch.object(services, "served", lambda: {}), \
                 mock.patch.object(connections, "bot", lambda c, n: None), \
                 mock.patch("sys.stdout") as out:
@@ -1189,7 +1202,7 @@ class Requester(IsolatedTest):
         cfg.mkdir(parents=True)
         (cfg / "c.env").write_text("URL=u\nTEAM=t\nOWNER=ann\nSESSIONS=x\n")
         sent = []
-        with mock.patch.object(request, "send", lambda conn, req, **kw: sent.append(req) or "edge: ready"), \
+        with mock.patch.object(request, "send", lambda conn, req, **kw: sent.append(req) or "admin: dry run ready, confirmation post x waits for a press."), \
                 mock.patch.object(dispatch, "agents_list", lambda: []), mock.patch.object(services, "served", lambda: {}), \
                 mock.patch.object(connections, "bot", lambda c, n: None), \
                 mock.patch("sys.stdout") as out:

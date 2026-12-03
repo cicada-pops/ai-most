@@ -386,7 +386,7 @@ def _ask_rename(conn, old: str, new: str, apply: bool, flags: dict) -> int:
         return _err(str(e), e.code)
     no = request.refusal(out)
     if no:
-        return _err(f"the edge refused — {no[1]} (nothing is renamed)", no[0])
+        return _err(f"the edge did not take the request — {no[1]} (nothing is renamed)", no[0])
     fl = (" --shared" if flags["shared"] else "") + (f" --prefix {flags['prefix']}" if flags["prefix"] else "")
     here = any(p for _, p in botadmin.local_state(conn, old))
     resid = botadmin.rename_residue(conn, old, new, ol, nl, here, "", fl)
@@ -438,7 +438,7 @@ def _rename_all(conn, old: str, new: str, apply: bool, local: bool, admin, api_w
         return _err(str(e), e.code)
     no = request.refusal(out)
     if no:
-        return _err(f"the edge refused — {no[1]} (nothing is renamed)", no[0])
+        return _err(f"the edge did not take the request — {no[1]} (nothing is renamed)", no[0])
     print(f"aimost bot: asked — {out}\nafter the press: `aimost bot rename --all {old} {new} --local --apply` moves the local "
           "state (refused until every role's token answers its new login)")
     return 0

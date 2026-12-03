@@ -528,11 +528,24 @@ class Rename(RenameBase):
         self.chat.bots["b-1"]["delete_at"] = 7
         self.assertIn("disabled", self.refused(10))
 
+    def test_cli_exit_on_an_edge_answer_that_is_not_the_dry_run(self):
+        """A mismatching command token or no answer is no success: exit 2 or 3, no `--local` advice."""
+        from aimost_admin import request
+        for edge, code in (("admin: the command token does not match — refused.", 2),
+                           ("no answer — see the request thread", 3), ("something unexpected", 2)):
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.object(request, "send", lambda conn, req, **kw: f"admin: request {'p' * 26} in ~log; edge: {edge}"), \
+                    mock.patch.object(cli_bot.connections, "bot", lambda c, n: None), \
+                    mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+                rc = cli_bot.main(["rename", "ext-ai", "ai-delegate", "--apply", "--via", "probe"])
+            self.assertEqual(rc, code, edge)
+            self.assertNotIn("--local", out.getvalue() + err.getvalue(), edge)
+
     def test_cli_exit_codes_and_ask(self):
         """Without an admin token the CLI asks the edge; every refusal is its exit code, written nothing."""
         sent = []
         from aimost_admin import request
-        with mock.patch.object(request, "send", lambda conn, req, **kw: sent.append(req) or "edge: dry run ready"), \
+        with mock.patch.object(request, "send", lambda conn, req, **kw: sent.append(req) or "admin: dry run ready, confirmation post x waits for a press."), \
                 mock.patch.object(cli_bot.connections, "bot", lambda c, n: None):
             r = cli_bot.main(["rename", "ext-ai", "ai-delegate", "--apply", "--via", "probe"])
         self.assertEqual(r, 0)

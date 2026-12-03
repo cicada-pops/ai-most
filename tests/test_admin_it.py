@@ -430,7 +430,7 @@ class BotRename(RenameChain):
         with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(err):
             rc = cli_bot.main(["rename", f"c{self.sfx}", f"b{self.sfx}", "--apply", "--via", "itworld"])
         self.assertEqual(rc, 9, buf.getvalue() + err.getvalue())
-        self.assertIn("refused — the name @" + new + " is taken", err.getvalue())
+        self.assertIn("the edge did not take the request — the name @" + new + " is taken", err.getvalue())
         self.assertNotIn("--local", buf.getvalue() + err.getvalue(), "no local step is advised after a refusal")
         self.assertEqual(self.as_owner("GET", f"/users/{b2['id']}")["username"], b2["old"])
         done = self.confirm_post(a["old"])  # the first request's card, done

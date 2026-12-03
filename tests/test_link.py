@@ -702,7 +702,7 @@ class PrefixSuggestBotToken(PrefixWorld):
         inner = argv[argv.index("-m", argv.index("--")) + 2:]          # after `python -m aimost`
         sent = []
         err = io.StringIO()
-        with mock.patch.object(request, "send", lambda conn, req, **kw: sent.append(req) or "edge: dry run ready"), \
+        with mock.patch.object(request, "send", lambda conn, req, **kw: sent.append(req) or "admin: dry run ready, confirmation post x waits for a press."), \
                 mock.patch("sys.stdout"), mock.patch("sys.stderr", err):
             rc = cli_bot.main(inner[1:])
         self.assertEqual((rc, err.getvalue()), (0, ""))
