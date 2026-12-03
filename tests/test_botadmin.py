@@ -195,8 +195,8 @@ class Real(IsolatedTest):
         self.assertNotIn("scout", sessions)
 
         r = self.rename("scout", "finder", "--apply")
-        self.assertEqual(r.returncode, 0, "a rerun is a no-op that says so: " + r.stderr)
-        self.assertIn("already, same id", r.stdout)
+        self.assertEqual(r.returncode, 10, "a rerun without the record is refused, not resumed: " + r.stderr)
+        self.assertIn("is not in the chat", r.stderr)
         self.assertEqual(self.owner("GET", f"/users/{uid}")["username"], new)
 
     def test_retire_with_an_admin_token(self):
