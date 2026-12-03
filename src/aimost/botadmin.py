@@ -762,6 +762,18 @@ def _allowed_owners(conn: Connection, api: Api) -> set:
     return {me.get("id")} | ({ou["id"]} if ou else set())
 
 
+def _own_token_answers(conn: Connection, old: str, new: str, login: str) -> bool:
+    """Is the rename already done on the server — does the role's own token file on this machine answer ``login``? The
+    only proof (without a record) that a live bot under the new name is this role's, not another role's."""
+    tok = _own_token(conn, old, new)
+    if not tok:
+        return False
+    try:
+        return _me(conn, tok) == login
+    except (HTTPError, OSError):
+        return False
+
+
 def _server_checks(conn: Connection, api: Api, old: str, new: str, ol: str, nl: str) -> dict:
     """The checks that read the server; Refused(4, 7, 10). Reads only. ``resume`` — the bot already answers the new
     login (a rename finished on the server by an earlier run or by the press): the patch is skipped."""
@@ -771,7 +783,7 @@ def _server_checks(conn: Connection, api: Api, old: str, new: str, ol: str, nl: 
     u = _get(api, f"/users/username/{ol}")
     if not u:
         n = _get(api, f"/users/username/{nl}")
-        if n and n.get("is_bot"):
+        if n and n.get("is_bot") and (_record(old, new) or _own_token_answers(conn, old, new, nl)):
             b = api("GET", f"/bots/{n['id']}?include_deleted=true") or {}
             if b.get("owner_id") not in _allowed_owners(conn, api):
                 raise Refused(7, f"@{nl}'s owner is {foreign}")
@@ -1006,6 +1018,11 @@ def _batch_owner(conn: Connection, api: Optional[Api], new: str) -> Tuple[str, s
         return owner, u["id"], False
     n = _get(api, f"/users/username/{new}")
     if n and not n.get("is_bot"):
+        from .linkctx import remembered_owner
+        known = {(api("GET", "/users/me") or {}).get("id"), remembered_owner(conn)} - {"", None}
+        if n["id"] not in known:
+            raise Refused(7, f"@{new} is neither the holder of the admin token nor the person this connection's bridge "
+                             f"knew as @{owner or 'OWNER'} — not moving someone else's bots (`--owner-id` names the owner)")
         return new, n["id"], True
     raise Refused(2, f"neither OWNER {owner or '(unset)'} nor @{new} is a person on the server — cannot tell whose bots "
                      "these are")
@@ -1017,7 +1034,9 @@ def owner_by_id(conn: Connection, api: Optional[Api], owner_id: str, new: str) -
     holds the login ``new`` — never another person's bots."""
     if api is None:
         raise Refused(2, "--owner-id needs a token to check the id with — none on this machine")
-    u = _get(api, f"/users/{owner_id}") if re.fullmatch(r"[a-z0-9]{26}|[A-Za-z0-9_-]{1,64}", owner_id) else None
+    u = _get(api, f"/users/{owner_id}") if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", owner_id) else None
+    if u and u.get("id") != owner_id:     # `me` answers the token holder, never an id
+        u = None
     if not u or u.get("is_bot") or not u.get("username"):
         raise Refused(2, f"--owner-id {owner_id}: no person with that id on the server")
     if u["username"] not in (conn.get("OWNER", ""), new):

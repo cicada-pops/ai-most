@@ -12,7 +12,7 @@ from unittest import mock
 from helpers import IsolatedTest
 from itenv import IT, requires_mattermost
 
-from aimost import botadmin, cli_bot, dispatch, services
+from aimost import botadmin, cli_bot, dispatch, linkctx, services
 from aimost import mattermost as mm
 
 
@@ -340,7 +340,8 @@ class FakeChat:
                 raise mm.HTTPError(path, 404, "nf", {}, io.BytesIO(b"{}"))
             return dict(u, username=path.rsplit("/", 1)[1])
         if method == "GET" and path == "/users/me":
-            return {"id": self.me_id}
+            who = next((k for k, v in self.users.items() if v["id"] == self.me_id), None)
+            return dict(self.users[who], username=who) if who else {"id": self.me_id}
         if method == "GET" and path.startswith("/users/"):
             uid = path.rsplit("/", 1)[1]
             who = next((k for k, v in self.users.items() if v["id"] == uid), None)
@@ -542,6 +543,32 @@ class Rename(RenameBase):
         with mock.patch.object(request, "send", lambda *a, **k: self.fail("sent")), \
                 mock.patch.object(cli_bot.connections, "bot", lambda c, n: None):
             self.assertEqual(cli_bot.main(["rename", "ext-ai", "ai-delegate", "--apply", "--via", "probe"]), 8)
+
+
+class ResumeNeedsProof(RenameBase):
+    def test_a_live_bot_under_the_new_name_is_not_resumed_without_the_role_s_proof(self):
+        """The role `ghost` was purged on the server; `ext-ai` is another role's live bot: no merge into it."""
+        ib = self.tmp / "state" / "inbox"
+        (ib / "ghost.jsonl").write_text('{"ghost":1}\n')
+        botadmin.write_secret(botadmin.token_path(self.conn, "ghost"), "dead-token")
+        self.chat.users["ann-ext-ai"]["is_bot"] = True
+        real = self._me
+
+        def me(conn, token):                                    # a purged bot's token is revoked
+            if token == "dead-token":
+                raise mm.HTTPError("/users/me", 401, "unauthorized", {}, io.BytesIO(b"{}"))
+            return real(conn, token)
+        before = self.tree()
+        with mock.patch.object(botadmin, "_me", me), self.assertRaises(botadmin.Refused) as e:
+            self.rename("ghost", "ext-ai", apply=True)
+        self.assertEqual(e.exception.code, 10)
+        self.assertEqual((self.tree(), self.chat.writes), (before, []), "no merge into the live role, nothing written")
+
+    def test_resume_with_the_role_s_own_token_answering_the_new_login(self):
+        self.chat.users["ann-ai-delegate"] = self.chat.users.pop("ann-ext-ai")      # the press renamed it
+        out = self.rename(apply=True)
+        self.assertIn("already, same id", out)
+        self.assertEqual(self.chat.writes, [])
 
 
 class RenameLocal(RenameBase):
@@ -1056,6 +1083,7 @@ class RenameAll(RenameBase):
         self.chat.users["ann-old"] = self.chat.users.pop("ep-old")
         self.chat.users.pop("ep-person")
         self.env_file.write_text("URL=u\nTEAM=t\nOWNER=ann\nSESSIONS=x,review,deploy\nBOT_OWNERS=ann:ann\n")
+        linkctx.remember_owner(self.conn, "u-ann")              # the bridge saw `ann` answer as this person
         out = self.all("ann", "anna", apply=True)
         self.assertEqual(self.logins(), {"b-r": "anna-review", "b-d": "anna-deploy", "b-o": "anna-old", "b-x": "ep-x"})
         text = self.env_file.read_text()
@@ -1096,6 +1124,28 @@ class RenameAll(RenameBase):
         for bad in ("u-bob", "u-nobody", "b-r"):      # another person, no such user, a bot
             self.assertEqual(self.cli_all("--owner-id", bad), 2, bad)
         self.assertEqual((self.chat.writes, self.tree()), ([], before))
+
+    def test_a_stale_owner_never_lets_the_batch_move_another_persons_bots(self):
+        self.conn["OWNER"] = "ghost"                            # OWNER answers nobody; the admin token is not bob's
+        before = self.logins()
+        self.assertIn("@bob", self.refused_all(7, "ep", "bob"))
+        self.assertEqual(self.logins(), before, "bob's bot @ep-x is never touched from this connection")
+
+    def test_a_stale_owner_may_move_the_bots_of_the_admin_token_holder_or_the_remembered_owner(self):
+        self.conn["OWNER"] = "ghost"
+        self.chat.me_id = "u-bob"                               # the admin token is bob's own
+        self.all("ep", "bob", apply=True)
+        self.assertEqual(self.chat.login_of("b-x"), "bob-x")
+        self.chat.me_id = "u-admin"
+        linkctx.remember_owner(self.conn, "u-ann")              # "ghost" is the login the memory was made for
+        self.chat.users["anna"] = self.chat.users.pop("ann")
+        self.assertIn("@ep-review → @anna-review", self.all("ep", "anna"))
+
+    def test_owner_id_accepts_only_a_real_id(self):
+        self._taken_login()
+        self.chat.me_id = "u-ann"                               # `me` answers the token holder: ann, whose login is anna
+        self.assertEqual(self.cli_all("--owner-id", "me"), 2, "`me` is not an id")
+        self.assertEqual(self.chat.writes, [])
 
     def test_owner_is_not_rewritten_while_it_answers(self):
         self.chat.users["ann-review"] = self.chat.users.pop("ep-review")
