@@ -4,6 +4,10 @@ Backticks in this repo mark things that exist in code (commands, CLI names, API 
 Domain words are plain prose and are defined here once; each entry points to the one canon file that owns its definition.
 A document links a term at its first occurrence and uses plain words after that.
 
+### adapter
+The bridge-side knowledge of one harness: how to launch a named session again and, when the harness can say it, whether that session is live; the bridge bundles adapters for the harnesses it ships support for, and anyone can add one without touching the bridge.
+Defined in: [`openspec/specs/delivery/spec.md`](../openspec/specs/delivery/spec.md).
+
 ### bot prefix
 A short name token a person claims once, so the bots they order from then on are named `<prefix>-<role>` instead of `<login>-<role>`; it is held while they own a live bot carrying it, and it never renames a live bot.
 Defined in: [`openspec/specs/commands/spec.md`](../openspec/specs/commands/spec.md).
