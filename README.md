@@ -11,6 +11,7 @@ A bridge between Claude Code sessions and a Mattermost server, built for teams w
 **Status: 0.1.24.** Ported from a version that runs daily in a private setup; every module is tested, also against a real disposable Mattermost.
 Behaviour is specified in [openspec/specs](openspec/specs); why it is built this way — [docs/decisions.md](docs/decisions.md).
 Wiring a chat server end to end (edge, admin relay, bot lifecycle) is nine ordered steps with copy-paste commands — [docs/admin-relay.md](docs/admin-relay.md).
+Waking a closed session of any harness — the adapter interface, the wake registry and a worked tmux example — [docs/adapters.md](docs/adapters.md).
 
 ## How it fits together
 
