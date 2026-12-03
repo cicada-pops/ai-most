@@ -207,8 +207,10 @@ class Link:
             self.ctx = linkctx.context(c)          # bots, ids, handles, owner, co-owners — shared with ``waiting``
         except linkctx.OwnerGone as e:
             if isinstance(e, linkctx.OwnerNotTheirs):
-                raise SystemExit(f"aimost link: [{self.name}] {e} — fix OWNER in connections/{self.name}.env to the "
-                                 f"owner's login now and restart the bridge")
+                raise SystemExit(f"aimost link: [{self.name}] {e} — if {e.holder} is the owner, set OWNER={e.holder} in "
+                                 f"connections/{self.name}.env, else write the owner's id into `link/{self.name}.owner.json` "
+                                 f"in the state directory ({{\"login\": \"{c.get('OWNER')}\", \"id\": \"<owner id>\"}}); "
+                                 f"then restart the bridge")
             raise SystemExit(f"aimost link: [{self.name}] {e} — the memory is "
                              f"`link/{self.name}.owner.json` in the state directory: remove it only if the owner is "
                              f"the person OWNER names now, then restart the bridge")

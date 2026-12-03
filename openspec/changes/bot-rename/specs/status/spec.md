@@ -106,11 +106,12 @@ Test: `tests/test_botadmin.py` (RenameAll.test_role_named_with_prefix) — NEW
 ### Requirement: The bridge suggests the prefix rename after the owner's login changed
 The [bridge](../../../../../docs/glossary.md#bridge) SHALL check, at its start and then once an hour per connection, whether the owner's login changed.
 The owner id is the id `OWNER` answered the first time it named a person, remembered in `<state>/link/<connection>.owner.json`.
-Without that memory the person `OWNER` names keeps the place while that account is older than the connection's bots named under `OWNER`, compared by the earliest `create_at` of those bots as the admin token of this machine reads them (`GET /bots/{id}`); an earlier admin's ownership of the bots does not take it away.
-An account made after the bots cannot have made them: then the owner is the one id that owns those bots (shared bots and the admin token's own holder left out), and when there is none the bridge stops, naming `OWNER`.
-Where `OWNER` answers nobody, that one id is the owner; where a `create_at` is not read, the rule is left out.
+Without that memory the person `OWNER` answers as is the owner and is remembered from then on; the bots' owner as the admin token of this machine reads it (`GET /bots/{id}`) never takes the place away, so an earlier admin's ownership of the bots, or bots made before the account existed, do not make that admin the owner.
+One stop remains: when the admin token's own holder made every bot named under `OWNER`, is another person than the one `OWNER` answers as, and that person's account is younger than the earliest of those bots (`create_at` of both), the bridge stops, naming `OWNER` and the one action that helps — set `OWNER` to the holder's login, or write the owner's id into the memory file.
+Where `OWNER` answers nobody, the one id other than the admin token's holder that owns those bots is the owner; where there is none, the bridge stops as before.
+Accepted: a stranger who took the stale login passes as the owner when there is no memory and the stop does not apply — no admin token on the machine, bots made by another account than the holder's, or a stranger older than the bots.
 The login changed when `GET /users/{owner id}` answers a login other than `OWNER` — `OWNER` answering 404 or naming another person's id included.
-When it changed, the bridge SHALL resolve the owner by that id, count only that id's words as the owner's, and serve as usual instead of stopping; when neither a memory nor the admin token names the owner it SHALL stop as before, naming `OWNER`.
+When it changed, the bridge SHALL resolve the owner by that id, count only that id's words as the owner's, and serve as usual instead of stopping; when `OWNER` answers nobody and neither a memory nor the admin token names the owner it SHALL stop as before, naming `OWNER`.
 It SHALL then post one card, to the owner alone, in the direct messages between the owner and the connection's service bot (`BOT_SERVICE`), or the first bot of the batch by login order when there is none: "Your login changed: `<old>` → `<new>`", the dry run of `aimost bot rename --all <old> <new>` (every pair, a disabled bot's pair marked "disabled", the bots that stay and why, every taken target with its holder, the roles whose names change), what stays, the command it stands for, and the buttons "✅ Rename" and "❌ Not now"; when the dry run refuses, the card SHALL say why and carry no rename button; the dry run refuses also on a machine with neither an admin token nor the admin role's bot (`ADMIN_BOT`, else `admin`), because the press's command could only stop at exit 2, and the card then names what is missing.
 The card SHALL be posted once per change: a mark `<state>/prefix-suggest/<connection>.json` (`old`, `new`, the pairs with ids, the post id, the answer) keeps a restart and the hourly check from posting it again, "❌ Not now" ends the suggestion for that change, a new card comes only for a different `<new>`, none comes while a batch record of `<old>` exists, and the mark SHALL be removed when the batch finishes.
 Nothing SHALL be renamed and nothing local SHALL move until the press; the press SHALL count only by the owner's id, not by co-owners or confirmers.
@@ -127,10 +128,25 @@ Test: `tests/test_link.py` (PrefixSuggest.test_login_change_one_card) — NEW
 - **THEN** ann is the owner and remembered, and no card "ann → ops" is posted
 Test: `tests/test_link.py` (PrefixSuggestOwnerOfBots.test_an_earlier_admins_bots_do_not_take_the_owner_who_answers) — NEW
 
+#### Scenario: bots made before the account existed
+- **WHEN** an earlier admin (ops, not the token holder) made the bots `ann-*` before ann's account existed, `OWNER=ann` answers as a person younger than the bots, and there is no memory
+- **THEN** ann is the owner and remembered, and no card "ann → ops" is posted
+Test: `tests/test_link.py` (PrefixSuggestOwnerOfBots.test_bots_made_before_the_account_existed_do_not_take_the_owner_who_answers) — NEW
+
 #### Scenario: a stranger took the old login
 - **WHEN** the owner made the bots with their own admin token, the login changed `ann` → `anna`, a stranger took `ann` afterwards and there is no memory
-- **THEN** the bridge stops naming `OWNER` and remembers nobody, because the stranger was made after the bots and the admin token's holder is no candidate
-Test: `tests/test_link.py` (PrefixSuggestOwnerOfBots.test_a_person_made_after_the_bots_cannot_be_their_owner) — NEW
+- **THEN** the bridge stops naming `OWNER`, `OWNER=anna` and the memory file, and remembers nobody, because the stranger was made after the bots and the admin token's holder made them all
+Test: `tests/test_link.py` (PrefixSuggestOwnerOfBots.test_a_person_made_after_the_bots_cannot_be_their_owner, test_the_stop_names_the_one_action_that_helps) — NEW
+
+#### Scenario: the owner holds the admin token and a bot is older than the account
+- **WHEN** the owner's own admin token made the bots, one of them is older than the owner's account, `OWNER` answers the owner, and there is no memory
+- **THEN** the bridge starts with the owner remembered
+Test: `tests/test_link.py` (PrefixSuggestOwnerOfBots.test_the_owner_with_their_own_admin_token_does_not_stop_when_a_bot_is_older_than_the_account) — NEW
+
+#### Scenario: no admin token and no memory
+- **WHEN** the machine holds only the roles' bots, there is no memory, and a stranger holds the login `OWNER` names
+- **THEN** the person `OWNER` answers as is the owner, as before this change
+Test: `tests/test_link.py` (PrefixSuggestBotToken.test_without_a_memory_and_an_admin_token_the_person_owner_answers_as_is_the_owner) — NEW
 
 #### Scenario: no way to send the request
 - **WHEN** the machine holds only the roles' bots, neither an admin token nor the admin role's bot, and the login changed

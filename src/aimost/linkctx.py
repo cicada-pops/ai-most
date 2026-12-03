@@ -29,8 +29,12 @@ class OwnerGone(RuntimeError):
 
 
 class OwnerNotTheirs(OwnerGone):
-    """``OWNER`` answers a person made after the connection's bots, and nobody else can be named as their owner: that
-    account cannot have made them, so the bridge stops as it did for a login that answers nobody."""
+    """``OWNER`` answers a person made after the connection's bots, which the admin token's own account made: that
+    account is more likely the owner whose login the person took, so the bridge stops. ``holder`` is its login."""
+
+    def __init__(self, msg: str, holder: str = ""):
+        super().__init__(msg)
+        self.holder = holder
 
 
 class Ctx:
@@ -72,17 +76,15 @@ class Ctx:
             raise
         return None if u.get("is_bot") else u
 
-    def _bots_owner(self) -> tuple:
-        """(the owner, the age) of the connection's bots named under ``OWNER`` as the admin token of this machine reads
-        them (``GET /bots/{id}``; shared bots — no prefix — left out). The owner is the one id that owns them, or None:
-        no admin token, or the bots name none or several. The admin token's own holder is no owner candidate: bots made
-        with it by the person who typed ``aimost bot add`` belong to that account, which says nothing about whose
-        prefix they carry. The age is the earliest ``create_at`` among those bots (ms), or None when not read. A bot's
-        own token reads no bot record (design Q13), so only the admin token can say."""
+    def _bots_read(self) -> tuple:
+        """What the admin token of this machine reads of the connection's bots named under ``OWNER``
+        (``GET /bots/{id}``; shared bots — no prefix — left out): (the set of their owner ids, the earliest ``create_at``
+        among them in ms or None, the token holder's id and login). Empty owners and no age when there is no admin token
+        or no bot is read. A bot's own token reads no bot record (design Q13), so only the admin token can say."""
         from . import botadmin
         tok = botadmin.admin_token(self.c)
         if not tok:
-            return None, None
+            return set(), None, ("", "")
         pre, found, born = self.c["OWNER"] + "-", set(), []
         for n, uid in self.ids.items():
             if not self.handle[n].startswith(pre):
@@ -95,18 +97,26 @@ class Ctx:
             if isinstance(b.get("create_at"), int) and b["create_at"] > 0:
                 born.append(b["create_at"])
         found.discard("")
+        holder = ("", "")
         try:
-            found.discard(mattermost.api(self.c, "GET", "/users/me", token=tok).get("id") or "")
+            me = mattermost.api(self.c, "GET", "/users/me", token=tok)
+            holder = (me.get("id") or "", me.get("username") or "")
         except urllib.error.HTTPError:
             pass
-        return (found.pop() if len(found) == 1 else None), (min(born) if born else None)
+        return found, (min(born) if born else None), holder
 
     def _find_owner(self) -> str:
-        """The owner's id. The id remembered for this ``OWNER`` login wins — the login may have changed on the server, or
-        the old one may be another person's now; else the person ``OWNER`` names (remembered from then on) unless that
-        account was made after the bots, which it cannot own; else the bots' owner as the admin token reads it; else
-        ``OWNER``'s 404 raises, as before. Without a memory the person ``OWNER`` names keeps the place while it is older
-        than the bots: another owner of the bots (an earlier admin's) is no reason to take it away."""
+        """The owner's id, by the first of these:
+        1. The id remembered for this ``OWNER`` login — the login may have changed on the server, or the old one may be
+           another person's now.
+        2. The person ``OWNER`` answers as (remembered from then on). The bots' owner read with the admin token never
+           takes the place away: an earlier admin's ownership, or bots made before the account existed, say nothing about
+           whose words are the owner's. The one stop: the admin token's own holder made every one of those bots, is
+           another person, and the account ``OWNER`` answers as is younger than the bots — the holder is then the owner
+           whose login that account took (``OwnerNotTheirs``).
+        3. ``OWNER`` answering nobody: the one id other than the holder that owns the bots; else the 404 raises, as before.
+        Accepted: without a memory, a stranger holding the stale login passes as the owner unless step 2's stop catches
+        it (no admin token, bots of another account than the holder's, or a stranger older than the bots)."""
         login = self.c["OWNER"]
         mem = remembered_owner(self.c)
         if mem:
@@ -118,17 +128,16 @@ class Ctx:
                     raise
                 raise OwnerGone(f"the owner remembered for OWNER={login} ({mem}) is not on the server any more")
         u = self._person_by_login(login)
-        theirs, born = self._bots_owner()
-        younger = bool(u and born and isinstance(u.get("create_at"), int) and u["create_at"] > born)
-        if u and not younger:
+        owners, born, (hid, hlogin) = self._bots_read()
+        if u:
+            younger = bool(born and isinstance(u.get("create_at"), int) and u["create_at"] > born)
+            if hid and owners == {hid} and u["id"] != hid and younger:
+                raise OwnerNotTheirs(f"OWNER={login} answers a person made after the connection's bots, and the admin "
+                                     f"token's own account ({hlogin}) made them", hlogin)
             found = u["id"]
-        elif theirs:
-            found = theirs
-        elif u:
-            raise OwnerNotTheirs(f"OWNER={login} answers a person made after the connection's bots, who cannot be "
-                                 f"their owner, and the admin token names no other")
         else:
-            found = self.user_by_name(login)["id"]
+            rest = owners - {hid}
+            found = rest.pop() if len(rest) == 1 else self.user_by_name(login)["id"]
         remember_owner(self.c, found)
         return found
 

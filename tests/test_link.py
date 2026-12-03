@@ -677,6 +677,14 @@ class PrefixSuggestBotToken(PrefixWorld):
         self.tok["tok-admin"] = self.admin_bot
         (self.tmp / "config" / "bots" / "t" / "admin").write_text("tok-admin")
 
+    def test_without_a_memory_and_an_admin_token_the_person_owner_answers_as_is_the_owner(self):
+        """Design D18: such a bridge cannot tell a stranger who took the stale login from the owner, and takes the person
+        OWNER answers as, as before the login-change work."""
+        (self.tmp / "state" / "link" / "t.owner.json").unlink()
+        stranger = self.chat.user("ann")
+        x = self.link()
+        self.assertEqual(x.owner, stranger)
+
     def test_without_an_admin_token_and_an_admin_role_bot_the_card_has_no_button(self):
         """The press would run a command that cannot send its request (`request.send` needs the admin role's bot, exit 2):
         the card says what is missing and offers no button — and the real `request.send` agrees with it."""
@@ -811,14 +819,41 @@ class PrefixSuggestOwnerOfBots(PrefixWorld):
         self.assertEqual(self.cards(), [])
         self.assertFalse((self.tmp / "state" / "link" / "t.owner.json").exists(), "nothing remembered")
 
-    def test_a_stranger_holding_the_stale_login_is_not_the_owner(self):
-        """No memory, the bots name one common owner other than the holder: that owner wins over the person the stale
-        login answers as now (design D18)."""
+    def test_a_stranger_holding_the_stale_login_is_accepted_when_the_holder_did_not_make_the_bots(self):
+        """Accepted gap (design D18): no memory, the bots belong to another account than the token holder's, the person
+        OWNER answers as is a stranger — only the memory tells them apart, and none exists."""
         stranger = self.chat.user("ann")
         x = self.link()
+        self.assertEqual(x.owner, stranger)
+        self.assertEqual(json.loads((self.tmp / "state" / "link" / "t.owner.json").read_text())["id"], stranger)
+
+    def test_bots_made_before_the_account_existed_do_not_take_the_owner_who_answers(self):
+        """An earlier admin (ops, not the token holder) pre-provisioned the bots before ann's account existed: ann is
+        younger than the bots, OWNER=ann answers, no memory — ann is the owner, no card "ann -> ops"."""
+        ops = self.chat.user("ops")
+        for b in (self.bot["review"], self.bot["deploy"]):
+            self.chat.bots[b]["owner_id"] = ops
+        self.chat.bots[self.bot["review"]]["create_at"] = 1
+        self.chat.users[self.ann]["username"] = "ann"
+        x = self.link()
+        prefixsuggest.tick(x)
         self.assertEqual(x.owner, self.ann)
-        self.assertEqual(x.role(stranger), "person")
+        self.assertEqual(self.cards(), [])
         self.assertEqual(json.loads((self.tmp / "state" / "link" / "t.owner.json").read_text())["id"], self.ann)
+
+    def test_the_owner_with_their_own_admin_token_does_not_stop_when_a_bot_is_older_than_the_account(self):
+        self.chat.users[self.ann]["username"] = "ann"
+        self.tok["tok-root"] = self.ann
+        self.chat.bots[self.bot["review"]]["create_at"] = 1
+        self.assertEqual(self.link().owner, self.ann)
+
+    def test_the_stop_names_the_one_action_that_helps(self):
+        self.tok["tok-root"] = self.ann
+        self.chat.user("ann")
+        with self.assertRaises(SystemExit) as e:
+            self.link()
+        self.assertIn("set OWNER=anna", str(e.exception))
+        self.assertIn("link/t.owner.json", str(e.exception))
 
     def test_an_earlier_admins_bots_do_not_take_the_owner_who_answers(self):
         """The bots were made long ago with another admin's token (ops); OWNER=ann still answers, older than the bots, and
