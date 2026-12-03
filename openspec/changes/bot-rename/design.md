@@ -22,6 +22,7 @@ The step is checked by reading again: `GET /users/{id}` answers the new username
 The dry run refuses, before any button: a person's account, a bot of someone else, a disabled (retired) bot — "enable it first", an unchanged name, a new name outside `executor.NAME` or the server's username rule, a new name any user or bot already holds (`GET /users/username/<new>` answers anything but 404), and a new name that does not keep the old name's prefix.
 The prefix rule: the old name starts with `<p>-`, where `<p>` is the owner's login or a bot prefix the owner holds (`prefix_holder`); the new name SHALL start with the same `<p>-`.
 Without it a rename would let a person move their bot under someone else's prefix, which the agent directory reads as ownership (`agents.owner_of`) and which holds a claimed prefix (`prefix_holder` looks at live bots' names); a bot whose name carries no prefix of its owner (a shared bot) is renamed only with an admin token.
+The one exception is the prefix rename (D12): all of the owner's bots under the old prefix move at once, never one alone.
 The dry run lists the old and the new login, the display name (changed or kept), that the id, tokens, posts, threads and channels stay, that old posts keep the text `@<old>`, and the edge's own settings that name the old login (`EDGE_CHANNEL_OWNERS`, `EDGE_ADMIN_REQUESTER`) as residue for the edge's admin.
 `execute` sends the patch and reads again; `done 1 of 1` only when both reads agree.
 
@@ -34,7 +35,7 @@ It is refused when the old name was taken in the meantime, naming who holds it; 
 
 ### D4. The CLI — a plan by default, the server half first
 
-`aimost bot rename <old> <new> [--shared] [--prefix <p>] [--via C]` builds both logins with `botadmin.bot_name`, so the prefix rule of D2 holds by construction.
+`aimost bot rename <old> <new> [--shared] [--prefix <p>] [--via C]` builds both logins with `botadmin.bot_name`, so the prefix rule of D2 holds by construction; `--all` (D12) is the only form that changes a prefix.
 Without `--apply` it prints the plan: the server half, each local item with "present" or "not there", the role's open questions and unconsumed confirmations by count, the residue — and writes and sends nothing, as `aimost migrate` and `bot rm --purge` do.
 With `--apply` and an admin token it does the server half itself (D1, the refusals of D2), then the local half; with `--apply` and no admin token it sends the `bot-rename` request and says to run `--local --apply` after the press.
 `--local` touches nothing on the server and proves the server half with the role's own token: `GET /users/me` with the token file of `<old>` (or, on a resumed run, of `<new>`) must answer the new login.
@@ -97,6 +98,35 @@ Buttons are bound to the bot's user id and its owner's id, never to its login: `
 A rename changes neither id, so no cache entry goes stale and every button posted before the rename keeps working.
 The only names inside button contexts are the role's (`agent` in `confirm.py:197`, `:236`, `questions.py:133`, `:142`), covered by D10.
 
+### D12. The prefix rename — `--all`, and only for the whole batch
+
+Chosen: `aimost bot rename --all <old prefix> <new prefix>`, the same verb and the same `--apply`, `--local`, `--via`; `--all` refuses `--shared` and `--prefix`.
+Rejected: `bot rename --prefix <old> <new>` — `--prefix <p>` already names the prefix the single form builds both logins with, so `rename --prefix ep review` could not be told from a batch.
+Rejected: a separate verb `bot rename-prefix` — a second command, help and exit-code table for one lifecycle step.
+Rejected: a `--prefix` exception in the single form — moving one bot leaves the rest under the old prefix, which stays held by them, the split the maintainer's rule forbids.
+
+### D13. Which prefix changes exist, and the batch's scope
+
+Found in code: a prefix is the owner's login (`OWNER`, `botadmin.bot_name`) or a claim bound in the edge journal (`bot-prefix-claim`); `prefix_holder` holds a token for its last claimant while they own a live bot `<token>-…`, `active_prefix` names their new bots by the latest claim; there is no release command.
+So a prefix changes in two ways only: the server renames the person (the bridge then stops with "OWNER … is not on the server — renamed?", `link.py`), or the owner claims another token.
+The batch is every enabled bot whose server owner id is the owner's and whose login starts with `<old>-`, minus a longer prefix the owner holds; `<old>` needs no check because only the owner's own bots move away from it, `<new>` must be the owner's login, held by them, or their active claim.
+A role's local state is keyed by its role name, not its login (`token_path`, `linkctx.state`), so a prefix change moves only a role named with its prefix (`bot_name` does not prefix twice) and the login entries `BOT_SERVICE`, `BOT_OWNERS`, `OWNER`.
+
+### D14. All or nothing on validation, pair by pair on execution
+
+Every target is checked before the first write; one invalid or taken target refuses the batch, and no record is written.
+The server pairs run in the order of the old logins, then one local half with the units stopped once; the record `<state>/rename/prefix-<old>.json` keeps the pairs with ids, so a rerun skips a pair whose id already answers the new login.
+On the edge the card's fingerprint binds the pairs and ids; a partial run is one `partial` journal line, and a new request recomputes the batch from the server.
+
+### D15. The old prefix afterwards — released by the existing rule
+
+Nothing is written: once no live bot of the owner carries `<old>-`, `prefix_holder` returns nobody and any person may claim it; a disabled bot left under it holds nothing but keeps its login taken.
+After a login change the old login is free on the server too.
+
+### D16. The reverse
+
+The edge's rollback renames the whole batch back within 24 h; past it, the reverse is `--all <new> <old>`, accepted once `<old>` is the owner's again (`/bot prefix <old>` while nobody holds it).
+
 ## Risks
 
 - The old login is free after the rename; a person or another bot that takes it receives the mentions still written to the old name, and the rollback is then refused.
@@ -104,6 +134,9 @@ The only names inside button contexts are the role's (`agent` in `confirm.py:197
 - A hand-written launcher, alias or script that names the old role keeps working against nothing; the CLI cannot find these and names only the files it knows.
 - Units the CLI stopped stay stopped if the CLI is killed between stop and start; the rename record makes the next run start them.
 - A rename executed on a machine without the role's local state (the chat server host) moves nothing there; the result names `--local --apply` on the owner's machine, as the retire names `--forget`.
+- After a prefix rename the old prefix is free at once: whoever claims it and orders `<old>-<role>` receives the mentions still written to the owner's old logins.
+- A partial batch leaves the owner's bots under two prefixes until the rerun, and the old one stays held by the bots left.
+- Roles on another connection of the same owner are not seen by the CLI run with `--via C`; their login entries are named, not rewritten.
 
 ## Open questions for the maintainer
 
@@ -114,3 +147,6 @@ The only names inside button contexts are the role's (`agent` in `confirm.py:197
 - Q5. Should answers and confirmations addressed to the old name be followed — an `old → new` alias the bridge consults wherever it reads `props.agent` — instead of the plan's warning?
 - Q6. Does `claude --resume <id> -n <name>` set the resumed session's title, so the residue can give one command instead of resume plus `/rename`?
 - Q7. Is rewriting exact role entries in `CO_OWNERS`, `CONFIRMERS` and `HOURS` (D6) wanted, or should the rename only name them?
+- Q8. Should the old prefix stay reserved to its last holder for a while after a prefix rename (D15), so the mentions of the old logins cannot reach a newcomer's bot?
+- Q9. Should disabled bots under the old prefix be renamed in the batch too (they keep their old logins taken today), or stay listed as now?
+- Q10. On a login change, should the bridge itself notice `OWNER` no longer answering and offer the prefix rename, instead of the owner running it?

@@ -2,6 +2,7 @@
 
 ### Requirement: The owner renames a role's bot in place
 `aimost bot rename <old> <new>` SHALL rename the role's own bot on the server without creating a new one — the same user id, tokens, posts, threads, channels and owner (admin spec, "Renaming a bot keeps its account") — and move the role's local state from `<old>` to `<new>`; both logins SHALL be built by the rule of `aimost bot add` with the same `--shared` and `--prefix`, so the new login keeps the old one's prefix.
+The one exception is the prefix rename `aimost bot rename --all <old prefix> <new prefix>` (requirement "The owner moves all their bots to a new prefix in one operation"): it changes the prefix and keeps each role's part, and only for every bot of the owner under the old prefix at once; the single form never changes a prefix.
 Without `--apply` it SHALL print the plan — both logins, the server step, each local item with "present" or "not there", the role's open questions and unconsumed confirmations by count with the advice to settle them first, and the residue — and write nothing and send nothing.
 With `--apply` and an admin token the CLI SHALL patch the bot and check by reading again that the new login answers with the same id and the old one answers 404, then move the local state; with `--apply` and no admin token it SHALL send a `bot-rename` request of the admin plugin (admin spec) and say that after the press `aimost bot rename <old> <new> --local --apply` moves the local state.
 `--local` SHALL touch nothing on the server and SHALL be refused unless the role's own token answers `GET /users/me` with the new login, and when the chat cannot be asked.
@@ -55,6 +56,44 @@ Test: `tests/test_botadmin.py` (RenameLocal.test_neighbour_untouched) — NEW
 - **WHEN** after a finished rename another session appends an event to `ext-ai` and the owner runs the command again
 - **THEN** the event is appended to `ai-delegate.jsonl` after its last line, `ext-ai.jsonl` is gone, and the cursor is unchanged
 Test: `tests/test_botadmin.py` (RenameLocal.test_stray_event_merged) — NEW
+
+### Requirement: The owner moves all their bots to a new prefix in one operation
+When the owner's [bot prefix](../../../../../docs/glossary.md#bot-prefix) changes — their login changed on the server, or they claimed another prefix with `/bot prefix` — `aimost bot rename --all <old> <new> [--via C]` SHALL rename every bot of the batch from `<old>-<rest>` to `<new>-<rest>` by one operation; `--all` SHALL NOT go with `--shared` or `--prefix`.
+The batch SHALL be every enabled bot the server lists with the owner as its owner whose login starts with `<old>-`, except a login that starts with a longer prefix the owner also holds; it MUST NOT include a person's account, a bot of another owner even when its login starts with `<old>-`, or a shared bot (no prefix), and a disabled bot under `<old>-` SHALL be listed as staying and not renamed.
+The owner SHALL be the person the connection's `OWNER` names; when `OWNER` no longer answers on the server (the login change), the person `<new>` names, and the batch is still only the bots the server lists with that person's user id as their owner.
+`<new>` SHALL be the owner's current login, or a prefix the owner holds or last claimed (admin spec, the prefix check of `bot-prefix-rename`); with an admin token the CLI SHALL refuse a `<new>` that is another person's login or under which a live bot of another owner exists.
+Without `--apply` it SHALL print the dry run — every `@<old>-<rest> → @<new>-<rest>` pair, the bots that stay and why, every target login already held with its holder, the local items per role and the residue — and write and send nothing.
+Validation SHALL be all or nothing: an invalid target login, a target held by any user or bot other than the same bot, an empty batch, or a live session of a role whose name changes SHALL refuse the whole batch before any write, with the exit codes of the single form (2, 9, 10, 8), and 7 for a `<new>` that is someone else's.
+With `--apply` the CLI SHALL write the batch record `<state>/rename/prefix-<old>.json` (the pairs with bot ids) before the first write, rename on the server pair by pair in the order of the old logins, each patched and read back as in the single form, and only after the last pair run one local half; with no admin token it SHALL send one `bot-prefix-rename` request (admin spec) and say that after the press `aimost bot rename --all <old> <new> --local --apply` moves the local state, refused while any role's own token still answers its old login.
+A rerun of the same command SHALL take its pairs from the record, recognise a pair whose bot already answers the new login with the same id as renamed earlier, rename the rest and finish the local half; the record SHALL be removed after the last step, and a finished batch rerun SHALL be a no-op that says so.
+The local half SHALL be the one of "A rename moves the role's local state in a fixed order and resumes", run once with the units stopped once: a role whose name starts with `<old>-` (named with its prefix) SHALL be renamed to `<new>-<rest>` by it, a role whose name carries no prefix SHALL keep its name and its files; in the connection file the logins in `BOT_SERVICE`, the `<old>:` entries of `BOT_OWNERS`, and `OWNER` when it is `<old>` and no longer answers SHALL be rewritten to `<new>`.
+The result SHALL list per role what its running session needs: nothing for a role whose name stayed (it posts with the same token, and the bridge restart gives it the new login), and the residue of the single form for a role whose name changed.
+The reverse is the batch `aimost bot rename --all <new> <old>`, accepted once `<old>` is the owner's again (their login, or claimed again with `/bot prefix <old>`). Test: `tests/test_botadmin.py` (RenameAll) — NEW
+
+#### Scenario: the dry run lists every pair
+- **WHEN** ann holds `ep` and claimed `pn`, owns @ep-review, @ep-deploy and a disabled @ep-old, bob owns @ep-x, and ann runs `aimost bot rename --all ep pn`
+- **THEN** the dry run lists @ep-deploy → @pn-deploy and @ep-review → @pn-review, @ep-old as disabled and staying, @ep-x as not hers and staying, the local items of roles review and deploy (names unchanged, nothing to move) and the residue; no file changed, no request posted, no API write sent
+Test: `tests/test_botadmin.py` (RenameAll.test_dry_run_lists_every_pair) — NEW
+
+#### Scenario: one taken target refuses the batch
+- **WHEN** a person already holds the login @pn-review and ann runs `aimost bot rename --all ep pn --apply`
+- **THEN** exit code 9 naming @pn-review and its holder; @ep-deploy is not renamed either, no batch record is written, nothing changed on disk
+Test: `tests/test_botadmin.py` (RenameAll.test_one_taken_target_refuses_all) — NEW
+
+#### Scenario: stopped midway, run again
+- **WHEN** the first `--apply` renamed @ep-deploy and failed on @ep-review, and ann runs the same command again
+- **THEN** the second run reports @pn-deploy as renamed earlier (same id), renames @ep-review, runs the local half once and exits 0; a third run says the batch is finished and exits 0
+Test: `tests/test_botadmin.py` (RenameAll.test_resume_after_partial) — NEW
+
+#### Scenario: the owner's login changed
+- **WHEN** the server renamed the person ann to anna, the connection still says `OWNER=ann` and `BOT_OWNERS=ann:ann`, and the owner runs `aimost bot rename --all ann anna --apply` with an admin token
+- **THEN** @ann-review becomes @anna-review with the same id, the role review keeps its token file, the connection says `OWNER=anna` and `BOT_OWNERS=anna:anna`, and the result says for review "name unchanged — nothing to restart"
+Test: `tests/test_botadmin.py` (RenameAll.test_login_change) — NEW
+
+#### Scenario: a role named with its prefix
+- **WHEN** the role `ep-review` (its token file `bots/<connection>/ep-review`) is in the batch and its session is live
+- **THEN** exit code 8 naming the session, nothing renamed; once the session ended, the run renames the bot and moves the role's local state to `pn-review` as the single rename does, and the result names `/rename pn-review` for its session
+Test: `tests/test_botadmin.py` (RenameAll.test_role_named_with_prefix) — NEW
 
 ### Requirement: Status and the directory follow a rename
 After a rename `/agent status <new>` SHALL answer for the bot under its new login, and the heartbeat SHALL name the new role from its first write after the bridge restart.
