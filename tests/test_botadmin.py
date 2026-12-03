@@ -1125,6 +1125,22 @@ class RenameAll(RenameBase):
             self.assertEqual(self.cli_all("--owner-id", bad), 2, bad)
         self.assertEqual((self.chat.writes, self.tree()), ([], before))
 
+    def test_the_batch_stops_and_starts_the_units_once(self):
+        """The local half of a batch runs with the bridge and the dispatcher stopped once and started again, as the single
+        rename's does (the units are the real ones here, only the systemd calls are recorded)."""
+        calls = []
+        units = {"aimost-link.service": True, "aimost-dispatch.service": True}
+        with mock.patch.object(botadmin, "_unit_active", lambda u: units.get(u, False)), \
+                mock.patch.object(botadmin, "_unit_ctl", lambda action, unit: calls.append((action, unit))):
+            self.all(apply=True)
+        stops = [c for c in calls if c[0] == "stop"]
+        starts = [c for c in calls if c[0] == "start"]
+        self.assertEqual(sorted(u for _, u in stops), ["aimost-dispatch.service", "aimost-link.service"])
+        self.assertEqual(sorted(u for _, u in starts), sorted(u for _, u in stops), "every stopped unit is started again")
+        self.assertEqual(len(calls), 4, "once, not once per bot")
+        self.assertLess(calls.index(stops[-1]), calls.index(starts[0]), "stopped before the local half, started after it")
+        self.assertEqual(self.chat.login_of("b-r"), "pn-review")
+
     def test_two_runs_of_one_prefix_never_patch_in_parallel(self):
         with botadmin._batch_lock("ep"):                        # a run of the same prefix under way (another connection)
             before = self.tree()
@@ -1209,6 +1225,7 @@ class RenameAll(RenameBase):
         self.chat.users["pn-old"] = self.chat.users.pop("ep-old")
         out = self.all(api=None, apply=True, local=True)
         self.assertEqual(self.chat.writes, [], "--local touches nothing on the server")
+        self.assertIn("@pn-deploy — taken as renamed by this batch", out, "without a record the guess is named")
         self.assertIn("BOT_OWNERS=pn:ann", self.env_file.read_text())
         self.assertIn("BOT_SERVICE=pn-deploy,ep-hook", self.env_file.read_text())
         self.assertIn("OWNER=ann\n", self.env_file.read_text())

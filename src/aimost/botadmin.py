@@ -1249,6 +1249,9 @@ def _local_pairs(conn: Connection, old: str, new: str, rec: Optional[dict]):
         if me.startswith(new + "-"):
             tok_any = tok_any or tok
             o = old + me[len(new):]
+            if o not in pairs:
+                notes.append(f"role {f.name}: its token answers @{me} — taken as renamed by this batch; no record of the "
+                             "batch proves it, check that it is")
             pairs.setdefault(o, {"id": "", "old": o, "new": me, "disabled": False})
     return [pairs[k] for k in sorted(pairs)], tok_any, notes
 
