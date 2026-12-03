@@ -1,11 +1,9 @@
 ## ADDED Requirements
 
 ### Requirement: Working hours of a role
-With `HOURS` set for a role, a post put into its inbox outside the hours by anyone but the owner or a co-owner of the role
-SHALL be held: receipt 🌙 instead of 📬, no wake, and not handed to a running turn, until the hours open (or an exception lifts
-them); then the held events are delivered in order and the session is woken as usual. The owner's posts, answers by button and
-reactions MUST NOT be held, and a held event MUST NOT delay a later owner event. A bad `HOURS` value MUST NOT hold anything
-(reported by `aimost setup --check`).
+With `HOURS` set for a role, a post put into its inbox outside the hours by anyone but the owner or a co-owner of the role SHALL be held: receipt 🌙 instead of 📬, no wake, and not handed to a running turn, until the hours open (or an exception lifts them); then the held events are delivered in order and the session is woken as usual.
+The owner's posts, answers by button and reactions MUST NOT be held, and a held event MUST NOT delay a later owner event.
+A bad `HOURS` value MUST NOT hold anything (reported by `aimost setup --check`).
 
 #### Scenario: a colleague at night
 - **WHEN** review has `HOURS=mon-fri 10-19`, and a colleague mentions @owner-review on Tuesday at 23:00
@@ -24,6 +22,5 @@ NEW. Test: `tests/test_hooks.py`
 
 #### Scenario: an urgent evening
 - **WHEN** the owner runs `aimost hours review off` (or `/agent hours review off`) at 20:00
-- **THEN** until 23:59 review is woken by everyone as without `HOURS`, held posts are delivered now, the bot's status is
-  🔓 "no schedule until 23:59"; at 00:00 the schedule holds again by itself
+- **THEN** until 23:59 review is woken by everyone as without `HOURS`, held posts are delivered now, the bot's status is 🔓 "no schedule until 23:59"; at 00:00 the schedule holds again by itself
 NEW. Test: `tests/test_hours.py`, `tests/test_commands.py`
