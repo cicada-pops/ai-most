@@ -1,8 +1,8 @@
 # Port map
 
-Every file of the working version (upstream, private) and where it goes. **core** — the package; **plugin** — shipped
-built-in plugin; **cc-plugin** — Claude Code plugin; **private** — stays in the author's setup; **split** — part core,
-part private. Lines — upstream size at the freeze point `e77dc49` (2026-11-27, D8).
+Every file of the working version (upstream, private) and where it goes.
+**core** — the package; **plugin** — shipped built-in plugin; **cc-plugin** — Claude Code plugin; **private** — stays in the author's setup; **split** — part core, part private.
+Lines — upstream size at the freeze point `e77dc49` (2026-11-27, D8).
 
 ## Commands and libraries
 
@@ -41,8 +41,7 @@ part private. Lines — upstream size at the freeze point `e77dc49` (2026-11-27,
 | `hooks/chat-ask-guard.sh` | core ✅ + cc-plugin | blocking questions go to chat when the session has a bot |
 | `hooks/chat-mr-hook.sh` | plugin | links a created MR to the session; MR-create detection made configurable; `src/aimost_gitlab/hook.py` ✅ (`MR_CREATE_PATTERNS`) |
 
-Hook logic is `aimost hook inbox|ask-guard|confirm-guard|peer-guard` (`src/aimost/hooks.py`); the Claude Code plugin only
-registers them.
+Hook logic is `aimost hook inbox|ask-guard|confirm-guard|peer-guard` (`src/aimost/hooks.py`); the Claude Code plugin only registers them.
 
 ## Config, units, tests, specs
 
