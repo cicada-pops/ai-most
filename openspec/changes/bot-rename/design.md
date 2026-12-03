@@ -109,7 +109,7 @@ Rejected: a `--prefix` exception in the single form — moving one bot leaves th
 
 Found in code: a prefix is the owner's login (`OWNER`, `botadmin.bot_name`) or a claim bound in the edge journal (`bot-prefix-claim`); `prefix_holder` holds a token for its last claimant while they own a live bot `<token>-…`, `active_prefix` names their new bots by the latest claim; there is no release command.
 So a prefix changes in two ways only: the server renames the person (the bridge then stops with "OWNER … is not on the server — renamed?", `link.py`), or the owner claims another token.
-The batch is every enabled bot whose server owner id is the owner's and whose login starts with `<old>-`, minus a longer prefix the owner holds; `<old>` needs no check because only the owner's own bots move away from it, `<new>` must be the owner's login, held by them, or their active claim.
+The batch is every bot, enabled or disabled (D17), whose server owner id is the owner's and whose login starts with `<old>-`, minus a longer prefix the owner holds; `<old>` needs no check because only the owner's own bots move away from it, `<new>` must be the owner's login, held by them, or their active claim.
 A role's local state is keyed by its role name, not its login (`token_path`, `linkctx.state`), so a prefix change moves only a role named with its prefix (`bot_name` does not prefix twice) and the login entries `BOT_SERVICE`, `BOT_OWNERS`, `OWNER`.
 
 ### D14. All or nothing on validation, pair by pair on execution
@@ -118,14 +118,40 @@ Every target is checked before the first write; one invalid or taken target refu
 The server pairs run in the order of the old logins, then one local half with the units stopped once; the record `<state>/rename/prefix-<old>.json` keeps the pairs with ids, so a rerun skips a pair whose id already answers the new login.
 On the edge the card's fingerprint binds the pairs and ids; a partial run is one `partial` journal line, and a new request recomputes the batch from the server.
 
-### D15. The old prefix afterwards — released by the existing rule
+### D15. The old prefix afterwards — released at once (maintainer, 03.12)
 
-Nothing is written: once no live bot of the owner carries `<old>-`, `prefix_holder` returns nobody and any person may claim it; a disabled bot left under it holds nothing but keeps its login taken.
+Chosen: no hold period.
+Nothing is written: once no live bot of the owner carries `<old>-`, `prefix_holder` returns nobody and any person may claim it with `/bot prefix <old>` right after the last pair; since the batch takes disabled bots too (D17), no login under `<old>-` stays taken by the owner either.
 After a login change the old login is free on the server too.
+Accepted risk: a newcomer who claims `<old>` and orders `<old>-<role>`, or a person who takes the old login, receives the mentions still written to the owner's old logins, and the batch's rollback is then refused (D16); the bridge does not warn them.
 
 ### D16. The reverse
 
 The edge's rollback renames the whole batch back within 24 h; past it, the reverse is `--all <new> <old>`, accepted once `<old>` is the owner's again (`/bot prefix <old>` while nobody holds it).
+
+### D17. Disabled bots move with the batch (maintainer, 03.12)
+
+The batch renames every bot of the owner under `<old>-`, enabled or disabled; the dry run, the card and the CLI list a disabled bot's pair with the marker "disabled", and the bot stays disabled after its rename.
+The single `bot-rename` keeps refusing a disabled bot (D2): only the batch moves one, so a prefix is never left half-used by retired bots.
+The read that finds the batch is `GET /bots?include_deleted=true` paged, filtered by `owner_id`; the edge's `_live_bots` and the bridge's lists call `GET /bots` without it, which the server answers without disabled bots (`include_deleted` defaults to false in the `getBots` handler of `server/channels/api4/bot.go`), so the batch needs its own read and the path list gains the `include_deleted` parameter for `GET /bots`, for `bot-prefix-rename` only.
+Found in the server's source, not yet seen on a server: `App.PatchBot` loads the bot with `GetBot(…, includeDeleted=true)` and has no check on `delete_at` (`server/channels/app/bot.go`), so a patch of a disabled bot should pass; the handler's `SessionHasPermissionToManageBot` was not read for disabled bots.
+The probe of group 0 renames a disabled bot and records the answer (Q11); until it does, a disabled bot whose patch the server refuses makes the batch `partial`, naming that pair.
+
+### D18. The bridge suggests the prefix rename after a login change (maintainer, 03.12)
+
+Where: in the bridge (`aimost link`), at its start and then once an hour per connection.
+The check: the owner id is the one id that owns the connection's bots named under `OWNER` (`GET /bots/{id}` of each bot the connection holds a token for, shared bots left out); `GET /users/{owner id}` answers the person's current login; the login changed when it differs from `OWNER` — `OWNER` answering 404 or another person's id both count.
+Today the bridge stops at start when `OWNER` answers 404 ("renamed?", `link.py`); with this change it resolves the owner by that id instead, counts only that id's words as the owner's (never the stale login, which another person may take), and serves as usual while the suggestion waits.
+When the bots name no common owner id, the bridge stops as today.
+Who gets the card: the owner alone, in the direct messages between the owner (by id) and the connection's service bot (`BOT_SERVICE`), or the first bot of the batch by login order when there is none.
+The card's text: "Your login changed: `<old>` → `<new>`", then the dry run of `aimost bot rename --all <old> <new>` — every `@<old>-<rest> → @<new>-<rest>` pair, a disabled bot's pair marked "disabled", the bots that stay and why, every target already taken with its holder, the roles whose names change — what stays (ids, tokens, posts, threads, channels), and the command it stands for; the buttons are "✅ Rename" and "❌ Not now".
+When the dry run refuses (a taken target, an empty batch), the card says why and carries no rename button.
+Dedup: the bridge keeps `<state>/prefix-suggest/<connection>.json` (`old`, `new`, the pairs with ids, the post id, the answer); a card is posted once per `old → new` and is not posted again by a restart or the hourly check while the mark names the same change, nor after "❌ Not now"; a new card comes only for a different `new`, and none while a batch record `prefix-<old>.json` exists.
+The press counts only by the owner's id — co-owners and confirmers of the connection do not count.
+The press runs the batch through the same path as the owner typing `aimost bot rename --all <old> <new> --apply`, in a transient user unit (`systemd-run --user`), because that path stops the bridge's own unit: with an admin token the run renames the pairs and moves the local state; without one it sends the one `bot-prefix-rename` request, whose card and ✅ at the edge are the same confirmation as from the CLI, and the result in the direct messages names `aimost bot rename --all <old> <new> --local --apply` for after that press.
+The card's fingerprint binds the pairs and ids: a press after the batch changed is refused, and the card is replaced by one with the fresh dry run.
+Nothing is renamed and nothing local moves until the press.
+The mark is removed when the batch finishes.
 
 ## Risks
 
@@ -134,8 +160,9 @@ The edge's rollback renames the whole batch back within 24 h; past it, the rever
 - A hand-written launcher, alias or script that names the old role keeps working against nothing; the CLI cannot find these and names only the files it knows.
 - Units the CLI stopped stay stopped if the CLI is killed between stop and start; the rename record makes the next run start them.
 - A rename executed on a machine without the role's local state (the chat server host) moves nothing there; the result names `--local --apply` on the owner's machine, as the retire names `--forget`.
-- After a prefix rename the old prefix is free at once: whoever claims it and orders `<old>-<role>` receives the mentions still written to the owner's old logins.
+- After a prefix rename the old prefix is free at once (D15, accepted): whoever claims it and orders `<old>-<role>` receives the mentions still written to the owner's old logins.
 - A partial batch leaves the owner's bots under two prefixes until the rerun, and the old one stays held by the bots left.
+- Until the owner presses the suggestion, the bridge serves with a stale `OWNER` in its connection file; tools that read `OWNER` by login (the directory's `BOT_OWNERS`) show the old login meanwhile.
 - Roles on another connection of the same owner are not seen by the CLI run with `--via C`; their login entries are named, not rewritten.
 
 ## Open questions for the maintainer
@@ -147,6 +174,5 @@ The edge's rollback renames the whole batch back within 24 h; past it, the rever
 - Q5. Should answers and confirmations addressed to the old name be followed — an `old → new` alias the bridge consults wherever it reads `props.agent` — instead of the plan's warning?
 - Q6. Does `claude --resume <id> -n <name>` set the resumed session's title, so the residue can give one command instead of resume plus `/rename`?
 - Q7. Is rewriting exact role entries in `CO_OWNERS`, `CONFIRMERS` and `HOURS` (D6) wanted, or should the rename only name them?
-- Q8. Should the old prefix stay reserved to its last holder for a while after a prefix rename (D15), so the mentions of the old logins cannot reach a newcomer's bot?
-- Q9. Should disabled bots under the old prefix be renamed in the batch too (they keep their old logins taken today), or stay listed as now?
-- Q10. On a login change, should the bridge itself notice `OWNER` no longer answering and offer the prefix rename, instead of the owner running it?
+- Q11. Does the server accept `PUT /bots/{id}` for a disabled bot, for the edge's token and for a non-admin owner holding `manage_bots`, and does `GET /bots?include_deleted=true` list disabled bots for a token without `read_others_bots` (the probe records it; D17)?
+- Q12. After the press of the suggestion without an admin token, should the bridge also run the local half itself once the edge's batch is done, instead of naming `--local --apply` (D18)?

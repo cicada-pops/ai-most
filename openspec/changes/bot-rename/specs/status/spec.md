@@ -59,21 +59,28 @@ Test: `tests/test_botadmin.py` (RenameLocal.test_stray_event_merged) — NEW
 
 ### Requirement: The owner moves all their bots to a new prefix in one operation
 When the owner's [bot prefix](../../../../../docs/glossary.md#bot-prefix) changes — their login changed on the server, or they claimed another prefix with `/bot prefix` — `aimost bot rename --all <old> <new> [--via C]` SHALL rename every bot of the batch from `<old>-<rest>` to `<new>-<rest>` by one operation; `--all` SHALL NOT go with `--shared` or `--prefix`.
-The batch SHALL be every enabled bot the server lists with the owner as its owner whose login starts with `<old>-`, except a login that starts with a longer prefix the owner also holds; it MUST NOT include a person's account, a bot of another owner even when its login starts with `<old>-`, or a shared bot (no prefix), and a disabled bot under `<old>-` SHALL be listed as staying and not renamed.
+The batch SHALL be every bot, enabled or disabled, the server lists with the owner as its owner (`GET /bots?include_deleted=true`) whose login starts with `<old>-`, except a login that starts with a longer prefix the owner also holds; it MUST NOT include a person's account, a bot of another owner even when its login starts with `<old>-`, or a shared bot (no prefix).
+A disabled bot SHALL be renamed and stay disabled, and its pair SHALL carry the marker "disabled" in the dry run and the result.
 The owner SHALL be the person the connection's `OWNER` names; when `OWNER` no longer answers on the server (the login change), the person `<new>` names, and the batch is still only the bots the server lists with that person's user id as their owner.
 `<new>` SHALL be the owner's current login, or a prefix the owner holds or last claimed (admin spec, the prefix check of `bot-prefix-rename`); with an admin token the CLI SHALL refuse a `<new>` that is another person's login or under which a live bot of another owner exists.
-Without `--apply` it SHALL print the dry run — every `@<old>-<rest> → @<new>-<rest>` pair, the bots that stay and why, every target login already held with its holder, the local items per role and the residue — and write and send nothing.
+Without `--apply` it SHALL print the dry run — every `@<old>-<rest> → @<new>-<rest>` pair, a disabled bot's pair marked "disabled", the bots that stay and why, every target login already held with its holder, the local items per role and the residue — and write and send nothing.
 Validation SHALL be all or nothing: an invalid target login, a target held by any user or bot other than the same bot, an empty batch, or a live session of a role whose name changes SHALL refuse the whole batch before any write, with the exit codes of the single form (2, 9, 10, 8), and 7 for a `<new>` that is someone else's.
 With `--apply` the CLI SHALL write the batch record `<state>/rename/prefix-<old>.json` (the pairs with bot ids) before the first write, rename on the server pair by pair in the order of the old logins, each patched and read back as in the single form, and only after the last pair run one local half; with no admin token it SHALL send one `bot-prefix-rename` request (admin spec) and say that after the press `aimost bot rename --all <old> <new> --local --apply` moves the local state, refused while any role's own token still answers its old login.
 A rerun of the same command SHALL take its pairs from the record, recognise a pair whose bot already answers the new login with the same id as renamed earlier, rename the rest and finish the local half; the record SHALL be removed after the last step, and a finished batch rerun SHALL be a no-op that says so.
 The local half SHALL be the one of "A rename moves the role's local state in a fixed order and resumes", run once with the units stopped once: a role whose name starts with `<old>-` (named with its prefix) SHALL be renamed to `<new>-<rest>` by it, a role whose name carries no prefix SHALL keep its name and its files; in the connection file the logins in `BOT_SERVICE`, the `<old>:` entries of `BOT_OWNERS`, and `OWNER` when it is `<old>` and no longer answers SHALL be rewritten to `<new>`.
 The result SHALL list per role what its running session needs: nothing for a role whose name stayed (it posts with the same token, and the bridge restart gives it the new login), and the residue of the single form for a role whose name changed.
+After the last pair the old prefix SHALL be free at once, with no hold period.
 The reverse is the batch `aimost bot rename --all <new> <old>`, accepted once `<old>` is the owner's again (their login, or claimed again with `/bot prefix <old>`). Test: `tests/test_botadmin.py` (RenameAll) — NEW
 
 #### Scenario: the dry run lists every pair
 - **WHEN** ann holds `ep` and claimed `pn`, owns @ep-review, @ep-deploy and a disabled @ep-old, bob owns @ep-x, and ann runs `aimost bot rename --all ep pn`
-- **THEN** the dry run lists @ep-deploy → @pn-deploy and @ep-review → @pn-review, @ep-old as disabled and staying, @ep-x as not hers and staying, the local items of roles review and deploy (names unchanged, nothing to move) and the residue; no file changed, no request posted, no API write sent
+- **THEN** the dry run lists @ep-deploy → @pn-deploy, @ep-old → @pn-old marked "disabled" and @ep-review → @pn-review, @ep-x as not hers and staying, the local items of roles review and deploy (names unchanged, nothing to move) and the residue; no file changed, no request posted, no API write sent
 Test: `tests/test_botadmin.py` (RenameAll.test_dry_run_lists_every_pair) — NEW
+
+#### Scenario: a disabled bot is renamed and stays disabled
+- **WHEN** ann owns @ep-review and a disabled @ep-old and runs `aimost bot rename --all ep pn --apply` with an admin token
+- **THEN** the bots are read with `include_deleted=true`; @ep-old becomes @pn-old with the same id and is still disabled, the result marks it "disabled", and `GET /users/username/ep-old` answers 404
+Test: `tests/test_botadmin.py` (RenameAll.test_disabled_bot_included) — NEW
 
 #### Scenario: one taken target refuses the batch
 - **WHEN** a person already holds the login @pn-review and ann runs `aimost bot rename --all ep pn --apply`
@@ -94,6 +101,35 @@ Test: `tests/test_botadmin.py` (RenameAll.test_login_change) — NEW
 - **WHEN** the role `ep-review` (its token file `bots/<connection>/ep-review`) is in the batch and its session is live
 - **THEN** exit code 8 naming the session, nothing renamed; once the session ended, the run renames the bot and moves the role's local state to `pn-review` as the single rename does, and the result names `/rename pn-review` for its session
 Test: `tests/test_botadmin.py` (RenameAll.test_role_named_with_prefix) — NEW
+
+### Requirement: The bridge suggests the prefix rename after the owner's login changed
+The [bridge](../../../../../docs/glossary.md#bridge) SHALL check, at its start and then once an hour per connection, whether the owner's login changed: the owner id is the one id that owns the connection's bots named under `OWNER` (shared bots left out), and the login changed when `GET /users/{owner id}` answers a login other than `OWNER` — `OWNER` answering 404 or naming another person's id included.
+When it changed, the bridge SHALL resolve the owner by that id, count only that id's words as the owner's, and serve as usual instead of stopping; when the bots name no common owner id it SHALL stop as before, naming `OWNER`.
+It SHALL then post one card, to the owner alone, in the direct messages between the owner and the connection's service bot (`BOT_SERVICE`), or the first bot of the batch by login order when there is none: "Your login changed: `<old>` → `<new>`", the dry run of `aimost bot rename --all <old> <new>` (every pair, a disabled bot's pair marked "disabled", the bots that stay and why, every taken target with its holder, the roles whose names change), what stays, the command it stands for, and the buttons "✅ Rename" and "❌ Not now"; when the dry run refuses, the card SHALL say why and carry no rename button.
+The card SHALL be posted once per change: a mark `<state>/prefix-suggest/<connection>.json` (`old`, `new`, the pairs with ids, the post id, the answer) keeps a restart and the hourly check from posting it again, "❌ Not now" ends the suggestion for that change, a new card comes only for a different `<new>`, none comes while a batch record of `<old>` exists, and the mark SHALL be removed when the batch finishes.
+Nothing SHALL be renamed and nothing local SHALL move until the press; the press SHALL count only by the owner's id, not by co-owners or confirmers.
+The press SHALL run the batch by the same path as `aimost bot rename --all <old> <new> --apply`, in a transient user unit so that it outlives the stop of the bridge's own unit: with an admin token it renames and moves the local state; without one it sends the one `bot-prefix-rename` request whose ✅ at the edge is the confirmation, and the result names `aimost bot rename --all <old> <new> --local --apply`.
+The card's fingerprint SHALL bind the pairs and ids, so a press after the batch changed is refused and the card is replaced by one with the fresh dry run. Test: `tests/test_link.py` (PrefixSuggest) — NEW
+
+#### Scenario: the login changed, one card
+- **WHEN** the server renamed ann to anna, the connection says `OWNER=ann`, ann owns @ann-review and a disabled @ann-old, and the bridge starts
+- **THEN** the bridge serves with the owner found by id instead of stopping, and one card in anna's direct messages with the service bot reads "Your login changed: `ann` → `anna`" and lists @ann-review → @anna-review and @ann-old → @anna-old marked "disabled", with "✅ Rename" and "❌ Not now"; no bot is patched, no request is posted and no local file moves
+Test: `tests/test_link.py` (PrefixSuggest.test_login_change_one_card) — NEW
+
+#### Scenario: no repeat
+- **WHEN** the bridge restarts twice and the hourly check runs three times with the same change, and the owner then presses "❌ Not now"
+- **THEN** exactly one card was posted, and none follows after "Not now"; a later rename of the person to annie brings one new card for `ann` → `annie`
+Test: `tests/test_link.py` (PrefixSuggest.test_dedup) — NEW
+
+#### Scenario: only the owner's press runs it
+- **WHEN** a co-owner of the connection presses "✅ Rename", and then anna presses it
+- **THEN** the co-owner's press changes nothing; anna's press starts `aimost bot rename --all ann anna --apply` in a transient user unit, which without an admin token posts one `bot-prefix-rename` request, and the direct messages name `--local --apply` for after the edge's ✅
+Test: `tests/test_link.py` (PrefixSuggest.test_press_runs_the_batch) — NEW
+
+#### Scenario: the batch changed before the press
+- **WHEN** anna creates @ann-new between the card and her press
+- **THEN** the press is refused, nothing is renamed, and the card is replaced by one that lists @ann-new → @anna-new too
+Test: `tests/test_link.py` (PrefixSuggest.test_changed_before_press) — NEW
 
 ### Requirement: Status and the directory follow a rename
 After a rename `/agent status <new>` SHALL answer for the bot under its new login, and the heartbeat SHALL name the new role from its first write after the bridge restart.
