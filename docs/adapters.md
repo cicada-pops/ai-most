@@ -38,7 +38,8 @@ The adapter also composes the text the session is told to read: the bare `/inbox
 `hint(name)` is optional; without it the DM names `aimost wake add <role>`.
 
 A detached launch gets the role in `AIMOST_ROLE` from the dispatcher, and the adapter's command must keep it in the environment of the session it starts, because the session's hook names its role by it.
-Every call into an adapter (`wake`, `live`, a synchronous launch) is bounded by `AIMOST_WAKE_TIMEOUT_S` (60 s); a call that raises or does not return is an `adapter` failure of that role and stops no one else.
+Every call into an adapter (`wake`, `live`, `hint`, the import of the module itself, a synchronous launch) is bounded by `AIMOST_WAKE_TIMEOUT_S` (60 s); a call that raises or does not return is an `adapter` failure of that role and stops no one else.
+A `hint` that raises or does not return falls back to the default text, and an import that does not return makes the adapter unloadable.
 
 ## Discovery
 
@@ -189,7 +190,10 @@ def wake(name, *, model, args, flags, unread):
     sid = claude.find(name)
     if not sid:
         return None                      # no session of that name: the "nobody to wake" DM carries hint()
-    resume = ["claude"] + [str(a) for a in args] + ["--resume", sid]
+    resume = ["claude"] + [str(a) for a in flags.get("args") or []] + ["-n", name]   # the owner's permission flags
+    if flags.get("settings"):
+        resume += ["--settings", str(flags["settings"])]
+    resume += ["--resume", sid] + [str(a) for a in args]
     if model:
         resume += [MODEL_FLAG, model]
     resume.append("/inbox")
@@ -208,6 +212,7 @@ aimost wake show reviewer
 
 Notes on what it does:
 
+- `flags["args"]` and `--settings` ride in the command exactly as in the bundled `claude` adapter, so a resumed session keeps the owner's `AIMOST_WAKE_ARGS` permission flags; `-n <role>` names the session as the bundled adapter does.
 - `-e AIMOST_ROLE=<name>` puts the role in the new window's environment, so the session's hook names its role; the dispatcher's own environment does not reach a window of a running tmux server.
 - The tmux session named by `AIMOST_TMUX_SESSION` (default `agents`) must already exist; otherwise the launch does nothing, the cursor never moves, and the streak alerts.
 - A fire-and-forget adapter is called again for every new batch of events, and this one opens a window each time; if the role may already sit in a window, make `wake` check that first.

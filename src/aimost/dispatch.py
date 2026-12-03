@@ -211,17 +211,19 @@ def _tell_unknown_fields(p: Path, unknown: Dict[str, dict]) -> None:
         _write_json(f, st)
 
 
-def _load_registry() -> Tuple[Dict[str, dict], Set[str]]:
-    """(role → wake entry, roles whose entry carries unknown fields) from ``wake_registry.load``; a registry that does
-    not load wakes nobody and reaches the owner."""
+def _load_registry() -> Tuple[Dict[str, dict], Set[str], bool]:
+    """(role → wake entry, roles whose entry carries unknown fields, registry unreadable) from ``wake_registry.load``;
+    a registry that does not load wakes nobody and reaches the owner once, not every role."""
     from . import wake_registry
     p = paths.wake_list()
     r = wake_registry.load(p)
     if r.error:
         _unreadable_registry(p, r)
         _tell_unknown_fields(p, {})
-        return {}, set()
+        return {}, set(), True
     _clear_registry_alert()
+    for w in r.warnings:
+        log(f"wake registry {p}: {w}")
     _tell_unknown_fields(p, r.unknown_field_entries)
     out: Dict[str, dict] = {}
     for role, e in r.entries.items():
@@ -230,7 +232,7 @@ def _load_registry() -> Tuple[Dict[str, dict], Set[str]]:
                      "argv": list(cmd) if cmd else None,   # type: ignore[call-overload]
                      "adapter": e.get("adapter") or "claude", "args": list(e.get("args") or []),   # type: ignore[call-overload]
                      "relaunch": e.get("relaunch") or "warn"}
-    return out, set(r.unknown_field_entries)
+    return out, set(r.unknown_field_entries), False
 
 
 def wake_entries() -> Dict[str, dict]:
@@ -522,7 +524,7 @@ def pass_once() -> None:
                 getattr(activity, fn)(agents)
             except Exception:
                 pass
-    wl, unknown = _load_registry()
+    wl, unknown, unreadable = _load_registry()
     served = services.served()
     for f in sorted(d.glob("*.jsonl")):
         name = f.stem
@@ -535,7 +537,8 @@ def pass_once() -> None:
         if n <= 0 or name in served or name in unknown:   # a served role reads its own inbox; an unknown-field entry was told
             continue
         try:
-            _one(box, n, agents, wl.get(name) or {"listed": False, "model": None, "cmd": None})
+            _one(box, n, agents, wl.get(name) or {"listed": False, "model": None, "cmd": None,
+                                              "unreadable": unreadable})
         except Exception as e:   # one role's failure must not stop the pass for the others
             _role_bug(box, n, e)
 
@@ -691,6 +694,8 @@ def _one(box: inbox.Inbox, n: int, agents: Optional[list], entry: dict) -> None:
         return
     # nobody alive: launch through the entry's adapter as `relaunch` allows, or tell the owner
     if not registered:
+        if entry.get("unreadable"):   # the registry's alert is the one signal; "not in the list" would be a wrong reason
+            return
         orphan(box, n, "it is not in the wake list", _claude_hint(name))
         _write(woke, total, now, "orphan")
         return

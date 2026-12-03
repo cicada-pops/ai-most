@@ -70,7 +70,8 @@ def load(name: str) -> ModuleType:
             if spec is None or spec.loader is None:
                 raise ImportError("no loader")
             mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)   # type: ignore[union-attr]
+            from .. import dispatch
+            bounded(spec.loader.exec_module, dispatch.wake_timeout(), "the import", mod)   # type: ignore[union-attr]
         except (Exception, SystemExit) as e:   # a module that cannot import is no adapter, whatever it raised
             raise AdapterError(f"adapter {name!r} ({f}) failed to import: {type(e).__name__}: {_one_line(e)}")
         return mod
@@ -117,7 +118,8 @@ def hint_of(mod: Optional[ModuleType], name: str) -> str:
     try:
         h = getattr(mod, "hint", None)
         if callable(h):
-            return str(h(name))
+            from .. import dispatch
+            return str(bounded(h, dispatch.wake_timeout(), "hint()", name))
     except Exception:
         pass
     return f"start `{name}` in its harness, or `aimost wake add {name}` with an adapter that can resume it"

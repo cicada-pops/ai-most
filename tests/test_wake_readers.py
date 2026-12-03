@@ -103,6 +103,12 @@ class FirstRunRegistry(IsolatedTest):
         firstrun.check(out=out.append)
         return out
 
+    def test_check_advises_the_writer_for_a_toml_registry_not_a_bare_line(self):
+        self.registry.write_text('version = 1\n\n[[entry]]\nname = "keep"\n')
+        text = "\n".join(self.check())
+        self.assertIn("aimost wake add review", text)
+        self.assertNotIn("add the line", text)
+
     def test_fix_adds_a_missing_role_through_the_writer_and_touches_nothing_else(self):
         self.registry.write_text('version = 1\n\n[[entry]]\nname = "keep"\nadapter = "codex"\n'
                                  'args = ["-C", "/srv"]\nmodel = "m1"\n')

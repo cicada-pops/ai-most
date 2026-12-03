@@ -708,6 +708,19 @@ class Policy(DispatchTest):
         self.assertEqual(dm.call_count, 1)
         self.assertEqual(self.dlog().count("ALERT"), 1)
 
+    def test_a_registry_that_does_not_load_sends_no_per_role_dm(self):
+        paths.wake_list().write_text("version = 1\n[[entry]\n")
+        self.session("other", sid="SID-2")
+        inbox.Inbox("other").put("hello", via="chan9")
+        self.box.put("two", via="chan9")
+        inbox.set_mode("other", "chat")
+        inbox.set_mode("steward", "chat")
+        with mock.patch.object(dispatch, "_dm_owner", return_value=True) as dm:
+            self.once()
+        self.assertEqual(dm.call_count, 1, "one owner-level signal")
+        self.assertNotIn("not in the wake list", self.dlog())
+        self.assertEqual(self.posted(), "", "no per-role DM")
+
     # ── the knob is taught
     def test_the_claude_hint_and_the_warn_dm_teach_the_relaunch_knob(self):
         self.assertIn("aimost wake add steward --relaunch on", adapters.load("claude").hint("steward"))

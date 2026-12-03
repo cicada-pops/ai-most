@@ -7,6 +7,7 @@ import helpers  # noqa: F401
 
 import json
 import os
+import time
 import unittest
 from pathlib import Path
 from typing import Optional
@@ -61,6 +62,24 @@ class AdapterTest(SessionTest):
 
     def plan(self, role: str, **entry) -> adapters.Plan:
         return adapters.attempt(self.box(role), entry, 3, adapters.owner_flags())
+
+
+class Bounded(AdapterTest):
+    def test_an_import_that_hangs_is_bounded(self):
+        os.environ["AIMOST_WAKE_TIMEOUT_S"] = "0.2"
+        self.adapter("slowimp", "import time\ntime.sleep(5)\n")
+        t = time.time()
+        with self.assertRaises(adapters.AdapterError):
+            adapters.load("slowimp")
+        self.assertLess(time.time() - t, 2)
+
+    def test_a_hint_that_hangs_falls_back_to_the_default(self):
+        os.environ["AIMOST_WAKE_TIMEOUT_S"] = "0.2"
+        self.adapter("slowhint", "import time\ndef hint(name):\n    time.sleep(5)\n    return 'x'\n")
+        mod = adapters.load("slowhint")
+        t = time.time()
+        self.assertIn("aimost wake add", adapters.hint_of(mod, "r"))
+        self.assertLess(time.time() - t, 2)
 
 
 class FixtureAdapter(AdapterTest):

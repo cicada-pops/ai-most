@@ -21,6 +21,7 @@ import fcntl
 import os
 import re
 import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Dict, Iterator, List, Optional, Tuple, Union
@@ -54,8 +55,9 @@ class Result:
 
     def __init__(self, shape: str, entries: Optional[Dict[str, Entry]] = None, version: int = 1,
                  error: Optional[str] = None, first_bad: Optional[str] = None,
-                 unknown_field_entries: Optional[Dict[str, Entry]] = None):
+                 unknown_field_entries: Optional[Dict[str, Entry]] = None, warnings: Optional[List[str]] = None):
         self.shape = shape
+        self.warnings = warnings if warnings is not None else []   # entries read with a field dropped, one reason each
         self.entries = entries if entries is not None else {}
         self.version = version
         self.error = error
@@ -64,6 +66,12 @@ class Result:
 
     def __repr__(self) -> str:
         return f"Result({self.shape!r}, {sorted(self.entries)!r}, version={self.version}, error={self.error!r})"
+
+
+def _lines(text: str) -> List[str]:
+    """Lines split on a newline only (CRLF and a lone CR count as one): ``str.splitlines`` also splits on U+0085, U+2028
+    and U+2029, which a quoted string may carry."""
+    return text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
 
 
 def _entry(name: str, raw: Optional[Dict[str, object]] = None) -> Entry:
@@ -144,7 +152,7 @@ def convert_legacy(text: str) -> Dict[str, Entry]:
     """The legacy lines as entries (``aimost wake migrate``): ``relaunch = "on"`` on every entry but a ``cmd`` one,
     a failing ``--model`` dropped as always, lines of one role merged. A line the gate does not admit refuses the
     whole conversion."""
-    lines = text.splitlines()
+    lines = _lines(text)
     bad = _first_gate_failure(lines)
     if bad is not None:
         raise Refuse(f"line {bad} is not in the old line format: {lines[bad - 1].strip()!r}", bad)
@@ -217,7 +225,7 @@ def _value(s: str, i: int):
 def _parse_toml(text: str) -> Tuple[int, List[Tuple[int, Dict[str, object]]]]:
     version: Optional[int] = None
     tables: List[Tuple[int, Dict[str, object]]] = []
-    for n, raw in enumerate(text.splitlines(), 1):
+    for n, raw in enumerate(_lines(text), 1):
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
@@ -258,7 +266,9 @@ def _parse_toml(text: str) -> Tuple[int, List[Tuple[int, Dict[str, object]]]]:
     return 1 if version is None else version, tables
 
 
-def _tables_to_entries(tables: List[Tuple[int, Dict[str, object]]]) -> Tuple[Dict[str, Entry], Dict[str, Entry]]:
+def _tables_to_entries(tables: List[Tuple[int, Dict[str, object]]], warnings: Optional[List[str]] = None
+                       ) -> Tuple[Dict[str, Entry], Dict[str, Entry]]:
+    from .dispatch import MODEL_RE   # late: the dispatcher is expected to import this module
     entries: Dict[str, Entry] = {}
     unknown: Dict[str, Entry] = {}
     for n, f in tables:
@@ -273,6 +283,12 @@ def _tables_to_entries(tables: List[Tuple[int, Dict[str, object]]]) -> Tuple[Dic
             raise _Bad("`relaunch` takes on, off or warn", n)
         if "cmd" in f and not f["cmd"]:
             raise _Bad("`cmd` has no command in it", n)
+        if "cmd" in f and (not isinstance(f["cmd"][0], str) or not f["cmd"][0]):   # type: ignore[index]
+            raise _Bad("`cmd` starts with an empty program", n)
+        if f.get("model") and not MODEL_RE.match(str(f["model"])):
+            if warnings is not None:
+                warnings.append(f"entry {name!r}: model {f['model']!r} is outside the model pattern, dropped")
+            f = dict(f, model=None)
         extra = [k for k in f if k not in KNOWN_FIELDS]
         e = _entry(name, f)
         if extra:
@@ -292,7 +308,7 @@ def load(path: PathLike) -> Result:
         return Result("absent")
     except (OSError, UnicodeDecodeError) as e:
         return Result("neither", error=f"{p} cannot be read: {e}", first_bad=p)
-    lines = text.splitlines()
+    lines = _lines(text)
     body = [line for line in lines if not _is_skipped(line)]
     if body and _first_gate_failure(lines) is None:
         return Result("legacy", entries=_legacy_entries(lines))
@@ -308,7 +324,8 @@ def load(path: PathLike) -> Result:
         version, tables = _parse_toml(text)
         if version < 1:
             raise _Bad("`version` starts at 1", 1)
-        entries, unknown = _tables_to_entries(tables)
+        warnings: List[str] = []
+        entries, unknown = _tables_to_entries(tables, warnings)
     except _Bad as e:
         bad, why = e.line, str(e)
         if body and _legacy_line(body[0]) is not None:   # a line file with one bad line: name that line, not the first
@@ -319,13 +336,14 @@ def load(path: PathLike) -> Result:
     if version > SUPPORTED_VERSION:
         return Result("toml", version=version, error=f"the registry is version {version}, this bridge reads up to "
                       f"{SUPPORTED_VERSION} - update the bridge")
-    return Result("toml", entries=entries, version=version, unknown_field_entries=unknown)
+    return Result("toml", entries=entries, version=version, unknown_field_entries=unknown,
+                  warnings=warnings)
 
 
 def recover_names(path: PathLike) -> List[str]:
     """Names recoverable from a file that does not load, from either shape's syntax — nothing else is interpreted."""
     try:
-        lines = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = _lines(Path(path).read_text(encoding="utf-8", errors="replace"))
     except OSError:
         return []
     out: List[str] = []
@@ -353,8 +371,9 @@ def _quote(s: object) -> str:
     if not isinstance(s, str):
         raise Refuse(f"{s!r} is not a string")
     for c in s:
-        if (ord(c) < 0x20 and c not in "\n\t") or ord(c) == 0x7F:
-            raise Refuse(f"a control character in {s!r} cannot be written")
+        o = ord(c)
+        if (o < 0x20 and c not in "\n\t") or 0x7F <= o <= 0x9F or o in (0x2028, 0x2029):
+            raise Refuse(f"a control or line-separator character (U+{o:04X}) in {s!r} cannot be written")
     return '"' + s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\t", "\\t") + '"'
 
 
@@ -372,6 +391,8 @@ def render(entries: Dict[str, Entry], version: int = SUPPORTED_VERSION) -> str:
         relaunch = e.get("relaunch") or "warn"
         if relaunch not in RELAUNCH:
             raise Refuse("`relaunch` takes on, off or warn")
+        if cmd and (not isinstance(cmd[0], str) or not cmd[0]):   # type: ignore[index]
+            raise Refuse("`cmd` starts with an empty program")
         lines = ["[[entry]]", f"name = {_quote(name)}"]
         adapter = e.get("adapter")
         if adapter and not (cmd and adapter == "claude"):   # a cmd takes the launch from any adapter: omit the default
@@ -393,6 +414,7 @@ def write_atomic(path: PathLike, entries: Dict[str, Entry], version: int = SUPPO
     text = render(entries, version)   # refuses before anything touches the disk
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
+    _sweep_temp(target)
     try:
         mode = target.stat().st_mode & 0o777
     except OSError:
@@ -411,6 +433,16 @@ def write_atomic(path: PathLike, entries: Dict[str, Entry], version: int = SUPPO
         except OSError:
             pass
         raise
+
+
+def _sweep_temp(target: Path) -> None:
+    """A temp file older than a minute is a dead writer's leftover."""
+    for f in target.parent.glob(f".{target.name}.*.tmp"):
+        try:
+            if time.time() - f.stat().st_mtime > 60:
+                f.unlink()
+        except OSError:
+            pass
 
 
 @contextmanager

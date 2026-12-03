@@ -92,6 +92,43 @@ class ArgvSafety(RegistryTest):
         self.assertFalse(self.path.exists())
 
 
+class LineSeparators(RegistryTest):
+    def test_unicode_line_separators_are_refused_by_the_writer(self):
+        for ch in ("\x85", "\u2028", "\u2029", "\x0b", "\x0c", "\x1c"):
+            with self.assertRaises(wr.Refuse, msg=repr(ch)):
+                wr.write_atomic(self.path, {"u": {"name": "u", "args": ["a" + ch + "b"]}})
+            self.assertFalse(self.path.exists())
+
+    def test_the_reader_splits_on_newline_only(self):
+        self.put('version = 1\r\n[[entry]]\r\nname = "u"\r\nargs = ["a\x85b"]\r\n')
+        r = wr.load(self.path)
+        self.assertEqual(r.error, None)
+        self.assertEqual(r.entries["u"]["args"], ["a\x85b"])
+
+    def test_an_empty_program_is_refused_at_write_and_read(self):
+        for cmd in ([""], ["", "x"]):
+            with self.assertRaises(wr.Refuse):
+                wr.write_atomic(self.path, {"u": {"name": "u", "cmd": cmd}})
+        self.put('version = 1\n[[entry]]\nname = "u"\ncmd = [""]\n')
+        self.assertEqual(wr.load(self.path).shape, "neither")
+
+    def test_an_invalid_model_is_dropped_at_read_with_a_reason(self):
+        self.put('version = 1\n[[entry]]\nname = "u"\nmodel = "bad model;x"\n')
+        r = wr.load(self.path)
+        self.assertIsNone(r.entries["u"]["model"])
+        self.assertTrue(any("model" in w for w in r.warnings), r.warnings)
+
+    def test_a_stale_temp_file_is_swept_on_write(self):
+        old = self.path.parent / ".wake.toml.old.tmp"
+        new = self.path.parent / ".wake.toml.new.tmp"
+        old.write_text("x")
+        new.write_text("x")
+        os.utime(old, (time.time() - 3600,) * 2)
+        wr.write_atomic(self.path, {"u": {"name": "u"}})
+        self.assertFalse(old.exists())
+        self.assertTrue(new.exists())
+
+
 class Versioning(RegistryTest):
     def test_newer_version_unloads_the_whole_file(self):
         self.put('version = 2\n\n[[entry]]\nname = "worker"\nfuture = "x"\n')

@@ -123,7 +123,10 @@ def check(out=print) -> int:
         bad |= _toml_reader_line(out)
     for role in machine_roles():
         if role not in woken:
-            out(f"  ✗ role {role} is not in {paths.wake_list()} — aimost setup --fix (or add the line `{role}`)")
+            alt = f"aimost wake add {role}"
+            if reg.shape == "legacy":
+                alt += f", or add the line `{role}`"
+            out(f"  ✗ role {role} is not in {paths.wake_list()} — aimost setup --fix ({alt})")
             bad = 1
     if settings.get("crossSessionInbound") != "accept":
         out(f'  ✗ wakes reach a session as inter-session messages and Claude Code may hold them for review — '
