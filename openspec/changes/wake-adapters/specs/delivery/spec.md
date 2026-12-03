@@ -6,10 +6,13 @@ A harness [adapter](../../../../../docs/glossary.md#adapter) is named knowledge 
 The dispatcher hands the entry's `model` and `args` and the count of unread events to the adapter, which maps them where its harness expects them (each harness names its model flag differently) and composes what the session is told to read — the adapter's own wake word, carried however that harness takes it: `claude` keeps today's bare `/inbox` launch line, the unread count rides in the words only of adapters whose wake word names it.
 An adapter without liveness is fire-and-forget: the dispatcher relies on the session reading its inbox, and absence of liveness is a shape of a harness, not a failure.
 A fire-and-forget launch is started detached: the dispatcher starts the command and does not await it or judge its exit code — the inbox cursor is the whole proof, and no launch timeout applies to it (the short timeout and its verdict stay with black-box `cmd` entries).
-A detached launch reports only what is observable before the hand-off: the adapter pre-checks that its harness executable exists — its absence is an `adapter` wake failure of that role, named in the log — because enqueuing a transient unit whose process never starts reports success; after the hand-off the cursor verdict is the whole judge, and an `adapter` wake whose cursor did not move within the check window counts toward the streak exactly as a resume that never landed would.
+A detached launch reports only what is observable before the hand-off: the adapter pre-checks that its harness executable exists — its absence is an `adapter` wake failure of that role, named in the log — because enqueuing a transient unit whose process never starts reports success; after the hand-off the cursor verdict is the whole judge.
+The streak counts launch failures only: today a resume that started and then never read its inbox leaves the streak alone, and this change adds a new feed as new behavior — an `adapter` wake whose cursor did not move within the check window counts as an `adapter` failure of that role toward the streak.
 The bridge SHALL bundle an adapter for every harness it ships support for: `claude` (the session registry and transcripts of Claude Code) and `codex` (the sessions recorded by that CLI, resumed with `codex exec resume`).
 The bundled set is minimal and stays minimal: a launch a `cmd` entry can express is expressed by a `cmd` entry, and an adapter — bundled or third-party — earns its place only by the answers a `cmd` cannot give (liveness, resolution of the role's name, the adapter's own hint); a launch surface a person chooses (a tab manager, a remote shell) is that person's adapter, discovered exactly like any other — the bridge ships no surface preferences.
-The adapter resolves the role's name to the harness's own session by what that harness can match (for `codex`, the thread named after the role); a codex session is recorded in the directory it was started in and a resume sees it only from that directory, so a codex entry pins it in its `args` (e.g. `-C <dir>`) — a resume with no pinned directory is reported as no session of that name, not as a guess; when the adapter cannot match the name, the role is reported the way an unlisted role is — the "nobody to wake" direct message carrying the adapter's hint as the start command — and resuming whatever the harness recorded last would wake somebody else's session.
+The adapter resolves the role to the harness's own session only through what the bridge itself recorded, not through the harness's memory: the `codex` adapter keeps its own map of role to session under the bridge's state directory, written when it launches a session, and a resume resolves through that map alone — a session started outside the bridge has no entry in it and is no session of that name for the bridge.
+A codex session is recorded in the directory it was started in and a resume sees it only from that directory, so a codex entry pins it in its `args` (e.g. `-C <dir>`) — a resume with no pinned directory is reported as no session of that name, not as a guess.
+When the map holds no session for the role, the role is reported the way an unlisted role is — the "nobody to wake" direct message carrying the adapter's hint as the start command — and resuming whatever the harness recorded last would wake somebody else's session.
 Nudging a live session to its inbox is not owned here: that nudge is the bridge's support for the harness whose live sessions it can see, and a role of a fire-and-forget harness is treated as closed — its events wait for its own hooks or for the closed launch.
 Adapters are discovered in order: `$AIMOST_ADAPTERS_DIR`, then `~/.config/aimost/adapters/`, then the bundled ones; a third-party adapter needs no base class and no version pin.
 An adapter that fails to load or raises SHALL leave its role unwoken with a one-line reason in the dispatch log and MUST NOT stop the dispatcher or other roles; the failure counts toward the streak that "A streak of the same wake failure alerts the owner once" DMs the owner about.
@@ -30,9 +33,14 @@ Test: `tests/test_adapters.py` (CodexAdapter) — NEW
 Test: `tests/test_adapters.py` (FixtureAdapter) — NEW
 
 #### Scenario: no codex session behind the role's name
-- **WHEN** a `codex` role is closed and the harness has recorded no session under that name
+- **WHEN** a `codex` role is closed and the adapter's map of role to session holds no session for that name, whatever the harness itself recorded
 - **THEN** the role is not woken and the owner's "nobody to wake" DM carries the adapter's hint; the harness's most recent session is never resumed in its place
 Test: `tests/test_adapters.py` (CodexAdapter) — NEW
+
+#### Scenario: a detached launch that started but never read
+- **WHEN** an `adapter` wake launched cleanly and the inbox cursor stayed put within the check window, attempt after attempt
+- **THEN** each such wake is an `adapter` failure of that role toward the streak, while a NOT-read resume of a harness that reports liveness still leaves the streak alone
+Test: `tests/test_dispatch.py` (WakeAlert) — NEW
 
 ### Requirement: The wake registry belongs to the bridge and is written through its CLI
 
@@ -40,18 +48,42 @@ The entries the dispatcher may wake SHALL live in one registry owned by the brid
 The field is asked only of entries that can be resumed — those whose launch is an adapter reporting liveness; a `cmd` entry and an adapter with no liveness are woken by their very launch, so `relaunch` is never asked of them.
 An entry's `cmd` takes the launch from any `adapter` it also names.
 The role is the key — each role names its own adapter and its own launch arguments; the dispatcher holds no launch parameters of its own beyond the owner-wide session flags of the permissions requirement.
-The registry file SHALL carry a schema `version` at its top level (this requirement introduces version 1; a file written without it is version 1); a reader SHALL load only versions it knows, and a file of a newer version SHALL stay entirely unloaded with a visible reason ("the registry is version N, this bridge reads up to M — update the bridge") rather than being read ahead (a newer file is beyond `aimost migrate`, which converts the old line format and never downgrades — pointing at it would be the half-configuration this paragraph exists to prevent).
-The field set grows by addition within a version as behavior for a new field lands, and a reader encountering a field it does not know SHALL wake nothing for that entry and tell the owner why — silence over an unknown field is a half-configuration, not a compatibility; the dispatcher runs every few seconds, so such a telling is an ALERT line and one DM per entry until the file changes, not a per-pass message.
-A registry the bridge cannot read at all (a newer version, neither shape) is an owner-level failure, not a per-role one — there is no role or wake kind to hang the streak on: the dispatcher writes an ALERT line in the log and sends the owner one DM naming the file and the reason, repeated only after the file changes.
+The registry file SHALL carry a schema `version` at its top level (this requirement introduces version 1; a file written without it is version 1); a reader SHALL load only versions it knows, and a file of a newer version SHALL stay entirely unloaded with a visible reason ("the registry is version N, this bridge reads up to M — update the bridge") rather than being read ahead (a newer file is beyond `aimost wake migrate`, which converts the old line format and never downgrades — pointing at it would be the half-configuration this paragraph exists to prevent).
+The file layout is fixed here so the reader, the writer and the name-recovery scan below all speak one shape: entries are tables appended to a `[[entry]]` array of tables, and the schema `version` is a top-level key, never inside an entry — an entry that cannot be resumed (a `cmd`, an adapter with no liveness) simply carries no `relaunch` key:
+
+```toml
+version = 1
+
+[[entry]]
+name = "worker"
+adapter = "claude"
+relaunch = "on"
+
+[[entry]]
+name = "builder"
+adapter = "codex"
+args = ["-C", "/srv/builder"]
+
+[[entry]]
+name = "fetch"
+cmd = ["ssh", "host", "fetch-inbox"]
+```
+
+The field set grows by addition within a version as behavior for a new field lands, and a reader encountering a field it does not know SHALL wake nothing for that entry and tell the owner why — silence over an unknown field is a half-configuration, not a compatibility; the dispatcher runs every few seconds, so such a telling is not a per-pass message: the ALERT line appears at most once an hour for the role, and the DM goes once per entry until the file's content changes — changed is decided by the content hash of the file, not by its mtime, which a touching writer resets for no reason.
+A registry the bridge cannot read at all (a newer version, neither shape) is an owner-level failure, not a per-role one — there is no role or wake kind to hang the streak on: the dispatcher writes an ALERT line in the log and sends the owner one DM naming the file and the reason, through the connection's relay bot (there is no role here whose bot could speak), the ALERT and the DM returning only after the file's content changes — by hash, not by mtime.
 The name recovery the session-mode derivation performs on such a file is not reading ahead: it interprets no fields beyond recovering `name = "…"` values that pass `NAME_RE` from either shape's syntax, and where that yields nothing the role derives as unlisted — with the visible wake-off reason telling the owner the file is why.
-`aimost wake add|rm|show` SHALL be the only writer-facing interface, refusing a `name` outside `NAME_RE` (an entry that could never name an inbox is the silence this requirement bans), and SHALL be able to write every field the registry holds — the black-box `cmd` included (an entry shape the spec keeps and the only writer cannot create is a contradiction that would drive writers back to raw edits) and `relaunch` through `wake add --relaunch on|off|warn`, which the writer refuses for a `cmd` entry and for an adapter the writer can resolve without liveness — their launch is the wake itself, so the question does not reach them, and not listing the role is what honestly says "never woken"; writing atomically (a replace, never a truncate-and-fill — the dispatcher reads this file every pass) and serialized on a lock file beside it (two writers, e.g. `wake add` racing `setup --fix`, must not lose one another); the file it writes is TOML, and a file that is not TOML yet (the line format written before this requirement) SHALL be read as those lines and wake its roles as today until migrated — as today within the gate below: what the gate stops waking is named there.
-The two shapes are told apart before parsing: a file is the line shape only when every non-comment line matches `<name>`, `<name> --model <m>` or `<name> cmd …` with `name` passing `NAME_RE` — anything else (half-written TOML above all) is neither shape, wakes nobody, and names the path and number of the first offending line (a half-written TOML is the half-configuration this requirement exists to prevent).
+`aimost wake add|rm|show` SHALL be the only writer-facing interface, refusing a `name` outside `NAME_RE` (an entry that could never name an inbox is the silence this requirement bans), refusing an `--adapter` value the discovery order cannot resolve (a typo in the registry would wake that role nothing forever, and the writer knows now what the dispatcher would only learn as a streak of failures), and SHALL be able to write every field the registry holds — the black-box `cmd` included (an entry shape the spec keeps and the only writer cannot create is a contradiction that would drive writers back to raw edits) and `relaunch` through `wake add --relaunch on|off|warn`, which the writer refuses for a `cmd` entry and for an adapter the writer can resolve without liveness — their launch is the wake itself, so the question does not reach them, and not listing the role is what honestly says "never woken"; writing atomically (a replace, never a truncate-and-fill — the dispatcher reads this file every pass) and serialized on a lock file beside it (two writers, e.g. `wake add` racing `setup --fix`, must not lose one another); the file it writes is TOML, and a file that is not TOML yet (the line format written before this requirement) SHALL be read as those lines and wake its roles as today until migrated — as today within the gate below: what the gate stops waking is named there.
+The two shapes are told apart before parsing: a file is the line shape only when every non-comment line matches `<name>`, `<name> --model <m>` with `<m>` any token, or `<name> cmd` followed by at least one word, and `name` passes `NAME_RE` — the gate checks nothing else, because a model is validated where values are written and read (`wake add` refuses one failing `MODEL_RE`, `wake migrate` drops it as today), while a `cmd` line with no command behind it is not a launch at all (today its `sh -c ""` exits 0 and logs a wake of nothing as a success).
+Anything else (half-written TOML above all) is neither shape, wakes nobody, and names the path and number of the first offending line (a half-written TOML is the half-configuration this requirement exists to prevent).
 This tightening is deliberate and visible: today's parser swallowed any line and ignored stray tokens, so a file holding a line like `role --bg` or an inline comment behind the name stops waking every role until the named line is fixed — the safety against a torn TOML read as lines is worth more than the permissiveness.
 A file that is valid TOML is TOML even when it holds no entries.
-A write through the CLI against a legacy file SHALL migrate it in place first, behind the lag check of `aimost setup --check`: while the dispatch service runs code older than the bridge, the migration refuses and names `aimost setup --fix` — a migrated file under a lagging dispatcher is worse than the legacy file, whose TOML lines the old parser reads as garbage roles while the real roles lose their listing (the lagging unit is a normal state this spec already admits, so the migration must not leave it behind).
+A write through the CLI against a legacy file SHALL migrate it in place first, behind the lag check of `aimost setup --check`, and the check has one decidable reference: `install.unit_version` of the dispatch unit compared with this CLI's `__version__`.
+While that comparison says the dispatch unit runs older code, and equally when it cannot say anything at all (no unit file, launchd, a dispatcher started by hand), the migration refuses and names `aimost setup --fix` — fail closed, because a migrated file under a reader the writer cannot prove current is worse than the legacy file, whose TOML lines the old parser reads as garbage roles while the real roles lose their listing (the lagging unit is a normal state this spec already admits, so the migration must not leave it behind, and a reader of unknown version is the same risk wearing a different coat).
 Against a file of neither shape the write SHALL refuse, writing nothing and naming the offending line and the repair (fix that line, or retire the file and rebuild it with `aimost wake add` — the only sanctioned writer stays the only way in).
-`aimost migrate` SHALL convert the old line format (bare name, `--model`, legacy `cmd` words) idempotently — a valid current-version TOML is a no-op, a newer version refuses — or refuse the whole conversion writing nothing and naming the line it cannot represent (a line that cannot be expressed is one the shape gate never admitted either, so such a file already wakes nobody — the refusal names that line rather than promising a wake that has stopped; entries are never silently dropped); several lines of one role convert as one entry, merging as today's parser merges them — the first `cmd` wins, the first `--model` passing `MODEL_RE` wins, a bare listing keeps the role listed — and a `--model` value failing `MODEL_RE` migrates dropped the way today's parser drops it, where `wake add` refuses such a value the way it refuses a name outside `NAME_RE` (an unvalidated model would reach `--model` where today it never does, breaking the "wakes as before" promise for exactly such a line).
-A legacy `cmd` carries shell text today, so migrate writes it as the `sh -c` argv that runs the same command under the same wake environment (`AIMOST_WAKE_ROLE`, `AIMOST_WAKE_COUNT`, `AIMOST_WAKE_PROMPT`, which every black-box `cmd` launch keeps receiving).
+Against a valid TOML file of a newer `version` the writer SHALL refuse in that same form — write nothing, name the version and the repair (update the bridge): a writer that read such a file and wrote its own view back would silently downgrade it, dropping the fields of the version it was told not to read.
+`aimost wake migrate` SHALL convert the old line format (bare name, `--model`, legacy `cmd` words) idempotently — a valid current-version TOML is a no-op, a newer version refuses — or refuse the whole conversion writing nothing and naming the line it cannot represent (a line in an admitted shape is always representable, a failing model dropping as today — so the refusal can only name a line the shape gate never admitted, in a file that already wakes nobody; the refusal names that line rather than promising a wake that has stopped, and entries are never silently dropped); several lines of one role convert as one entry, merging as today's parser merges them — the first `cmd` wins, the first `--model` passing `MODEL_RE` wins, a bare listing keeps the role listed — and a `--model` value failing `MODEL_RE` migrates dropped the way today's parser drops it, where `wake add` refuses such a value the way it refuses a name outside `NAME_RE` (an unvalidated model would reach `--model` where today it never does, breaking the "wakes as before" promise for exactly such a line).
+The importer command `aimost migrate` (the `chat-*` histories) is not this converter and stays untouched by this change; a legacy wake file that importer brought into place migrates through the first write by the `wake` writer, as the writer paragraph above promises.
+A legacy `cmd` carries shell text today, so `wake migrate` writes it as the `sh -c` argv that runs the same command under the same wake environment (`AIMOST_WAKE_ROLE`, `AIMOST_WAKE_COUNT`, `AIMOST_WAKE_PROMPT`, which every black-box `cmd` launch keeps receiving).
 An entry naming neither `adapter` nor `cmd` SHALL wake through the bundled `claude` adapter — an entry written before this requirement wakes exactly as before.
 
 #### Scenario: the writer is foreign code
@@ -60,14 +92,29 @@ An entry naming neither `adapter` nor `cmd` SHALL wake through the bundled `clau
 Test: `tests/test_wake_registry.py` (CliWriter) — NEW
 
 #### Scenario: a value carries shell metacharacters
-- **WHEN** a model or name contains `; rm` or a quote
-- **THEN** it is passed as one argv element, unexecuted
+- **WHEN** an entry's `args` or `cmd` holds an element containing `; rm` or a quote (the fields carry no validator; a `name` or `model` with such text is refused by the writer instead)
+- **THEN** that element reaches the launch as one argv element, unexecuted
 Test: `tests/test_wake_registry.py` (ArgvSafety) — NEW
 
 #### Scenario: the registry is newer than the bridge
 - **WHEN** the file says `version = 2` and the bridge reads version 1
 - **THEN** no role is woken from it and the owner sees the version and the hint; a file with no version key reads as version 1
 Test: `tests/test_wake_registry.py` (Versioning) — NEW
+
+#### Scenario: the writer meets a newer registry
+- **WHEN** `wake add` runs against a valid TOML file that says `version = 2`
+- **THEN** the write refuses, nothing is written, and the message names the version and the repair (update the bridge) — no silent downgrade
+Test: `tests/test_wake_registry.py` (Versioning) — NEW
+
+#### Scenario: the writer refuses what could never wake
+- **WHEN** `wake add` is given a name outside `NAME_RE` or an `--adapter` the discovery order cannot resolve
+- **THEN** the write refuses naming the reason and writes nothing
+Test: `tests/test_wake_registry.py` (CliWriter) — NEW
+
+#### Scenario: two writers on one registry
+- **WHEN** `wake add` races another writer of the same file (e.g. `setup --fix`)
+- **THEN** both entries land: the writers serialize on the lock file beside the registry and each write is an atomic replace, so a reader never sees a half-written file and a writer never loses another
+Test: `tests/test_wake_registry.py` (CliWriter) — NEW
 
 #### Scenario: two roles of one harness launch differently
 - **WHEN** one role's entry carries `args = ["--permission-mode", "acceptEdits"]` and another's carries none
@@ -76,7 +123,7 @@ Test: `tests/test_wake_registry.py` (PerRoleArgs) — NEW
 
 #### Scenario: reviving a closed session is the owner's promise
 - **WHEN** `wake add <role> --relaunch off` registers a role for the `claude` adapter, another add registers a second role with no such flag, and a third names the bundled `codex` adapter with `--relaunch on`
-- **THEN** the first entry carries `relaunch = "off"` (named by `wake show`), the second carries no value and reads as `warn`, `migrate` stamps `relaunch = "on"` on everything it converts from the legacy lines (that is what the line's listing means today, and a migration stamps meaning, not a default), and the codex add refuses `--relaunch`: its launch is the wake itself
+- **THEN** the first entry carries `relaunch = "off"` (named by `wake show`), the second carries no value and reads as `warn`, `wake migrate` stamps `relaunch = "on"` on every entry it converts from the legacy lines except a `cmd` one — a converted `cmd` entry is never asked the question and gets no `relaunch` key (that is what the line's listing means today for entries that can be resumed, and a migration stamps meaning, not a default) — and the codex add refuses `--relaunch`: its launch is the wake itself
 Test: `tests/test_wake_registry.py` (CliWriter) — NEW
 
 #### Scenario: the old lines are not migrated yet
@@ -100,6 +147,7 @@ Test: `tests/test_hooks.py` (InboxHook: codex, ConfirmGuard: codex), `tests/test
 ### Requirement: Setup checks and fixes the first-run chain
 `aimost setup --check` SHALL verify the first-run chain of the bridge on this machine and print one line per failure, each naming the command that fixes it: the plugin installed and enabled in Claude Code and at its newest cache version; each running bridge service started from the same code the plugin cache points at; the role admitted in `SESSIONS` and listed in the wake registry; the role's session settings accepting inbound messages (`crossSessionInbound`).
 `--check` SHALL also name it when the registry is written in a shape the running dispatcher cannot read (a migrated file under lagging code — exactly the state the registry requirement refuses to create at write time, which a later unit or cache rollback recreates), with `aimost setup --fix` as the repair.
+The comparison has the registry requirement's reference — `install.unit_version` of the dispatch unit against `__version__` — and the shape the running dispatcher cannot read has a fixed floor: the first release whose dispatcher reads a TOML registry, named in the check code as the constant `TOML_REGISTRY_FIRST_RELEASE` (the release that ships this change), not re-derived at run time; where the unit's version is unknown (no unit, launchd, a hand-run dispatcher) `--check` says it cannot tell rather than guessing.
 `aimost setup --fix` SHALL perform the idempotent half — rewrite a lagging service unit to the current code line and restart it, and add a missing wake-registry entry through the same write as `aimost wake add` (the registry keeps exactly one writer) — and then print what it MUST NOT do for the person (writing Claude Code settings, the connection file, the bot token, server-side registration) as the exact commands to run.
 
 #### Scenario: the units lag behind the plugin
@@ -123,7 +171,7 @@ Test: `tests/test_setup.py` (a settings fixture)
 Test: `tests/test_setup.py`
 
 ### Requirement: Waking an idle or closed session
-The dispatcher SHALL wake a live idle session with an inter-session message "N in inbox — /inbox"; leave a busy one alone if its transcript changed recently, otherwise wake it as idle; resume a closed role listed in the wake registry with the launch its entry resolves to — the named adapter's command, the adapter `claude` when the entry names none, or the entry's own `cmd` when it carries one — and a closed role is launched only as its entry's `relaunch` allows: `on` resumes as just said; `off` never launches — the unread events wait in the inbox, a live session of the role is still nudged, the log names the leave-alone once an hour (today's rhythm of the `cli` mode note), and the "nobody to wake" telling is not spoken, the owner having chosen this silence; `warn` — what an absent value means — launches nothing and does not keep that silence quiet: the owner is told, with the same start hint and the same dedup as the "nobody to wake" DM, so a closed role teaches its owner the knob instead of leaving them to an evening of nothing.
+The dispatcher SHALL wake a live idle session with an inter-session message "N in inbox — /inbox"; leave a busy one alone if its transcript changed recently, otherwise wake it as idle; resume a closed role listed in the wake registry with the launch its entry resolves to — the named adapter's command, the adapter `claude` when the entry names none, or the entry's own `cmd` when it carries one — and a closed role is launched only as its entry's `relaunch` allows: `on` resumes as just said; `off` never launches — the unread events wait in the inbox, a live session of the role is still nudged, the log names the leave-alone once an hour (today's rhythm of the `cli` mode note), and the "nobody to wake" telling is not spoken, the owner having chosen this silence; `warn` — what an absent value means — launches nothing and does not keep that silence quiet: the owner is told with the same start hint as the "nobody to wake" DM, on its own stated rhythm — one direct message per batch of new events, never repeated by a timer (the unlisted role's note, not a listed role's timer repeat: a role whose relaunch stands at `warn` inherits the telling, not the 15-minute floor) — so a closed role teaches its owner the knob instead of leaving them to an evening of nothing.
 The default is a cost decision: a resume spends the role's model on every stray message, and automation that costs is the owner's explicit promise, never a gift of the system.
 The dispatcher MUST NOT wake a session that waits for a person (a permission prompt), and MUST NOT wake one session more often than once in 2 minutes.
 Which sessions are live — and which wait for a person — is what the registry and the adapters can tell: the permission-prompt guard holds where liveness can tell the two apart, and for a role nobody can report on (a fire-and-forget harness, a black-box `cmd`) the wake-rate throttle is the whole bound.
@@ -131,6 +179,11 @@ One harness being silent does not gate the rest, and an unanswered query is not 
 "Left alone" speaks of the closed launch only: the live-session paths (the message nudge, the busy check) read that same liveness answer and, without it, simply have no live list to act on — they behave as today.
 Roles of a harness that cannot report liveness ever are the ones treated closed and bound by the throttle.
 A launch of a harness without liveness is once per event batch — it is not repeated by timer while the inbox stays unread (the 15-minute floor presumes a harness that can say it ended).
+
+#### Scenario: one harness goes silent, the rest are woken
+- **WHEN** the live-session query of one harness does not answer this pass while a `cmd` entry and a fire-and-forget adapter's role both have unread events
+- **THEN** that harness's roles wait for the next pass — never resumed blind — while the `cmd` and fire-and-forget wakes go on running; the pass does not abort
+Test: `tests/test_dispatch.py` (Wake) — NEW
 
 #### Scenario: a session ended with unread events
 - **WHEN** a session of a harness that can report its end has ended, its inbox has unread events, nothing new arrives (a fire-and-forget role is covered by the once-per-batch rule above, not by this floor)
@@ -145,7 +198,7 @@ Test: `tests/test_dispatch.py` (Wake: busy), `tests/test_turn_origin.py` (TurnEn
 #### Scenario: a closed role that refused its relaunch
 - **WHEN** unread events arrive for a listed role whose session has ended, one entry setting `relaunch = "off"`, another leaving the value absent
 - **THEN** neither is launched: the `off` role waits in silence (a log line at most once an hour, no DM), the absent one earns the "nobody to wake" DM with the start hint; the same role, live and idle, is nudged by message exactly as any other
-Test: `tests/test_dispatch.py` (Wake)
+Test: `tests/test_dispatch.py` (Wake) — NEW
 
 ### Requirement: A resumed session is the same session, with the owner's permissions
 The dispatcher SHALL hand the owner's session flags (`AIMOST_WAKE_ARGS`, empty by default) to the adapter that builds a closed launch: they are flags for the harness they were written for, so an adapter of a claude-family harness passes them through verbatim, while the bundled `codex` adapter applies none of them and logs the drop once — a foreign flag would kill a fire-and-forget launch whose exit nobody ever sees, the quietest silence this change knows.
@@ -225,4 +278,4 @@ Test: `tests/test_dispatch.py` (Wake)
 #### Scenario: the receiver holds the wake for review
 - **WHEN** a message wake went to a session whose Claude Code settings hold inbound inter-session messages for a person
 - **THEN** the "did not land" line names `crossSessionInbound` and how to clear it; resume, adapter and command wakes keep the bare line (there is no inbound message to hold there); no retry
-Test: `tests/test_dispatch.py` (Wake)
+Test: `tests/test_dispatch.py` (Wake) — NEW
