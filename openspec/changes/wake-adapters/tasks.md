@@ -44,7 +44,7 @@ Verify: `AIMOST_IT=0 python3 -m unittest tests.test_adapters tests.test_dispatch
 
 - a fixture adapter loaded from `AIMOST_ADAPTERS_DIR` wakes without core changes.
 - a broken adapter unwakes only its role.
-- an unresolved codex role unwakes with the hint and resumes nothing: the adapter resumes only a session in its own map, never one started outside the bridge.
+- an unresolved codex role unwakes with the hint and resumes nothing: the adapter resumes only a session in its own map — a session that never spoke to the bridge and was never resumed stays absent from it.
 - a missing codex binary unwakes with a streak-visible `adapter` failure.
 - a fire-and-forget `adapter` wake whose cursor never moves feeds the streak; a liveness harness's NOT-read resume never does.
 - a codex role resolves through the map to the session its hook named: a session that first spoke to the bridge through its hook resumes; a silent one (never hooked, never resumed) reports no session of that name.
