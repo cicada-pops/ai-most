@@ -10,3 +10,7 @@ One dated line per idea. An idea becomes a change only through its own proposal;
   this line 02.12 — it became the `bot-prefix-claim` change).
 - 2026-12-02 — a personal-access-token surface to drive `/bot add` from a plugin (ordering from a CLI as the person
   themselves) — set aside while the chat command needs no credential at all; revisit only on a shown need.
+- 2026-12-03 — per-adapter owner settings (`~/.config/aimost/adapters.toml`, sections keyed by the adapter `NAME`,
+  read by the adapters themselves — never by the dispatcher): defaults live in the module, a documented example
+  section is the rendered defaults kept honest by a test; the first tenant is `[claude] bin`, retiring the
+  `AIMOST_CLAUDE_BIN` env bag — the file arrives with that first setting, not before.
