@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -109,7 +110,7 @@ def dry_run(link, old: str, new: str) -> Tuple[str, List[dict], str]:
     reading with the admin token when this machine has one, else with a bot's — which lists no bots, so the pairs are
     this machine's roles and the edge reads the batch at the press."""
     conn, login = link.c, link.ctx.owner_login
-    tok = botadmin.admin_token(conn)
+    tok = botadmin.admin_token_file(conn)      # the unit's way: its environment carries no AIMOST_ADMIN_TOKEN (``launch``)
     role = _poster_role(link, [])
 
     def api(method: str, path: str, body: object = None):
@@ -210,7 +211,10 @@ def tick(link, now: Optional[float] = None) -> None:
 
 # ── the press ────────────────────────────────────────────────────────────────────────────────────────────────────────
 def unit_name(conn_name: str, old: str) -> str:
-    return f"aimost-prefix-rename-{conn_name}-{old}"
+    """One unit per old prefix on this machine — the batch record is machine-wide too, so a second connection of the same
+    owner cannot start a parallel run (systemd refuses the same unit name). Only unit-safe characters: the prefix is a
+    login, but a name is never trusted to be."""
+    return "aimost-prefix-rename-" + re.sub(r"[^A-Za-z0-9_.-]", "_", old)[:64]
 
 
 def rename_command(conn_name: str, old: str, new: str, owner_id: str = "") -> List[str]:

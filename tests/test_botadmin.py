@@ -1125,6 +1125,20 @@ class RenameAll(RenameBase):
             self.assertEqual(self.cli_all("--owner-id", bad), 2, bad)
         self.assertEqual((self.chat.writes, self.tree()), ([], before))
 
+    def test_two_runs_of_one_prefix_never_patch_in_parallel(self):
+        with botadmin._batch_lock("ep"):                        # a run of the same prefix under way (another connection)
+            before = self.tree()
+            with self.assertRaises(botadmin.Refused) as e:
+                self.all(apply=True)
+            self.assertEqual(e.exception.code, 1)
+            self.assertIn("under way", str(e.exception))
+            self.assertEqual(self.chat.writes, [], "nothing patched")
+            self.assertEqual(self.tree().keys() - before.keys(), set(), "the running one's lock file is not removed")
+            self.assertTrue(botadmin._batch_path("ep").with_suffix(".lock").exists())
+        self.assertFalse(botadmin._batch_path("ep").with_suffix(".lock").exists(), "released")
+        self.all(apply=True)
+        self.assertEqual(self.chat.login_of("b-r"), "pn-review")
+
     def test_a_stale_owner_never_lets_the_batch_move_another_persons_bots(self):
         self.conn["OWNER"] = "ghost"                            # OWNER answers nobody; the admin token is not bob's
         before = self.logins()

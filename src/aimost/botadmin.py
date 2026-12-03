@@ -49,6 +49,11 @@ class Refused(Exception):
 def admin_token(conn: Connection) -> Optional[str]:
     if os.environ.get("AIMOST_ADMIN_TOKEN"):
         return os.environ["AIMOST_ADMIN_TOKEN"]
+    return admin_token_file(conn)
+
+
+def admin_token_file(conn: Connection) -> Optional[str]:
+    """The admin token the config directory holds — what a process started with only the config's environment has."""
     try:
         return (paths.config_dir() / "admin" / conn["NAME"]).read_text().strip() or None
     except OSError:
@@ -1005,6 +1010,32 @@ def _login_answers(conn: Connection, token: str, login: str) -> bool:
         raise
 
 
+@contextlib.contextmanager
+def _batch_lock(old: str):
+    """The batch's write half runs under one lock per old prefix on this machine; a second run is refused, not queued."""
+    p = _batch_path(old).with_suffix(".lock")
+    paths.private_dir(p.parent)
+    fd = os.open(p, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        raise Refused(1, f"another run of the prefix rename `{old}` is under way on this machine — wait for it, "
+                         "then run the same command again if it is not finished")
+    try:
+        yield
+    finally:
+        try:
+            p.unlink()
+        except OSError:
+            pass
+        os.close(fd)
+        try:
+            p.parent.rmdir()
+        except OSError:
+            pass
+
+
 def _batch_owner(conn: Connection, api: Optional[Api], new: str) -> Tuple[str, str, bool]:
     """``(login, id, login changed)`` of the person whose bots move: ``OWNER`` of the connection while it answers on the
     server, else the person ``new`` names (the login changed). Without a token to read with: ``OWNER``, no id."""
@@ -1326,27 +1357,28 @@ def rename_all(conn: Connection, api: Optional[Api], old: str, new: str, apply: 
         out.append("run it with --apply")
         return "\n".join(out)
 
-    heads: List[str] = []
-    if pending:
-        if not rec:
-            _write_batch_record(conn, old, new, owner, oid, gone, pairs)         # before the first write
-        for i, p in enumerate(pending):
-            body = {"username": p["new"]}
-            if p.get("display") == p["old"]:
-                body["display_name"] = p["new"]
-            try:
-                api("PUT", f"/bots/{p['id']}", body)
-            except HTTPError:
-                pass      # a 400 can have written (the server lower-cases): only the read-back decides
-            if (api("GET", f"/users/{p['id']}") or {}).get("username") != p["new"] or _get(api, f"/users/username/{p['old']}"):
-                if not rec and i == 0:
-                    _drop_batch_record(old)
-                raise Refused(3, f"the chat did not rename @{p['old']} to @{p['new']} (read back: not done) — "
-                                 f"{i + len(earlier)} of {len(pairs)} done; the batch record stays — run the same command "
-                                 "again for the rest")
-            heads.append(f"@{p['old']} → @{p['new']}{_mark(p)}: renamed, same id")
-    heads = [f"@{p['old']} → @{p['new']}{_mark(p)}: renamed earlier (same id)" for p in earlier] + heads
-    return _batch_finish(conn, old, new, pairs, gone, f"prefix {old} → {new}: {len(pairs)} bot(s) of @{owner}", heads)
+    with _batch_lock(old):          # two runs of one prefix (two connections of one owner) never patch in parallel
+        heads: List[str] = []
+        if pending:
+            if not rec:
+                _write_batch_record(conn, old, new, owner, oid, gone, pairs)         # before the first write
+            for i, p in enumerate(pending):
+                body = {"username": p["new"]}
+                if p.get("display") == p["old"]:
+                    body["display_name"] = p["new"]
+                try:
+                    api("PUT", f"/bots/{p['id']}", body)
+                except HTTPError:
+                    pass      # a 400 can have written (the server lower-cases): only the read-back decides
+                if (api("GET", f"/users/{p['id']}") or {}).get("username") != p["new"] or _get(api, f"/users/username/{p['old']}"):
+                    if not rec and i == 0:
+                        _drop_batch_record(old)
+                    raise Refused(3, f"the chat did not rename @{p['old']} to @{p['new']} (read back: not done) — "
+                                     f"{i + len(earlier)} of {len(pairs)} done; the batch record stays — run the same command "
+                                     "again for the rest")
+                heads.append(f"@{p['old']} → @{p['new']}{_mark(p)}: renamed, same id")
+        heads = [f"@{p['old']} → @{p['new']}{_mark(p)}: renamed earlier (same id)" for p in earlier] + heads
+        return _batch_finish(conn, old, new, pairs, gone, f"prefix {old} → {new}: {len(pairs)} bot(s) of @{owner}", heads)
 
 
 def _batch_finish(conn: Connection, old: str, new: str, pairs: List[dict], gone: bool, head: str, heads: List[str],

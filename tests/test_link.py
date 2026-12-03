@@ -691,6 +691,19 @@ class PrefixSuggestBotToken(PrefixWorld):
         self.assertNotIn("@tool", card["message"], "a shared bot is not in it")
         self.assertIn("listed by the edge", card["message"])
 
+    def test_the_card_is_computed_the_way_the_unit_runs(self):
+        """The unit keeps no AIMOST_ADMIN_TOKEN (``launch`` drops secrets): a token only in the bridge's environment does
+        not make the card read the batch with it — the unit would take the edge path."""
+        with mock.patch.dict(os.environ, {"AIMOST_ADMIN_TOKEN": "tok-root"}):
+            x = self.link()
+            prefixsuggest.tick(x)
+        (card,) = self.cards()
+        self.assertIn("listed by the edge", card["message"])
+
+    def test_one_unit_per_old_prefix_and_only_unit_safe_characters(self):
+        self.assertEqual(prefixsuggest.unit_name("one", "ann"), prefixsuggest.unit_name("two", "ann"))
+        self.assertEqual(prefixsuggest.unit_name("a b/c", "x y;z"), "aimost-prefix-rename-x_y_z")
+
     def test_without_a_memory_and_an_admin_token_the_bridge_stops(self):
         (self.tmp / "state" / "link" / "t.owner.json").unlink()
         with self.assertRaises(SystemExit) as e:
