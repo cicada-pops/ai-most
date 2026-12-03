@@ -6,6 +6,8 @@ edge is up, every answer to the person is posted by code."""
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import re
@@ -24,7 +26,9 @@ from aimost_admin import executor, request
 
 @requires_mattermost
 @unittest.skipUnless(IT.get("AIMOST_IT_ADMIN_BOT_TOKEN"), "old it.env — re-run tests/integration/up.sh")
-class AdminChain(IsolatedTest):
+class Chain(IsolatedTest):
+    """The connection, the log channel and the press as a person makes them — the base of the chain tests."""
+
     def setUp(self):
         super().setUp()
         cfg = self.tmp / "config"
@@ -64,6 +68,8 @@ class AdminChain(IsolatedTest):
         mattermost.api(self.conn, "POST", f"/posts/{post['id']}/actions/{aid}", {},
                        token=IT["AIMOST_IT_TOKEN_OWNER"])
 
+
+class AdminChain(Chain):
     def test_wait_end_to_end(self):
         role = "probe" + secrets.token_hex(3)
         bot = f"owner-{role}"
@@ -305,6 +311,131 @@ class PrefixRaceChat(BotAddChat):
                     self.press_and_wait(self.confirm_for(fresh[0]))
             except Exception:
                 pass
+
+
+class RenameChain(Chain):
+    """A rename ordered through the edge of the stand, pressed as the person in the UI, read back from the server: the
+    bots are the owner's (`owner`, a system admin, makes them over REST), each with a token of its own, a channel
+    membership and a preference; the stand's edge runs this checkout's src."""
+
+    def setUp(self):
+        super().setUp()
+        self.sfx = secrets.token_hex(3)
+        self.team, self.ch = IT["AIMOST_IT_TEAM_ID"], IT["AIMOST_IT_CHANNEL_AGENTS"]
+        self.made, self.toks = [], []
+        self.addCleanup(self.retire)
+
+    def as_owner(self, method, path, body=None):
+        return mattermost.api(self.conn, method, path, body, token=IT["AIMOST_IT_TOKEN_OWNER"])
+
+    def bot(self, login, disabled=False):
+        """A bot of the owner with a live token, joined to the channel, a preference written with its own token."""
+        b = self.as_owner("POST", "/bots", {"username": login, "display_name": login, "description": "it " + login})
+        uid = b["user_id"]
+        self.made.append(uid)
+        self.as_owner("POST", f"/teams/{self.team}/members", {"team_id": self.team, "user_id": uid})
+        self.as_owner("POST", f"/channels/{self.ch}/members", {"user_id": uid})
+        tok = self.as_owner("POST", f"/users/{uid}/tokens", {"description": "it"})["token"]
+        mattermost.api(self.conn, "PUT", f"/users/{uid}/preferences", [{"user_id": uid, "category": "aimost", "name": "hb",
+                                                                         "value": "alive"}], token=tok)
+        if disabled:
+            self.as_owner("POST", f"/bots/{uid}/disable")
+        return {"id": uid, "tok": tok, "old": login}
+
+    def retire(self):
+        for uid in self.made:
+            try:
+                self.as_owner("POST", f"/bots/{uid}/disable")
+            except mattermost.HTTPError:
+                pass
+
+    def answers(self, b):
+        """What the bot's own token says it is now."""
+        return mattermost.api(self.conn, "GET", "/users/me", token=b["tok"])
+
+    def pressed(self, who, timeout=25):
+        card = self.confirm_post(who)
+        self.press(card)
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            msg = self.as_owner("GET", f"/posts/{card['id']}")["message"]
+            if "✅ done" in msg or "❌" in msg:
+                return msg
+            time.sleep(0.3)
+        raise AssertionError("the card never reported")
+
+    def whole(self, b, new):
+        """The rename kept everything the bot had: the same id on the new login, the token, the membership, the
+        preference, the owner, the description."""
+        u = self.as_owner("GET", f"/users/{b['id']}")
+        self.assertEqual(u["username"], new)
+        self.assertEqual(self.as_owner("GET", f"/bots/{b['id']}?include_deleted=true")["description"], "it " + b["old"])
+        self.assertEqual(self.as_owner("GET", f"/channels/{self.ch}/members/{b['id']}")["user_id"], b["id"], "membership kept")
+        self.assertEqual(mattermost.api(self.conn, "GET", f"/users/{b['id']}/preferences/aimost/name/hb", token=b["tok"])["value"],
+                         "alive", "the preference stays")
+        with self.assertRaises(mattermost.HTTPError) as e:
+            self.as_owner("GET", f"/users/username/{b['old']}")
+        self.assertEqual(e.exception.code, 404, "the old login is free at once")
+
+
+class BotRename(RenameChain):
+    def test_rename_on_a_real_server(self):
+        a = self.bot(f"owner-a{self.sfx}")
+        new = f"owner-b{self.sfx}"
+        self.assertEqual(self.answers(a)["username"], a["old"])
+        mention = self.as_owner("POST", "/posts", {"channel_id": self.ch, "message": f"hello @{a['old']} please"})
+        out = {}
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            out["rc"] = cli_bot.main(["rename", f"a{self.sfx}", f"b{self.sfx}", "--apply", "--via", "itworld"])
+        out["print"] = buf.getvalue()
+        self.assertEqual(out["rc"], 0, out["print"])
+        msg = self.pressed(a["old"])
+        self.assertIn("✅ done 1 of 1", msg)
+        me = self.answers(a)
+        self.assertEqual((me["id"], me["username"]), (a["id"], new), "the old token answers the new login")
+        self.whole(a, new)
+        self.assertEqual(self.as_owner("GET", f"/posts/{mention['id']}")["message"], f"hello @{a['old']} please",
+                         "the old mention keeps its text")
+        self.assertEqual(self.as_owner("GET", f"/bots/{a['id']}")["display_name"], new, "the display name followed")
+        self.assertEqual(self.as_owner("GET", f"/users/username/{new}")["id"], a["id"])
+
+        # a taken target is refused by the dry run and nothing moves; the same pair again is a refusal, not a patch
+        b2 = self.bot(f"owner-c{self.sfx}")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            cli_bot.main(["rename", f"c{self.sfx}", f"b{self.sfx}", "--apply", "--via", "itworld"])
+        self.assertIn("refused — the name @" + new + " is taken", buf.getvalue())
+        self.assertEqual(self.as_owner("GET", f"/users/{b2['id']}")["username"], b2["old"])
+
+
+class BotPrefixRename(RenameChain):
+    def test_batch_on_a_real_server(self):
+        old = f"zz{self.sfx}"
+        rev, dep = self.bot(f"{old}-rev{self.sfx}"), self.bot(f"{old}-dep{self.sfx}")   # the targets stay taken for good: unique
+        off = self.bot(f"{old}-off{self.sfx}", disabled=True)
+        # another owner's bot under the same words stays where it is
+        other = self.as_owner("POST", "/bots", {"username": f"{old}-x", "display_name": "x"})
+        self.made.append(other["user_id"])
+        self.as_owner("POST", f"/bots/{other['user_id']}/assign/{IT['AIMOST_IT_USER_ID_COLLEAGUE']}")
+        out = {}
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            out["rc"] = cli_bot.main(["rename", "--all", old, "owner", "--apply", "--via", "itworld"])
+        self.assertEqual(out["rc"], 0, buf.getvalue())
+        msg = self.pressed(f"{old}-rev{self.sfx}")
+        self.assertIn("✅ done 3 of 3", msg)
+        for b, role in ((rev, "rev"), (dep, "dep")):
+            new = f"owner-{role}{self.sfx}"
+            self.assertEqual(self.answers(b)["username"], new, "the token answers the new login")
+            self.assertEqual(self.answers(b)["id"], b["id"])
+            self.whole(b, new)
+        off_user = self.as_owner("GET", f"/users/{off['id']}")
+        self.assertEqual(off_user["username"], f"owner-off{self.sfx}", "the disabled bot is renamed")
+        self.assertGreater(off_user["delete_at"], 0, "and left disabled")
+        self.assertEqual(self.as_owner("GET", f"/channels/{self.ch}/members/{off['id']}")["user_id"], off["id"])
+        self.assertEqual(self.as_owner("GET", f"/users/{other['user_id']}")["username"], f"{old}-x", "a foreign bot stays")
 
 
 @requires_mattermost

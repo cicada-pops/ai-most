@@ -158,6 +158,46 @@ class Real(IsolatedTest):
         return self.aimost("bot", "rm", *args, "--via", "it",
                            env={"AIMOST_ADMIN_TOKEN": IT["AIMOST_IT_TOKEN_OWNER"], "AIMOST_NO_RESTART": "1"})
 
+    def rename(self, *args):
+        return self.aimost("bot", "rename", *args, "--via", "it",
+                           env={"AIMOST_ADMIN_TOKEN": IT["AIMOST_IT_TOKEN_OWNER"], "AIMOST_NO_RESTART": "1"})
+
+    def test_rename_with_an_admin_token(self):
+        old, new = f"{self.pre}-scout", f"{self.pre}-finder"
+        self.made += [old, new]
+        r = self.add("scout", "--desc", "finds things", "--channel", "agents")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        bots = self.tmp / "config" / "bots" / "it"
+        tok = (bots / "scout").read_text().strip()
+        uid = self.owner("GET", f"/users/username/{old}")["id"]
+
+        r = self.rename("scout", "finder")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("plan", (r.stdout + r.stderr).lower(), "without --apply it is a plan")
+        self.assertEqual(self.owner("GET", f"/users/{uid}")["username"], old, "a plan writes nothing")
+
+        r = self.rename("scout", "finder", "--apply")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn(tok, r.stdout + r.stderr)
+        me = mm.api(self.conn, "GET", "/users/me", token=tok)
+        self.assertEqual((me["id"], me["username"]), (uid, new), "the token answers the new login")
+        self.assertEqual(self.owner("GET", f"/bots/{uid}")["description"], "finds things")
+        self.owner("GET", f"/channels/{IT['AIMOST_IT_CHANNEL_AGENTS']}/members/{uid}")
+        with self.assertRaises(mm.HTTPError) as e:
+            self.owner("GET", f"/users/username/{old}")
+        self.assertEqual(e.exception.code, 404)
+        self.assertFalse((bots / "scout").exists(), "the token file moved with the role")
+        self.assertEqual((bots / "finder").read_text().strip(), tok)
+        self.assertEqual(stat.S_IMODE((bots / "finder").stat().st_mode), 0o600)
+        sessions = self.env_file.read_text().split("SESSIONS=")[1].split("\n")[0].split(",")
+        self.assertIn("finder", sessions)
+        self.assertNotIn("scout", sessions)
+
+        r = self.rename("scout", "finder", "--apply")
+        self.assertEqual(r.returncode, 0, "a rerun is a no-op that says so: " + r.stderr)
+        self.assertIn("already, same id", r.stdout)
+        self.assertEqual(self.owner("GET", f"/users/{uid}")["username"], new)
+
     def test_retire_with_an_admin_token(self):
         name = f"{self.pre}-gone"
         r = self.add("gone", "--desc", "leaves")

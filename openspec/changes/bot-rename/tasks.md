@@ -74,7 +74,7 @@ Verify: `AIMOST_IT=0 python3 -m unittest tests.test_commands tests.test_agents t
 
 ## 7. Over the disposable Mattermost, and the spec gates
 
-- [ ] `tests/test_admin_it.py` (BotRename.test_rename_on_a_real_server, BotPrefixRename.test_batch_on_a_real_server, with a disabled bot in the batch) and `tests/test_botadmin.py` (Real) for the admin-token rename.
-- [ ] Spec gates green after the delta is applied.
+- [x] `tests/test_admin_it.py` (BotRename.test_rename_on_a_real_server, BotPrefixRename.test_batch_on_a_real_server, with a disabled bot in the batch) and `tests/test_botadmin.py` (Real) for the admin-token rename.
+- [x] Spec gates green after the delta is applied.
 
 Verify: `AIMOST_IT=1 python3 -m unittest tests.test_admin_it tests.test_botadmin -v` and `AIMOST_IT=0 python3 -m unittest tests.test_glossary tests.test_openspec_shape tests.test_prose_lines -v` — the check must catch: a token that does not answer the new login after a real rename or a real batch, a disabled bot not renamed or enabled by a real batch, a membership lost, and a requirement without its `Test:` line.
