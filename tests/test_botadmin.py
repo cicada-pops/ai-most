@@ -6,11 +6,12 @@ import io
 import os
 import stat
 import uuid
+from unittest import mock
 
 from helpers import IsolatedTest
 from itenv import IT, requires_mattermost
 
-from aimost import botadmin
+from aimost import botadmin, cli_bot, dispatch, services
 from aimost import mattermost as mm
 
 
@@ -277,3 +278,219 @@ class Rm(IsolatedTest):
         self.assertFalse(botadmin.unadmit_session(p, "b"))
         self.assertTrue(botadmin.unadmit_session(p, "a"))
         self.assertEqual(p.read_text(), "SESSIONS=\n")
+
+
+class FakeChat:
+    """Just what a rename reads and writes: users by login, bots by id, a log of the writes."""
+
+    def __init__(self):
+        self.users = {"ann": {"id": "u-ann", "is_bot": False}, "ann-ext-ai": {"id": "b-1", "is_bot": True}}
+        self.bots = {"b-1": {"owner_id": "u-ann", "display_name": "ann-ext-ai", "description": "ext-ai does things",
+                             "delete_at": 0}}
+        self.me_id = "u-admin"
+        self.writes = []
+
+    def __call__(self, method, path, body=None):
+        if method != "GET":
+            self.writes.append((method, path, body))
+        if method == "GET" and path.startswith("/users/username/"):
+            u = self.users.get(path.rsplit("/", 1)[1])
+            if not u:
+                raise mm.HTTPError(path, 404, "nf", {}, io.BytesIO(b"{}"))
+            return dict(u, username=path.rsplit("/", 1)[1])
+        if method == "GET" and path == "/users/me":
+            return {"id": self.me_id}
+        if method == "GET" and path.startswith("/users/"):
+            uid = path.rsplit("/", 1)[1]
+            return {"id": uid, "username": next(k for k, v in self.users.items() if v["id"] == uid)}
+        if method == "GET" and path.startswith("/bots/"):
+            uid = path.split("/")[2].split("?")[0]
+            return dict(self.bots[uid], user_id=uid)
+        if method == "PUT" and path.startswith("/bots/"):
+            uid = path.split("/")[2]
+            old = next(k for k, v in self.users.items() if v["id"] == uid)
+            self.users[body["username"]] = self.users.pop(old)
+            if "display_name" in body:
+                self.bots[uid]["display_name"] = body["display_name"]
+            return self.bots[uid]
+        raise AssertionError((method, path))
+
+
+class Rename(IsolatedTest):
+    """``aimost bot rename`` on a fake chat (status spec: "The owner renames a role's bot in place")."""
+
+    def setUp(self):
+        super().setUp()
+        os.environ["AIMOST_NO_RESTART"] = "1"
+        self.addCleanup(os.environ.pop, "AIMOST_NO_RESTART", None)
+        self.conn = {"NAME": "probe", "OWNER": "ann", "TEAM": "t"}
+        cfg = self.tmp / "config" / "connections"
+        cfg.mkdir(parents=True)
+        self.env_file = cfg / "probe.env"
+        self.env_file.write_text("URL=u\nTEAM=t\nOWNER=ann\nSESSIONS=x,ext-ai,review\n")
+        botadmin.write_secret(botadmin.token_path(self.conn, "ext-ai"), "secret-token")
+        ib = self.tmp / "state" / "inbox"
+        ib.mkdir(parents=True)
+        (ib / "ext-ai.jsonl").write_text('{"n":1}\n')
+        (ib / "review.jsonl").write_text('{"n":2}\n')
+        self.chat = FakeChat()
+        self.agents = []
+        for p in (mock.patch.object(dispatch, "agents_list", lambda: self.agents),
+                  mock.patch.object(services, "served", lambda: {}),
+                  mock.patch.object(botadmin, "_me", self._me)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.me_ok = True
+
+    def _me(self, conn, token):
+        if isinstance(self.me_ok, Exception):
+            raise self.me_ok
+        return "ann-ai-delegate" if "ann-ai-delegate" in self.chat.users else "ann-ext-ai"
+
+    def tree(self):
+        return {str(p): p.read_bytes() for p in sorted((self.tmp).rglob("*")) if p.is_file()}
+
+    def rename(self, old="ext-ai", new="ai-delegate", **kw):
+        return botadmin.rename(self.conn, kw.pop("api", self.chat), old, new, **kw)
+
+    def refused(self, code, **kw):
+        before, writes = self.tree(), list(self.chat.writes)
+        with self.assertRaises(botadmin.Refused) as e:
+            self.rename(apply=True, **kw)
+        self.assertEqual(e.exception.code, code, str(e.exception))
+        self.assertEqual(self.tree(), before, "nothing written on disk")
+        self.assertEqual(self.chat.writes, writes, "nothing written on the server")
+        return str(e.exception)
+
+    def test_plan_writes_nothing(self):
+        (self.tmp / "state" / "asks").mkdir()
+        (self.tmp / "state" / "asks" / "ext-ai.jsonl").write_text('{"q": "q1", "state": "open"}\n')
+        (self.tmp / "config" / "services").write_text("ext-ai systemd ext-ai.service\n")
+        before = self.tree()
+        out = self.rename()
+        self.assertEqual(self.tree(), before)
+        self.assertEqual(self.chat.writes, [])
+        self.assertIn("@ann-ext-ai → @ann-ai-delegate", out)
+        self.assertIn("token file: will move", out)
+        self.assertIn("mark .chat: not there", out)
+        self.assertIn("open questions: 1", out)
+        self.assertIn("settle them first", out)
+        self.assertIn("/rename ai-delegate", out)
+        self.assertIn("services:1:", out, "the services line is named")
+        self.assertIn("aimost agents publish", out)
+
+    def test_plan_through_the_cli_sends_nothing(self):
+        before = self.tree()
+        with mock.patch.object(cli_bot.mattermost, "api") as api, \
+                mock.patch.dict(os.environ, {"AIMOST_ADMIN_TOKEN": "adm"}):
+            api.side_effect = lambda conn, m, p, b=None, token=None: self.chat(m, p, b)
+            self.assertEqual(cli_bot.main(["rename", "ext-ai", "ai-delegate", "--via", "probe"]), 0)
+        self.assertEqual((self.chat.writes, self.tree()), ([], before))
+
+    def test_with_admin_token(self):
+        out = self.rename(apply=True)
+        self.assertEqual(self.chat.users["ann-ai-delegate"]["id"], "b-1", "the same id")
+        self.assertNotIn("ann-ext-ai", self.chat.users)
+        self.assertEqual(self.chat.writes, [("PUT", "/bots/b-1", {"username": "ann-ai-delegate",
+                                                                   "display_name": "ann-ai-delegate"})],
+                         "no description in the patch")
+        self.assertFalse(botadmin.token_path(self.conn, "ext-ai").exists())
+        self.assertEqual(botadmin.token_path(self.conn, "ai-delegate").read_text(), "secret-token")
+        self.assertIn("SESSIONS=x,ai-delegate,review", self.env_file.read_text())
+        self.assertIn("checked: the role's token answers @ann-ai-delegate", out)
+        self.assertIn("residue:", out)
+        self.assertEqual((self.tmp / "state" / "inbox" / "review.jsonl").read_text(), '{"n":2}\n')
+
+    def test_chosen_display_name_stays(self):
+        self.chat.bots["b-1"]["display_name"] = "The Delegate"
+        self.rename(apply=True)
+        self.assertEqual(self.chat.writes[0][2], {"username": "ann-ai-delegate"})
+
+    def test_patch_without_effect_is_not_done(self):
+        self.chat.__class__ = type("Dead", (FakeChat,), {"__call__": lambda s, m, p, b=None:
+                                   {} if m == "PUT" else FakeChat.__call__(s, m, p, b)})
+        before = self.tree()
+        with self.assertRaises(botadmin.Refused) as e:
+            self.rename(apply=True)
+        self.assertEqual(e.exception.code, 3)
+        self.assertEqual(self.tree(), before, "nothing local moved after a patch that did not take")
+
+    def test_local_waits_for_the_server(self):
+        before = self.tree()
+        with self.assertRaises(botadmin.Refused) as e:
+            self.rename(api=None, apply=True, local=True)          # the token still answers the old login
+        self.assertEqual(e.exception.code, 3)
+        self.assertIn("still answers @ann-ext-ai", str(e.exception))
+        self.me_ok = OSError("down")
+        with self.assertRaises(botadmin.Refused) as e:
+            self.rename(api=None, apply=True, local=True)
+        self.assertEqual(e.exception.code, 3)
+        self.assertEqual(self.tree(), before, "the local state never runs ahead of the server")
+        self.me_ok = True
+        self.chat.users["ann-ai-delegate"] = self.chat.users.pop("ann-ext-ai")     # the press happened
+        out = self.rename(api=None, apply=True, local=True)
+        self.assertEqual(self.chat.writes, [], "--local touches nothing on the server")
+        self.assertTrue(botadmin.token_path(self.conn, "ai-delegate").exists())
+        self.assertIn("SESSIONS=x,ai-delegate,review", self.env_file.read_text())
+        self.assertIn("token file: moved", out)
+
+    def test_refusals(self):
+        self.assertIn("bad role name", self.refused(2, new="ai_delegate!"))
+        self.assertIn("nothing to rename", self.refused(2, new="ext-ai"))
+        for bad in ("Ai-Delegate", "x.", "a..b", ".a"):      # outside the role rule: refused before the server is read
+            self.refused(2, new=bad, shared=True)
+        self.assertIn("username rule", self.refused(2, new="all", shared=True))
+
+    def test_person_old_login(self):
+        self.chat.users["ann-ext-ai"]["is_bot"] = False
+        self.refused(4)
+
+    def test_foreign_bot(self):
+        self.chat.bots["b-1"]["owner_id"] = "u-eve"
+        self.refused(7)
+
+    def test_live_session_and_silent_view(self):
+        self.agents = [{"name": "ext-ai", "status": "idle"}]
+        self.assertIn("ext-ai is live", self.refused(8))
+        self.agents = [{"name": "ai-delegate", "status": "busy"}]
+        self.refused(8)
+        self.agents = None
+        self.refused(8)
+        self.agents = []
+        with mock.patch.object(services, "served", lambda: {"ext-ai": ("systemd", "ext-ai.service")}), \
+                mock.patch.object(services, "active", lambda m, u: True):
+            self.refused(8)
+
+    def test_new_login_taken(self):
+        self.chat.users["ann-ai-delegate"] = {"id": "u-p", "is_bot": False}
+        self.assertIn("held by a person", self.refused(9))
+        self.chat.users["ann-ai-delegate"] = {"id": "u-d", "is_bot": False, "delete_at": 5}
+        self.assertIn("deactivated", self.refused(9))
+        self.assertNotIn("PUT", [w[0] for w in self.chat.writes], "a taken name never reaches the server")
+
+    def test_local_state_under_the_new_name(self):
+        botadmin.write_secret(botadmin.token_path(self.conn, "ai-delegate"), "other")
+        self.assertIn("token file", self.refused(9))
+
+    def test_no_bot_to_rename(self):
+        del self.chat.users["ann-ext-ai"]
+        self.refused(10)
+        self.chat.users["ann-ext-ai"] = {"id": "b-1", "is_bot": True}
+        self.chat.bots["b-1"]["delete_at"] = 7
+        self.assertIn("disabled", self.refused(10))
+
+    def test_cli_exit_codes_and_ask(self):
+        """Without an admin token the CLI asks the edge; every refusal is its exit code, written nothing."""
+        sent = []
+        from aimost_admin import request
+        with mock.patch.object(request, "send", lambda conn, req, **kw: sent.append(req) or "edge: dry run ready"), \
+                mock.patch.object(cli_bot.connections, "bot", lambda c, n: None):
+            r = cli_bot.main(["rename", "ext-ai", "ai-delegate", "--apply", "--via", "probe"])
+        self.assertEqual(r, 0)
+        self.assertEqual(sent[0]["target"], {"username": "ann-ext-ai", "new_username": "ann-ai-delegate"})
+        self.assertEqual(cli_bot.main(["rename", "ext-ai", "ext-ai", "--via", "probe"]), 2)
+        self.assertEqual(cli_bot.main(["rename", "ext-ai", "--via", "probe"]), 2)
+        self.agents = [{"name": "ext-ai", "status": "idle"}]
+        with mock.patch.object(request, "send", lambda *a, **k: self.fail("sent")), \
+                mock.patch.object(cli_bot.connections, "bot", lambda c, n: None):
+            self.assertEqual(cli_bot.main(["rename", "ext-ai", "ai-delegate", "--apply", "--via", "probe"]), 8)

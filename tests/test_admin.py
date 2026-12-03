@@ -901,6 +901,23 @@ class Requester(IsolatedTest):
         self.assertEqual(request.normalize(req)["target"], req["target"], "the requester's form is the executor's")
         self.assertEqual(request.bot_request(conn, "ann-x", "ann", "", (), False, delete=True)["action"], "bot-delete")
 
+    def test_bot_rename_asks(self):
+        """`aimost bot rename --apply` with no admin token posts the request and names `--local --apply`."""
+        from aimost import cli_bot, connections, dispatch, services
+        cfg = self.tmp / "config" / "connections"
+        cfg.mkdir(parents=True)
+        (cfg / "c.env").write_text("URL=u\nTEAM=t\nOWNER=ann\nSESSIONS=x\n")
+        sent = []
+        with mock.patch.object(request, "send", lambda conn, req, **kw: sent.append(req) or "edge: ready"), \
+                mock.patch.object(dispatch, "agents_list", lambda: []), mock.patch.object(services, "served", lambda: {}), \
+                mock.patch.object(connections, "bot", lambda c, n: None), \
+                mock.patch("sys.stdout") as out:
+            self.assertEqual(cli_bot.main(["rename", "ext-ai", "ai-delegate", "--apply", "--via", "c"]), 0)
+        self.assertEqual([(r["action"], r["origin"], r["target"]) for r in sent],
+                         [("bot-rename", "ann", {"username": "ann-ext-ai", "new_username": "ann-ai-delegate"})])
+        text = "".join(c.args[0] for c in out.write.call_args_list)
+        self.assertIn("aimost bot rename ext-ai ai-delegate --local --apply", text)
+
     def test_no_admin_bot_names_bot_add(self):
         # the dead end of task 3: a person whose machine has no admin-role bot is pointed at the chat command
         req = request.normalize({"action": "bot-create", "target": {"team": "t", "username": "ann-x", "owner": "ann"},

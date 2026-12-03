@@ -14,14 +14,15 @@ here — the owner takes one with ``/bot-token <bot>`` (commands spec); the admi
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
-from . import paths
+from . import askstore, paths
 from .connections import Connection
 from .mattermost import HTTPError
 
@@ -274,3 +275,308 @@ def _reason(e: HTTPError) -> str:
         return json.loads(e.read() or b"{}").get("message") or str(e)
     except Exception:
         return str(e)
+
+
+# ── rename (status spec: "The owner renames a role's bot in place") ──────────────────────────────────────────────────
+RESERVED_LOGINS = ("all", "channel", "matterbot", "system")
+_LOGIN_RULE = re.compile(r"^[a-z0-9._-]{1,64}$")
+
+
+def rename_names(conn: Connection, old: str, new: str, shared: bool = False, prefix: str = "") -> Tuple[str, str]:
+    """Both bot logins, built by the rule of ``add`` (the new one keeps the old one's prefix); Refused(2) for a name
+    outside the role rule, a login outside the server's username rule (probed on Mattermost 12.1: lower case, a dot never
+    leads, trails or doubles), or the same name."""
+    ol = bot_name(conn, old, shared, "", prefix)
+    nl = bot_name(conn, new, shared, "", prefix)
+    if old == new or ol == nl:
+        raise Refused(2, f"the new name is the old one ({old}) — nothing to rename")
+    if (not _LOGIN_RULE.match(nl) or nl in RESERVED_LOGINS or nl.startswith(".") or nl.endswith(".") or ".." in nl):
+        raise Refused(2, f"@{nl} is outside the chat's username rule: 1 to 64 of a-z0-9._-, no dot at an end or doubled, "
+                         f"not {', '.join(RESERVED_LOGINS)}")
+    return ol, nl
+
+
+def _record(old: str, new: str) -> Optional[dict]:
+    """The unfinished rename of ``old`` → ``new`` (written by the local half, see ``rename_local``), if any."""
+    try:
+        r = json.loads((paths.state_dir() / "rename" / f"{old}.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return r if isinstance(r, dict) and r.get("new") == new else None
+
+
+def _local_files(conn: Connection, role: str) -> List[Tuple[str, Path]]:
+    """What a role keeps on this machine, in the order of the spec's local half."""
+    ib, mk, st = paths.inbox_dir(), paths.marks_dir(), paths.state_dir()
+    out = [("token file", token_path(conn, role))]
+    out += [(f"inbox .{e}" if e != "jsonl" else "inbox log", ib / f"{role}.{e}")
+            for e in ("jsonl", "cursor", "mode", "mute", "follow", "held")]
+    out += [(f"mark .{e}", mk / f"{role}.{e}") for e in ("chat", "peer", "owner-words", "owner-at")]
+    out += [("confirmation records", mk / role),
+            ("activity", st / "activity" / f"{role}.json"), ("hours", st / "hours" / f"{role}.json"),
+            ("asks", askstore.asks_dir() / f"{role}.jsonl"),
+            ("bridge cursor", paths.link_state_dir() / f"{conn['NAME']}.{role}.json")]
+    return out
+
+
+def _sessions_has(conn: Connection, role: str) -> bool:
+    try:
+        lines = (paths.config_dir() / "connections" / f"{conn['NAME']}.env").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return False
+    for line in lines:
+        if line.strip().startswith("SESSIONS="):
+            return role in [x.strip() for x in line.split("=", 1)[1].split(",")]
+    return False
+
+
+def local_state(conn: Connection, role: str) -> List[Tuple[str, bool]]:
+    """(item, present) for every local item of the role — the plan and the "is anything here" test."""
+    out = [(label, p.exists()) for label, p in _local_files(conn, role)[:1]]
+    out.append(("connection file entries (SESSIONS)", _sessions_has(conn, role)))
+    out.append(("wake registry entry", False))      # read through `aimost wake` by the local half
+    out += [(label, p.exists()) for label, p in _local_files(conn, role)[1:]]
+    return out
+
+
+def _live_refusal(old: str, new: str) -> None:
+    """Exit 8: a live session named either way, an active ``services`` unit of the role, or a view that does not answer."""
+    from . import dispatch, services
+    agents = dispatch.agents_list()
+    if agents is None:
+        raise Refused(8, "`claude agents --json` does not answer — cannot tell whether a session of the role is live; "
+                         "end it, then retry")
+    for r in (old, new):
+        if dispatch.live(agents, r):
+            raise Refused(8, f"a session named {r} is live — end it first: its hooks would recreate files under the old name")
+    for r, (mgr, unit) in services.served().items():
+        if r in (old, new) and services.active(mgr, unit):
+            raise Refused(8, f"the service {unit} of {r} is active — stop it first")
+
+
+def _collision(conn: Connection, old: str, new: str) -> None:
+    if _record(old, new):
+        return
+    held = [label for label, p in _local_files(conn, new) if p.exists()]
+    if _sessions_has(conn, new):
+        held.append("SESSIONS entry")
+    if held:
+        raise Refused(9, f"local state under the new name {new} that no unfinished rename explains: " + ", ".join(held))
+
+
+def _taken_by(api: Api, login: str) -> Optional[str]:
+    u = _get(api, f"/users/username/{login}")
+    if not u:
+        return None
+    return ("a bot" if u.get("is_bot") else "a person") + (" (deactivated or disabled)" if u.get("delete_at") else "")
+
+
+def _server_checks(conn: Connection, api: Api, old: str, new: str, ol: str) -> dict:
+    """The checks that read the server; Refused(4, 7, 9, 10). Reads only."""
+    u = _get(api, f"/users/username/{ol}")
+    resumable = _record(old, new) is not None
+    if not u:
+        if resumable:
+            return {"id": "", "bot": {}, "resume": True}
+        raise Refused(10, f"@{ol} is not in the chat — no bot to rename")
+    if not u.get("is_bot"):
+        raise Refused(4, f"@{ol} is a person's account — a person is never renamed here")
+    owner_login = conn.get("OWNER", "")
+    me = api("GET", "/users/me") or {}
+    ou = _get(api, f"/users/username/{owner_login}") if owner_login else None
+    allowed = {me.get("id")} | ({ou["id"]} if ou else set())
+    b = api("GET", f"/bots/{u['id']}?include_deleted=true") or {}
+    if b.get("owner_id") not in allowed:
+        raise Refused(7, f"@{ol}'s owner is neither {owner_login or 'the connection OWNER'} nor the holder of the admin "
+                         "token — not renaming someone else's bot")
+    if b.get("delete_at") and not resumable:
+        raise Refused(10, f"@{ol} is disabled — enable it first (`aimost bot add <role> --enable`)")
+    return {"id": u["id"], "bot": b, "resume": resumable}
+
+
+def _open_counts(conn: Connection, role: str) -> Tuple[int, int]:
+    asks = len(askstore.open_asks(role))
+    conf = 0
+    d = paths.marks_dir() / role
+    for f in (sorted(d.glob("*.json")) if d.is_dir() else []):
+        try:
+            if not json.loads(f.read_text(encoding="utf-8")).get("used"):
+                conf += 1
+        except (OSError, ValueError):
+            pass
+    return asks, conf
+
+
+def _word_lines(p: Path, role: str) -> List[str]:
+    try:
+        lines = p.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    rx = re.compile(r"(?<![\w-])" + re.escape(role) + r"(?![\w-])")
+    return [f"{p}:{i}: {ln.strip()}" for i, ln in enumerate(lines, 1) if not ln.strip().startswith("#") and rx.search(ln)]
+
+
+def rename_residue(conn: Connection, old: str, new: str, ol: str, nl: str, here: bool,
+                   description: str = "", flags: str = "") -> List[str]:
+    """What the CLI does not change — each with its exact command."""
+    out = [f"give the role's session the new name: `/rename {new}` in the resumed session, or start it with `claude -n {new}`"
+           " (a launcher that sets AIMOST_ROLE or a name — edit it)"]
+    cfg = paths.config_dir()
+    for p in (cfg / "connections" / f"{conn['NAME']}.routes", cfg / "services"):
+        for ln in _word_lines(p, old):
+            out.append(f"line naming the role, change `{old}` to `{new}`: {ln}")
+    env = cfg / "connections" / f"{conn['NAME']}.env"
+    pats = []
+    try:
+        for ln in env.read_text(encoding="utf-8").splitlines():
+            k, _, v = ln.partition("=")
+            if k.strip() in ("EXCLUDE", "RELAY", "CO_OWNERS", "CONFIRMERS", "HOURS", "CHANNEL_OWNERS", "BOT_SHARED",
+                             "THREAD_ROUTE") and any(c in v for c in "*?["):
+                pats.append(k.strip())
+    except OSError:
+        pass
+    if pats:
+        out.append("pattern entries of the connection file are not rewritten — check whether they still match: "
+                   + ", ".join(pats))
+    out.append("the bot's description" + (f" names the old role `{old}` — rewrite it" if old in description else
+                                           f" — if it names the old role `{old}`, rewrite it"))
+    out.append(f"the edge's settings that name the old login `{ol}` (EDGE_CHANNEL_OWNERS, EDGE_ADMIN_REQUESTER) — "
+               "for the edge's admin")
+    out.append("`aimost agents publish` — the directory shows the new login from its next publication")
+    if not here:
+        out.append(f"nothing of the role is on this machine: on the owner's machine run "
+                   f"`aimost bot rename {old} {new}{flags} --local --apply`")
+    return out
+
+
+def rename_local(conn: Connection, old: str, new: str, apply: bool = False) -> List[Tuple[str, str]]:
+    """The local half: ``(item, state)`` in the order of the spec. Without ``apply`` the state is "will move" / "not
+    there" and nothing is touched. With it, the token file and the SESSIONS entry move here; everything else the spec
+    names (units stopped, the rest of the connection file, wake entry, inbox, marks, state files, the rename record,
+    resume) is the work of the local-half group and reported as such — never as "moved"."""
+    out: List[Tuple[str, str]] = []
+    for label, present in local_state(conn, old):
+        if not apply:
+            out.append((label, "will move" if present else "not there"))
+        elif label == "token file":
+            src, dst = token_path(conn, old), token_path(conn, new)
+            if src.exists():
+                os.rename(str(src), str(dst))
+            out.append((label, "moved" if present else "not there"))
+        elif label.startswith("connection file"):
+            moved = False
+            if present:
+                moved = _rename_session(paths.config_dir() / "connections" / f"{conn['NAME']}.env", old, new)
+            out.append((label, "moved" if moved else "not there"))
+        else:
+            out.append((label, "not moved by this build" if present else "not there"))
+    if apply:
+        restart_bridge()
+    return out
+
+
+def _rename_session(conn_file: Path, old: str, new: str) -> bool:
+    """``old`` → ``new`` in SESSIONS, in place and in position; False when it was not there."""
+    lines = conn_file.read_text(encoding="utf-8").splitlines()
+    for i, line in enumerate(lines):
+        if line.strip().startswith("SESSIONS="):
+            cur = [x.strip() for x in line.split("=", 1)[1].split(",") if x.strip()]
+            if old not in cur:
+                return False
+            lines[i] = "SESSIONS=" + ",".join(new if x == old else x for x in cur if x != new or x == old)
+            conn_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            return True
+    return False
+
+
+def _me(conn: Connection, token: str) -> str:
+    from . import mattermost
+    return mattermost.api(conn, "GET", "/users/me", token=token)["username"]
+
+
+def _own_token(conn: Connection, old: str, new: str) -> Optional[str]:
+    for r in (old, new):
+        p = token_path(conn, r)
+        if p.is_file() and p.read_text().strip():
+            return p.read_text().strip()
+    return None
+
+
+def _render_items(items: List[Tuple[str, str]]) -> List[str]:
+    return [f"  {label}: {state}" for label, state in items]
+
+
+def rename(conn: Connection, api: Optional[Api], old: str, new: str, shared: bool = False, prefix: str = "",
+           apply: bool = False, local: bool = False) -> str:
+    """Plan (no ``apply``: nothing written, nothing sent) or do a rename; returns the text to print. Raises Refused.
+    ``api`` is a token that may read the server (the admin's, with ``apply`` also write); with ``local`` it is not used —
+    the role's own token proves the server half."""
+    ol, nl = rename_names(conn, old, new, shared, prefix)
+    info: dict = {"id": "", "bot": {}, "resume": False}
+    if api is not None and not local:
+        info = _server_checks(conn, api, old, new, ol)
+    _live_refusal(old, new)
+    taken = _taken_by(api, nl) if (api is not None and not local and not info["resume"]) else None
+    if taken:
+        raise Refused(9, f"@{nl} is already held by {taken} — choose another name")
+    _collision(conn, old, new)
+
+    here = any(present for _, present in local_state(conn, old))
+    desc = (info["bot"] or {}).get("description") or ""
+    flags = (" --shared" if shared else "") + (f" --prefix {prefix}" if prefix else "")
+    resid = rename_residue(conn, old, new, ol, nl, here, desc, flags)
+    if not apply:
+        asks, conf = _open_counts(conn, old)
+        out = [f"plan: @{ol} → @{nl} (role {old} → {new}); nothing is written and nothing is sent",
+               ("server: the bot is patched in place — same id, tokens, posts, channels, owner"
+                if not local else "server: not touched (--local)")]
+        if not local and api is None:
+            out[-1] += " (not asked: no token to read with)"
+        out += ["local items:"] + _render_items(rename_local(conn, old, new, False))
+        out.append(f"open questions: {asks}, unconsumed confirmations: {conf}" +
+                   (" — answers to them go to the old name, settle them first" if asks or conf else ""))
+        out += ["residue:"] + [f"  - {r}" for r in resid]
+        out.append("run it with --apply")
+        return "\n".join(out)
+
+    if local:
+        tok = _own_token(conn, old, new)
+        if tok is None:
+            return (f"{old}: no token file on this machine — nothing to move here; on the owner's machine run "
+                    f"`aimost bot rename {old} {new}{flags} --local --apply`")
+        try:
+            me = _me(conn, tok)
+        except HTTPError as e:
+            raise Refused(3, f"the role's own token does not answer ({e.code}) — the server half is not proven; "
+                             "the local state stays")
+        except OSError as e:
+            raise Refused(3, f"the chat cannot be asked ({type(e).__name__}) — the local state stays")
+        if me != nl:
+            raise Refused(3, f"the role's own token still answers @{me}, not @{nl} — the server half is not done "
+                             "(wait for the press); the local state stays")
+        items = rename_local(conn, old, new, True)
+        return "\n".join([f"{old} → {new}: the chat answers @{nl}; local half"] + _render_items(items) +
+                          ["residue:"] + [f"  - {r}" for r in resid])
+
+    # the server half, with the admin token
+    if not info["resume"]:
+        body = {"username": nl}
+        if (info["bot"].get("display_name") or "") == ol:
+            body["display_name"] = nl
+        try:
+            api("PUT", f"/bots/{info['id']}", body)
+        except HTTPError:
+            pass      # a 400 can have written (the server lower-cases): only the read-back decides
+        if (api("GET", f"/users/{info['id']}") or {}).get("username") != nl or _get(api, f"/users/username/{ol}"):
+            raise Refused(3, f"the chat did not rename @{ol} to @{nl} (read back: not done) — nothing local moved")
+    items = rename_local(conn, old, new, True)
+    line = f"{old} → {new}: @{ol} is now @{nl}" + (", same id" if info["id"] else "") + "; local half"
+    tok = _own_token(conn, old, new)
+    check = ""
+    if tok:
+        try:
+            check = f"checked: the role's token answers @{_me(conn, tok)}"
+        except (HTTPError, OSError) as e:
+            check = f"the role's token does not answer: {e}"
+    return "\n".join([line] + _render_items(items) + ([check] if check else []) +
+                     ["residue:"] + [f"  - {r}" for r in resid])
