@@ -103,7 +103,12 @@ Test: `tests/test_botadmin.py` (RenameAll.test_login_change) — NEW
 Test: `tests/test_botadmin.py` (RenameAll.test_role_named_with_prefix) — NEW
 
 ### Requirement: The bridge suggests the prefix rename after the owner's login changed
-The [bridge](../../../../../docs/glossary.md#bridge) SHALL check, at its start and then once an hour per connection, whether the owner's login changed: the owner id is the id `OWNER` answered the first time it named a person, remembered in `<state>/link/<connection>.owner.json`, or — without that memory — the one id that owns the connection's bots named under `OWNER` as the admin token of this machine reads them (shared bots and the admin token's own holder left out), and the login changed when `GET /users/{owner id}` answers a login other than `OWNER` — `OWNER` answering 404 or naming another person's id included.
+The [bridge](../../../../../docs/glossary.md#bridge) SHALL check, at its start and then once an hour per connection, whether the owner's login changed.
+The owner id is the id `OWNER` answered the first time it named a person, remembered in `<state>/link/<connection>.owner.json`.
+Without that memory the person `OWNER` names keeps the place while that account is older than the connection's bots named under `OWNER`, compared by the earliest `create_at` of those bots as the admin token of this machine reads them (`GET /bots/{id}`); an earlier admin's ownership of the bots does not take it away.
+An account made after the bots cannot have made them: then the owner is the one id that owns those bots (shared bots and the admin token's own holder left out), and when there is none the bridge stops, naming `OWNER`.
+Where `OWNER` answers nobody, that one id is the owner; where a `create_at` is not read, the rule is left out.
+The login changed when `GET /users/{owner id}` answers a login other than `OWNER` — `OWNER` answering 404 or naming another person's id included.
 When it changed, the bridge SHALL resolve the owner by that id, count only that id's words as the owner's, and serve as usual instead of stopping; when neither a memory nor the admin token names the owner it SHALL stop as before, naming `OWNER`.
 It SHALL then post one card, to the owner alone, in the direct messages between the owner and the connection's service bot (`BOT_SERVICE`), or the first bot of the batch by login order when there is none: "Your login changed: `<old>` → `<new>`", the dry run of `aimost bot rename --all <old> <new>` (every pair, a disabled bot's pair marked "disabled", the bots that stay and why, every taken target with its holder, the roles whose names change), what stays, the command it stands for, and the buttons "✅ Rename" and "❌ Not now"; when the dry run refuses, the card SHALL say why and carry no rename button.
 The card SHALL be posted once per change: a mark `<state>/prefix-suggest/<connection>.json` (`old`, `new`, the pairs with ids, the post id, the answer) keeps a restart and the hourly check from posting it again, "❌ Not now" ends the suggestion for that change, a new card comes only for a different `<new>`, none comes while a batch record of `<old>` exists, and the mark SHALL be removed when the batch finishes.
@@ -115,6 +120,16 @@ The card's fingerprint SHALL bind the pairs and ids, so a press after the batch 
 - **WHEN** the server renamed ann to anna, the connection says `OWNER=ann`, ann owns @ann-review and a disabled @ann-old, and the bridge starts
 - **THEN** the bridge serves with the owner found by id instead of stopping, and one card in anna's direct messages with the service bot reads "Your login changed: `ann` → `anna`" and lists @ann-review → @anna-review and @ann-old → @anna-old marked "disabled", with "✅ Rename" and "❌ Not now"; no bot is patched, no request is posted and no local file moves
 Test: `tests/test_link.py` (PrefixSuggest.test_login_change_one_card) — NEW
+
+#### Scenario: an earlier admin made the bots
+- **WHEN** the bots `ann-*` were made with another admin's token (ops), `OWNER=ann` still answers as a person older than the bots, nothing changed and there is no memory
+- **THEN** ann is the owner and remembered, and no card "ann → ops" is posted
+Test: `tests/test_link.py` (PrefixSuggestOwnerOfBots.test_an_earlier_admins_bots_do_not_take_the_owner_who_answers) — NEW
+
+#### Scenario: a stranger took the old login
+- **WHEN** the owner made the bots with their own admin token, the login changed `ann` → `anna`, a stranger took `ann` afterwards and there is no memory
+- **THEN** the bridge stops naming `OWNER` and remembers nobody, because the stranger was made after the bots and the admin token's holder is no candidate
+Test: `tests/test_link.py` (PrefixSuggestOwnerOfBots.test_a_person_made_after_the_bots_cannot_be_their_owner) — NEW
 
 #### Scenario: no repeat
 - **WHEN** the bridge restarts twice and the hourly check runs three times with the same change, and the owner then presses "❌ Not now"

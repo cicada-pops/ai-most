@@ -790,6 +790,40 @@ class PrefixSuggestOwnerOfBots(PrefixWorld):
         self.assertEqual(x.role(stranger), "person")
         self.assertEqual(json.loads((self.tmp / "state" / "link" / "t.owner.json").read_text())["id"], self.ann)
 
+    def test_an_earlier_admins_bots_do_not_take_the_owner_who_answers(self):
+        """The bots were made long ago with another admin's token (ops); OWNER=ann still answers, older than the bots, and
+        nothing changed: no memory, yet ann stays the owner — no card "ann -> ops"."""
+        ops = self.chat.user("ops")
+        for b in (self.bot["review"], self.bot["deploy"]):
+            self.chat.bots[b]["owner_id"] = ops
+        self.chat.users[self.ann]["username"] = "ann"
+        x = self.link()
+        prefixsuggest.tick(x)
+        self.assertEqual(x.owner, self.ann)
+        self.assertEqual(self.cards(), [])
+        self.assertEqual(json.loads((self.tmp / "state" / "link" / "t.owner.json").read_text())["id"], self.ann)
+
+    def test_a_person_made_after_the_bots_cannot_be_their_owner(self):
+        """The owner's own admin token made the bots; the login changed ann -> anna and a stranger took `ann` later; no
+        memory. The holder is no candidate, the stranger is younger than the bots: the bridge stops naming OWNER and
+        remembers nobody."""
+        self.tok["tok-root"] = self.ann
+        self.chat.user("ann")
+        with self.assertRaises(SystemExit) as e:
+            self.link()
+        self.assertIn("OWNER=ann", str(e.exception))
+        self.assertNotIn("memory", str(e.exception))
+        self.assertFalse((self.tmp / "state" / "link" / "t.owner.json").exists(), "nothing remembered")
+
+    def test_an_account_without_a_birth_time_keeps_the_old_order(self):
+        """A server answer that carries no ``create_at`` leaves the rule out: the person OWNER answers keeps the place."""
+        self.chat.users[self.ann]["username"] = "ann"
+        for b in (self.bot["review"], self.bot["deploy"]):
+            self.chat.bots[b]["owner_id"] = self.chat.user("ops")
+        for rec in list(self.chat.users.values()) + list(self.chat.bots.values()):
+            rec.pop("create_at", None)
+        self.assertEqual(self.link().owner, self.ann)
+
 
 @requires_mattermost
 class Real(IsolatedTest):

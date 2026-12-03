@@ -28,6 +28,11 @@ class OwnerGone(RuntimeError):
     owner's, and the login must not take the memory's place — another person may hold it."""
 
 
+class OwnerNotTheirs(OwnerGone):
+    """``OWNER`` answers a person made after the connection's bots, and nobody else can be named as their owner: that
+    account cannot have made them, so the bridge stops as it did for a login that answers nobody."""
+
+
 class Ctx:
     """The connection's bots (admitted roles and the relay), their user ids, the owner's id, small caches."""
 
@@ -67,37 +72,41 @@ class Ctx:
             raise
         return None if u.get("is_bot") else u
 
-    def _bots_owner(self) -> Optional[str]:
-        """The one id that owns the connection's bots named under ``OWNER`` as the admin token of this machine reads them
-        (``GET /bots/{id}``; shared bots — no prefix — left out), or None: no admin token, or the bots name none or
-        several. The admin token's own holder is no candidate: bots made with it by the person who typed ``aimost bot
-        add`` belong to that account, which says nothing about whose prefix they carry. A bot's own token reads no bot
-        record (design Q13), so only the admin token can say."""
+    def _bots_owner(self) -> tuple:
+        """(the owner, the age) of the connection's bots named under ``OWNER`` as the admin token of this machine reads
+        them (``GET /bots/{id}``; shared bots — no prefix — left out). The owner is the one id that owns them, or None:
+        no admin token, or the bots name none or several. The admin token's own holder is no owner candidate: bots made
+        with it by the person who typed ``aimost bot add`` belong to that account, which says nothing about whose
+        prefix they carry. The age is the earliest ``create_at`` among those bots (ms), or None when not read. A bot's
+        own token reads no bot record (design Q13), so only the admin token can say."""
         from . import botadmin
         tok = botadmin.admin_token(self.c)
         if not tok:
-            return None
-        pre, found = self.c["OWNER"] + "-", set()
+            return None, None
+        pre, found, born = self.c["OWNER"] + "-", set(), []
         for n, uid in self.ids.items():
             if not self.handle[n].startswith(pre):
                 continue
             try:
-                found.add(mattermost.api(self.c, "GET", f"/bots/{uid}?include_deleted=true", token=tok).get("owner_id") or "")
+                b = mattermost.api(self.c, "GET", f"/bots/{uid}?include_deleted=true", token=tok)
             except urllib.error.HTTPError:
                 continue
+            found.add(b.get("owner_id") or "")
+            if isinstance(b.get("create_at"), int) and b["create_at"] > 0:
+                born.append(b["create_at"])
         found.discard("")
         try:
             found.discard(mattermost.api(self.c, "GET", "/users/me", token=tok).get("id") or "")
         except urllib.error.HTTPError:
             pass
-        return found.pop() if len(found) == 1 else None
+        return (found.pop() if len(found) == 1 else None), (min(born) if born else None)
 
     def _find_owner(self) -> str:
         """The owner's id. The id remembered for this ``OWNER`` login wins — the login may have changed on the server, or
-        the old one may be another person's now; else the person ``OWNER`` names (remembered from then on); else, when
-        ``OWNER`` answers as no person, the bots' owner as the admin token reads it; else ``OWNER``'s 404 raises, as
-        before. Without a memory the bots' owner (never the admin token's holder) wins over a person ``OWNER`` names now:
-        another person may hold the stale login."""
+        the old one may be another person's now; else the person ``OWNER`` names (remembered from then on) unless that
+        account was made after the bots, which it cannot own; else the bots' owner as the admin token reads it; else
+        ``OWNER``'s 404 raises, as before. Without a memory the person ``OWNER`` names keeps the place while it is older
+        than the bots: another owner of the bots (an earlier admin's) is no reason to take it away."""
         login = self.c["OWNER"]
         mem = remembered_owner(self.c)
         if mem:
@@ -109,7 +118,17 @@ class Ctx:
                     raise
                 raise OwnerGone(f"the owner remembered for OWNER={login} ({mem}) is not on the server any more")
         u = self._person_by_login(login)
-        found = self._bots_owner() or (u["id"] if u else self.user_by_name(login)["id"])
+        theirs, born = self._bots_owner()
+        younger = bool(u and born and isinstance(u.get("create_at"), int) and u["create_at"] > born)
+        if u and not younger:
+            found = u["id"]
+        elif theirs:
+            found = theirs
+        elif u:
+            raise OwnerNotTheirs(f"OWNER={login} answers a person made after the connection's bots, who cannot be "
+                                 f"their owner, and the admin token names no other")
+        else:
+            found = self.user_by_name(login)["id"]
         remember_owner(self.c, found)
         return found
 

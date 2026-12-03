@@ -26,17 +26,21 @@ class Chat:
         self.users, self.bots, self.teams, self.channels, self.members = {}, {}, {}, {}, {}
         self.posts, self.prefs, self.cats, self.tokens, self.team_members = {}, {}, {}, {}, {}
         self.calls = []
+        self.born = 1_000_000_000_000    # ms: every account and bot gets the next one, like the server's ``create_at``
         self.writes = []                 # (method, path, body) of every call that is not a GET
         self.patch_quirk = None          # None | "silent" (200, nothing changed) | "applied_400" (changed, but answers 400)
         self.me = self.edge = self.user("edge", bot=True)     # the edge's account: a bot here, a person's (admin) on a server
         self.t = int(time.time() * 1000) - 50000   # ms, like Mattermost: the arbiter reads posts since "now - 60 s"
 
     # building the world
-    def user(self, name, bot=False, owner=None, deleted=False):
+    def user(self, name, bot=False, owner=None, deleted=False, at=None):
         uid = nid()
-        self.users[uid] = {"id": uid, "username": name, "is_bot": bot, "roles": "system_user"}
+        self.born += 1000
+        at = self.born if at is None else at
+        self.users[uid] = {"id": uid, "username": name, "is_bot": bot, "roles": "system_user", "create_at": at}
         if bot:
-            self.bots[uid] = {"user_id": uid, "username": name, "owner_id": owner or "", "delete_at": 1 if deleted else 0}
+            self.bots[uid] = {"user_id": uid, "username": name, "owner_id": owner or "", "delete_at": 1 if deleted else 0,
+                              "create_at": at + 1}
         return uid
 
     def team(self, name):
