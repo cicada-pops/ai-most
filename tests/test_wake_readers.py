@@ -280,6 +280,48 @@ class DispatcherReadsTheRegistry(td.DispatchTest):
         self.assertEqual(self.posted(), "")
         self.assertEqual(self.dlog().count("ALERT"), 1)
 
+    def test_an_unknown_field_entry_is_not_woken_and_the_owner_is_told(self):
+        self.relay()
+        self.put('version = 1\n\n[[entry]]\nname = "steward"\nsandbox = "x"\n')
+        self.once()
+        self.assertEqual((self.calls(), self.n("--resume")), ("", 0), "nothing woken for it")
+        self.assertNotIn("nobody to wake", self.dlog())
+        self.assertEqual(self.dlog().count("ALERT"), 1)
+        self.assertIn("sandbox", self.dlog())
+        self.assertEqual(self.posted().count("\n"), 1)
+        self.assertRegex(self.posted(), r"^hub --via w --channel dm --plain .*steward.*sandbox")
+        for _ in range(3):
+            self.once()
+        self.assertEqual((self.dlog().count("ALERT"), self.posted().count("\n")), (1, 1), "not per pass")
+        os.utime(paths.wake_list(), (1, 1))
+        self.once()
+        self.assertEqual(self.posted().count("\n"), 1, "a touch is not a change")
+        # the ALERT line comes again after an hour; the DM only after the content changes
+        st = paths.inbox_dir() / "registry-unknown.json"
+        d = json.loads(st.read_text())
+        d["alert"]["steward"] -= 7200
+        st.write_text(json.dumps(d))
+        self.once()
+        self.assertEqual((self.dlog().count("ALERT"), self.posted().count("\n")), (2, 1))
+        self.put('version = 1\n\n[[entry]]\nname = "steward"\nsandbox = "y"\n')
+        self.once()
+        self.assertEqual(self.posted().count("\n"), 2, "changed content: one more DM")
+
+    def test_an_unknown_field_entry_does_not_stop_the_known_ones(self):
+        self.put('version = 1\n\n[[entry]]\nname = "steward"\nsandbox = "x"\n\n[[entry]]\nname = "side"\n'
+                 'relaunch = "on"\n')
+        self.session("side", sid="SID-2")
+        inbox.Inbox("side").put("x")
+        self.once()
+        self.assertEqual(self.n("--resume SID-2"), 1)
+
+    def test_entries_learn_the_adapter_and_relaunch_keys(self):
+        self.put('version = 1\n\n[[entry]]\nname = "a"\nadapter = "codex"\nargs = ["-C", "/x"]\n\n[[entry]]\n'
+                 'name = "b"\nrelaunch = "off"\n')
+        e = dispatch.wake_entries()
+        self.assertEqual((e["a"]["adapter"], e["a"]["listed"], e["a"]["args"]), ("codex", True, ["-C", "/x"]))
+        self.assertEqual((e["b"]["adapter"], e["b"]["relaunch"]), ("claude", "off"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,7 +4,8 @@ session's own directory — moved behind the adapter interface."""
 
 from __future__ import annotations
 
-import shlex
+import json
+import os
 from typing import List, Optional, Tuple
 
 NAME = "claude"
@@ -13,8 +14,34 @@ MODEL_FLAG = "--model"
 
 def find(name: str) -> Optional[str]:
     """The newest session titled ``name`` (the transcripts' custom title)."""
+    from .. import connections
+    found = []
+    for p in connections._find_transcripts(f'"customTitle":"{name}"'):
+        try:
+            found.append((p.stat().st_mtime, p))
+        except OSError:
+            pass
+    return max(found)[1].stem if found else None
+
+
+def session_dir(sid: str) -> str:
+    """Directory to resume in: ``--resume`` looks the session up in the project of the current directory."""
     from .. import dispatch
-    return dispatch.session_id_of(name)
+    p = dispatch.transcript_of(sid)
+    if p:
+        try:
+            with open(p, encoding="utf-8", errors="replace") as f:
+                for _, line in zip(range(50), f):
+                    if '"cwd"' in line:
+                        try:
+                            cwd = json.loads(line).get("cwd")
+                        except ValueError:
+                            continue
+                        if cwd and os.path.isdir(cwd):
+                            return cwd
+        except OSError:
+            pass
+    return os.path.expanduser("~")
 
 
 def live(name: str) -> Optional[str]:
@@ -40,4 +67,4 @@ def wake(name: str, *, model: Optional[str], args: List[str], flags: dict, unrea
     if model:
         argv += [MODEL_FLAG, model]
     argv.append("/inbox")   # the bare wake word, the unread count does not ride in it
-    return argv, dispatch.session_dir(sid)
+    return argv, session_dir(sid)

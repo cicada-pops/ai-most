@@ -15,7 +15,8 @@ from unittest import mock
 
 from fakes import SessionTest
 
-from aimost import dispatch, inbox, paths
+from aimost import adapters, dispatch, inbox, paths
+from aimost.adapters import codex as codex_adapter
 
 
 class DispatchTest(SessionTest):
@@ -251,6 +252,260 @@ class Wake(DispatchTest):
         self.once()
         self.assertEqual(self.posted(), "")
         self.assertIn("nobody to wake — it is not in the wake list", self.dlog())
+
+
+SEP = "\x1f"
+
+
+class Policy(DispatchTest):
+    """The dispatcher keeps policy only: whom to wake and when, around the adapters' commands (group 3)."""
+
+    def registry(self, *tables):
+        paths.wake_list().write_text("version = 1\n" + "".join("\n[[entry]]\n" + t + "\n" for t in tables))
+
+    def codex_bin(self):
+        exe = self.tmp / "codex-bin"
+        exe.write_text('#!/bin/sh\necho "$AIMOST_ROLE $* @$PWD" >> %s/codex-calls\n' % self.tmp)
+        exe.chmod(0o755)
+        os.environ["AIMOST_CODEX_BIN"] = str(exe)
+        self.addCleanup(os.environ.pop, "AIMOST_CODEX_BIN", None)
+        self.work = self.tmp / "cxwork"
+        self.work.mkdir(exist_ok=True)
+        codex_adapter._dropped_logged = False
+
+    def codex_entry(self, role="steward", session="sess-1", extra=""):
+        self.codex_bin()
+        if session:
+            codex_adapter.note_session(role, session)
+        return f'name = "{role}"\nadapter = "codex"\nargs = ["-C", "{self.work}"]\n{extra}'
+
+    def codex_calls(self):
+        for _ in range(100):   # a detached launch is not awaited
+            if (self.tmp / "codex-calls").exists():
+                break
+            time.sleep(0.05)
+        time.sleep(0.2)
+        try:
+            return (self.tmp / "codex-calls").read_text()
+        except FileNotFoundError:
+            return ""
+
+    def streaks(self):
+        try:
+            return json.loads((paths.inbox_dir() / "wake-failures.json").read_text())
+        except OSError:
+            return {}
+
+    def claude_silent(self):
+        exe = self.tmp / "claude" / "claude"
+        exe.write_text('#!/bin/sh\nd=$(dirname "$0")\nif [ "$1" = agents ]; then exit 1; fi\necho "$* @$PWD" >> "$d/calls"\n')
+
+    # ── the module and the closed launch
+    def test_no_closed_launch_mechanics_left_in_dispatch(self):
+        src = (Path(dispatch.__file__)).read_text()
+        self.assertNotIn("customTitle", src)
+        for gone in ("def session_id_of", "def session_dir", "--resume"):
+            self.assertNotIn(gone, src.split("# ── wake list")[1], gone)
+        self.assertIn("the bridge's Claude Code support", src.split('from __future__')[0])
+        self.assertNotIn("one role per line", src.split('from __future__')[0])
+
+    def test_busy_path_still_nudges_after_the_turn_ended(self):
+        # the busy-path reads stay in the dispatcher (the Wake.test_busy_left_alone… test covers the silent variant)
+        self.registry('name = "steward"\nrelaunch = "off"')
+        self.set_agents([{"name": "steward", "sessionId": "SID-1", "status": "busy"}])
+        self.append("SID-1", {"type": "assistant"}, {"type": "system", "subtype": "turn_duration"})
+        self.once()
+        self.assertEqual(self.n("-p --model haiku"), 1)
+
+    # ── relaunch
+    def test_relaunch_off_closed_launches_nothing_and_dms_nobody(self):
+        self.registry('name = "steward"\nrelaunch = "off"')
+        self.box.put("two", via="chan9")
+        with mock.patch.object(adapters, "hint_of") as hint:
+            self.once()
+            self.once()
+        self.assertEqual((self.n("--resume"), self.posted()), (0, ""))
+        hint.assert_not_called()      # the hint is not asked of the adapter
+        self.assertEqual(self.dlog().count("relaunch is off"), 1, "the leave-alone is named once an hour, not every pass")
+        os.utime(paths.inbox_dir() / "steward.relaunch-log", (time.time() - 7200,) * 2)
+        self.once()
+        self.assertEqual(self.dlog().count("relaunch is off"), 2)
+        self.assertNotIn("nobody to wake", self.dlog())
+
+    def test_relaunch_off_still_nudges_a_live_idle_session(self):
+        self.registry('name = "steward"\nrelaunch = "off"')
+        self.set_agents([{"name": "steward", "sessionId": "SID-1", "status": "idle"}])
+        self.once()
+        self.assertEqual((self.n("-p --model haiku"), self.n("--resume")), (1, 0))
+
+    def test_relaunch_warn_tells_once_per_batch_and_never_by_timer(self):
+        self.registry('name = "steward"')       # absent = warn
+        self.box.put("two", via="chan9")
+        self.once()
+        self.assertEqual(self.n("--resume"), 0)
+        self.assertEqual(self.posted().count("\n"), 1)
+        self.assertIn("`claude -n steward`", self.posted())
+        for _ in range(3):
+            self.once(AIMOST_RESUME_RETRY_S="0")
+        self.assertEqual(self.posted().count("\n"), 1, "a timer never repeats the telling")
+        self.assertEqual(self.n("--resume"), 0)
+        self.box.put("three", via="chan9")
+        self.once()
+        self.assertEqual(self.posted().count("\n"), 2, "a new batch of events is told again")
+
+    def test_relaunch_warn_does_not_resume_after_a_message_wake_ended(self):
+        self.registry('name = "steward"')
+        self.set_agents([{"name": "steward", "sessionId": "SID-1", "status": "idle"}])
+        self.once()
+        self.set_agents([])
+        self.once(AIMOST_RESUME_RETRY_S="0")
+        self.assertEqual(self.n("--resume"), 0)
+
+    def test_relaunch_on_resumes(self):
+        self.registry('name = "steward"\nrelaunch = "on"')
+        self.once()
+        self.assertEqual(self.n("--resume SID-1"), 1)
+        self.assertEqual(self.posted(), "")
+
+    # ── a silent live-session query
+    def test_a_silent_query_leaves_only_that_harness_roles(self):
+        self.claude_silent()
+        out = self.tmp / "cmd.out"
+        self.registry('name = "steward"\nrelaunch = "on"',
+                      f'name = "boxer"\ncmd = ["touch", "{out}"]',
+                      self.codex_entry("coder"))
+        inbox.Inbox("boxer").put("x")
+        inbox.Inbox("coder").put("x")
+        self.once()          # does not abort
+        self.assertTrue(out.exists(), "the cmd wake ran")
+        self.assertIn("coder exec -C", self.codex_calls())
+        self.assertEqual(self.calls(), "", "no Claude role resumed blind")
+        self.assertIn("did not answer", self.dlog())
+        self.assertNotIn("nobody to wake", self.dlog())
+
+    def test_a_silent_query_leaves_an_unregistered_role_alone_too(self):
+        self.claude_silent()
+        self.wake_list()
+        inbox.set_mode("steward", "chat")
+        self.box.put("two", via="chan9")
+        self.once()
+        self.assertEqual((self.calls(), self.posted()), ("", ""))
+
+    # ── fire-and-forget
+    def test_a_fire_and_forget_role_fires_once_per_batch_not_by_the_floor(self):
+        self.registry(self.codex_entry("steward"))
+        self.once()
+        self.assertEqual(self.codex_calls().count("resume sess-1"), 1)
+        self.assertIn("steward exec -C", self.codex_calls())     # the role is handed to the resumed session's hook
+        for _ in range(3):
+            self.once(AIMOST_RESUME_RETRY_S="0")
+        self.assertEqual(self.codex_calls().count("resume sess-1"), 1, "no re-fire by the 15-minute floor")
+        self.box.put("again")
+        self.once()
+        self.assertEqual(self.codex_calls().count("resume sess-1"), 2)
+
+    def test_the_resume_floor_stays_for_a_harness_that_reports_its_end(self):
+        self.registry('name = "steward"\nrelaunch = "on"')
+        self.set_agents([{"name": "steward", "sessionId": "SID-1", "status": "idle"}])
+        self.once()
+        self.set_agents([])
+        self.once()
+        self.assertEqual(self.n("--resume"), 1)
+        self.once()
+        self.assertEqual(self.n("--resume"), 1, "a repeated resume — not at once")
+        self.once(AIMOST_RESUME_RETRY_S="0")
+        self.assertEqual(self.n("--resume"), 2)
+
+    def test_a_fire_and_forget_not_read_feeds_the_streak_and_a_resume_never_does(self):
+        self.registry(self.codex_entry("steward"))
+        self.once()
+        self.codex_calls()
+        self.assertIn("steward.verify", " ".join(x.name for x in paths.inbox_dir().iterdir()))
+        self.once(AIMOST_WAKE_VERIFY_S="0")
+        self.assertIn("NOT read within", self.dlog())
+        self.assertEqual(self.streaks()["steward" + SEP + "adapter"]["streak"], 1)
+        self.box.unread(ack=True)     # a read one ends it
+        self.box.put("again")
+        self.once()
+        self.codex_calls()
+        self.box.unread(ack=True)
+        self.once()
+        self.assertNotIn("steward" + SEP + "adapter", self.streaks())
+        # a Claude resume that never lands: logged, the streak stays out
+        self.registry('name = "steward"\nrelaunch = "on"')
+        self.box.put("more")
+        self.once()
+        self.once(AIMOST_WAKE_VERIFY_S="0")
+        self.assertEqual([k for k in self.streaks() if k.endswith("adapter")], [])
+
+    def test_a_detached_launch_is_a_transient_unit_with_the_same_memory_cap(self):
+        with mock.patch.object(dispatch, "_scope_available", return_value=True), \
+                mock.patch.object(dispatch.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            self.assertEqual(dispatch.wake_detached("r1", ["codex", "exec"], "/srv/x"), 0)
+        argv = run.call_args[0][0]
+        self.assertEqual(argv[:3], ["systemd-run", "--user", "--quiet"])
+        self.assertNotIn("--scope", argv)
+        self.assertIn("MemoryMax=4G", argv)
+        self.assertIn("--working-directory=/srv/x", argv)
+        self.assertEqual(argv[argv.index("--") + 1:], ["codex", "exec"])
+        self.assertNotIn("timeout", [k for k in run.call_args[1] if run.call_args[1][k] is None])
+
+    def test_a_detached_launch_that_cannot_start_is_a_failure_retried_next_pass(self):
+        self.registry(self.codex_entry("steward"))
+        with mock.patch.object(dispatch, "wake_detached", return_value=127):
+            self.once()
+            self.once()
+        self.assertEqual(self.streaks()["steward" + SEP + "adapter"]["streak"], 2)
+        self.assertIn("failed to start", self.dlog())
+
+    # ── nobody to wake, asked of the adapter
+    def test_nobody_to_wake_asks_the_adapter_and_the_owner_hint_wins(self):
+        self.registry(self.codex_entry("steward", session=""))
+        self.box.put("two", via="chan9")
+        self.once()
+        self.assertFalse((self.tmp / "codex-calls").exists())
+        self.assertRegex(self.posted(), r"nobody to wake — no session with this name exists.*AIMOST_ROLE=steward")
+        self.box.put("three", via="chan9")
+        self.once(AIMOST_WAKE_HINT="`agent open {role}`")
+        self.assertRegex(self.posted().splitlines()[1], r"`agent open steward`")
+        self.assertNotIn("AIMOST_ROLE", self.posted().splitlines()[1])
+
+    def test_a_broken_adapter_feeds_the_streak_and_the_pass_goes_on(self):
+        d = self.tmp / "ad"
+        d.mkdir()
+        (d / "bad.py").write_text("raise RuntimeError('x')\n")
+        os.environ["AIMOST_ADAPTERS_DIR"] = str(d)
+        self.registry('name = "steward"\nadapter = "bad"', 'name = "side"\nrelaunch = "on"')
+        self.session("side", sid="SID-2")
+        inbox.Inbox("side").put("x")
+        self.once()
+        self.assertEqual(self.streaks()["steward" + SEP + "adapter"]["streak"], 1)
+        self.assertEqual(self.n("--resume SID-2"), 1)
+
+    def test_a_third_party_liveness_harness_is_not_launched_over_a_live_session(self):
+        d = self.tmp / "ad"
+        d.mkdir()
+        (d / "lv.py").write_text("def live(name):\n    return LIVE[0]\nLIVE=['idle']\n"
+                                 "def wake(name, **kw):\n    open(%r, 'a').write('x'); return ['true'], '/'\n"
+                                 % str(self.tmp / "lv-calls"))
+        os.environ["AIMOST_ADAPTERS_DIR"] = str(d)
+        self.addCleanup(os.environ.pop, "AIMOST_ADAPTERS_DIR", None)
+        self.registry('name = "steward"\nadapter = "lv"\nrelaunch = "on"')
+        self.once()
+        self.assertFalse((self.tmp / "lv-calls").exists(), "live: nothing to launch")
+
+    def test_a_third_party_silent_query_leaves_only_its_role(self):
+        d = self.tmp / "ad"
+        d.mkdir()
+        (d / "lv.py").write_text("def live(name):\n    return None\n"
+                                 "def wake(name, **kw):\n    open(%r, 'a').write('x'); return ['true'], '/'\n"
+                                 % str(self.tmp / "lv-calls"))
+        os.environ["AIMOST_ADAPTERS_DIR"] = str(d)
+        self.addCleanup(os.environ.pop, "AIMOST_ADAPTERS_DIR", None)
+        self.registry('name = "steward"\nadapter = "lv"\nrelaunch = "on"')
+        self.once()
+        self.assertFalse((self.tmp / "lv-calls").exists())
 
 
 class OwnCommand(DispatchTest):
