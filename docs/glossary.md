@@ -5,9 +5,7 @@ Domain words are plain prose and are defined here once; each entry points to the
 A document links a term at its first occurrence and uses plain words after that.
 
 ### adapter
-The bridge-side knowledge of one harness: how to launch a named session again and, when the harness can say it,
-whether that session is live; the bridge bundles adapters for the harnesses it ships support for, and anyone can
-add one without touching the bridge.
+The bridge-side knowledge of one harness: how to launch a named session again and, when the harness can say it, whether that session is live; the bridge bundles adapters for the harnesses it ships support for, and anyone can add one without touching the bridge.
 Defined in: [`openspec/specs/delivery/spec.md`](../openspec/specs/delivery/spec.md).
 
 ### bot prefix
