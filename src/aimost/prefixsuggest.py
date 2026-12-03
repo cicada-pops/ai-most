@@ -143,8 +143,8 @@ def card_text(old: str, new: str, text: str, refusal: str) -> str:
 
 
 # ── the card ─────────────────────────────────────────────────────────────────────────────────────────────────────────
-def post_card(link, old: str, new: str) -> None:
-    text, pairs, refusal = dry_run(link, old, new)
+def post_card(link, old: str, new: str, dry: Optional[Tuple[str, List[dict], str]] = None) -> None:
+    text, pairs, refusal = dry or dry_run(link, old, new)
     role = _poster_role(link, pairs)
     if not role:
         return
@@ -164,7 +164,8 @@ def post_card(link, old: str, new: str) -> None:
         props.update({"attachments": atts, P("question"): qid, P("ask"): spec})
     post = link.api("POST", "/posts", {"channel_id": cid, "message": message, "props": props}, who=role)
     _save(link.name, {"old": old, "new": new, "pairs": pairs, "fp": fingerprint(old, new, pairs), "q": qid,
-                      "post": post["id"], "channel": cid, "role": role, "answer": "", "at": int(time.time())})
+                      "post": post["id"], "channel": cid, "role": role, "answer": "", "refusal": refusal,
+                      "at": int(time.time())})
     log(f"[{link.name}] the owner's login changed ({old} → {new}): the prefix rename is suggested, "
         f"{'no button — ' + refusal if refusal else str(len(pairs)) + ' bot(s)'}")
 
@@ -186,7 +187,14 @@ def check(link) -> None:
         return                         # a batch of this prefix is under way: the run is the answer
     m = _load(link.name)
     if m and m.get("old") == old and m.get("new") == new and m.get("post"):
-        return                         # once per change — also after "Not now"
+        if m.get("q") or m.get("answer"):
+            return                     # once per change — also after "Not now"
+        dry = dry_run(link, old, new)  # a refusal card has no button: offer the rename once the cause is gone
+        if dry[2]:
+            return
+        _supersede(link, m, "the cause of the refusal is gone")
+        post_card(link, old, new, dry)
+        return
     post_card(link, old, new)
 
 

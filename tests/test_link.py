@@ -647,6 +647,23 @@ class PrefixSuggest(PrefixWorld):
         self.assertIn("3 bot(s)", last["message"])
 
 
+    def test_a_refusal_card_is_offered_again_once_the_cause_is_gone(self):
+        p = self.chat.user("anna-review")                      # a taken target: a card without a button
+        x = self.link()
+        prefixsuggest.tick(x, now=1000.0)
+        (refusal,) = [q for q in self.chat.posts.values() if "Your login changed" in q["message"]]
+        prefixsuggest.tick(x, now=1000.0 + prefixsuggest.CHECK_S + 1)
+        self.assertEqual(len(self.chat.posts), 1, "still refused for the same cause: no second card")
+        self.chat.users[p]["username"] = "zz-moved"            # the owner fixed it
+        prefixsuggest.tick(x, now=1000.0 + 2 * prefixsuggest.CHECK_S + 2)
+        (card,) = self.cards()
+        self.assertIn("Replaced", self.chat.posts[refusal["id"]]["message"], "the refusal card says it is replaced")
+        self.assertIn("@ann-review → @anna-review", card["message"], "a card with the button")
+        self.press(x, self.ann, 2)                             # Not now: nothing more after it
+        prefixsuggest.tick(x, now=1000.0 + 3 * prefixsuggest.CHECK_S + 3)
+        self.assertEqual(len(self.cards()), 1)
+
+
 class PrefixSuggestBotToken(PrefixWorld):
     """A machine with only the bots' tokens — what a bridge has without an admin token: no bot record is readable
     (design Q13), so the owner comes from the memory and the card names this machine's roles."""
