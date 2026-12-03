@@ -68,6 +68,11 @@ def _env_f(name: str, default: float) -> float:
         return default
 
 
+def wake_timeout() -> float:
+    """The bound of one launch and of every call into an adapter (AIMOST_WAKE_TIMEOUT_S, 60 s)."""
+    return _env_f("AIMOST_WAKE_TIMEOUT_S", 60)
+
+
 def claude_bin() -> str:
     return os.environ.get("AIMOST_CLAUDE_BIN") or "claude"
 
@@ -87,6 +92,27 @@ def _cmd_text(cmd: List[str]) -> str:
     return " ".join(shlex.quote(x) for x in cmd)
 
 
+def _write_json(f: Path, obj) -> None:
+    """Atomically (a torn file would read as "no state" and repeat the DM)."""
+    try:
+        tmp = f.with_name(f.name + ".tmp")
+        tmp.write_text(json.dumps(obj), encoding="utf-8")
+        tmp.replace(f)
+    except OSError:
+        pass
+
+
+def _read_json(f: Path) -> dict:
+    try:
+        d = json.loads(f.read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+_DM_RETRY_S = 600   # an unsent registry DM is tried again after this pause, not every 5-second pass
+
+
 def _alert_state_file() -> Path:
     return paths.private_dir(paths.inbox_dir()) / "registry-alert.json"
 
@@ -99,20 +125,19 @@ def _unreadable_registry(p: Path, r) -> None:
     except OSError:
         digest = "unreadable"
     f = _alert_state_file()
-    try:
-        if json.loads(f.read_text(encoding="utf-8")).get("hash") == digest:
-            return
-    except (OSError, ValueError):
-        pass
-    try:
-        f.write_text(json.dumps({"hash": digest}), encoding="utf-8")
-    except OSError:
-        pass
-    log(f"ALERT wake registry {p} does not load — nobody is woken: {r.error}")
+    st = _read_json(f)
+    now = time.time()
+    same = st.get("hash") == digest
+    if same and (st.get("sent") or now - float(st.get("tried") or 0) < _DM_RETRY_S):
+        return
+    if not same:
+        log(f"ALERT wake registry {p} does not load — nobody is woken: {r.error}")
     text = (f"🔁 The wake registry {p} cannot be read, so the dispatcher wakes nobody: {r.error}. "
             "Fix the file (`aimost wake show` says what it sees); this message comes again only after the file changes.")
-    if not _dm_owner(text):
-        log("wake registry: the DM to the owner did not go out (no relay bot, or the post failed)")
+    sent = _dm_owner(text)
+    if not sent:
+        log("wake registry: the DM to the owner did not go out (no relay bot, or the post failed), tried again later")
+    _write_json(f, {"hash": digest, "sent": sent, "tried": now})   # after the DM: an unsent one is tried again
 
 
 def _dm_owner(text: str) -> bool:
@@ -157,14 +182,12 @@ def _tell_unknown_fields(p: Path, unknown: Dict[str, dict]) -> None:
         digest = hashlib.sha256(p.read_bytes()).hexdigest()
     except OSError:
         digest = "unreadable"
-    try:
-        st = json.loads(f.read_text(encoding="utf-8"))
-        if not isinstance(st, dict):
-            st = {}
-    except (OSError, ValueError):
-        st = {}
+    old = _read_json(f)
+    st = json.loads(json.dumps(old))
     if st.get("hash") != digest:
-        st["hash"], st["dm"] = digest, []
+        st["hash"], st["dm"], st["tried"] = digest, [], {}
+    st.setdefault("dm", [])
+    tried = {k: v for k, v in (st.get("tried") or {}).items() if k in unknown}
     alerts = {k: v for k, v in (st.get("alert") or {}).items() if k in unknown}
     now = time.time()
     for role, e in sorted(unknown.items()):
@@ -173,18 +196,19 @@ def _tell_unknown_fields(p: Path, unknown: Dict[str, dict]) -> None:
             alerts[role] = now
             log(f"ALERT wake registry {p}: the entry {role!r} has fields this bridge does not know ({fields}) — "
                 f"{role} is not woken")
-        if role not in st["dm"]:
-            st["dm"].append(role)
+        if role not in st["dm"] and now - float(tried.get(role, 0)) >= _DM_RETRY_S:
             text = (f"🔁 The wake registry {p} has an entry for {role} with fields this bridge does not know ({fields}), "
                     f"so {role} is not woken. Update the bridge or remove the field (`aimost wake show` says what it "
                     "sees); this message comes again only after the file changes.")
-            if not _dm_owner(text):
-                log("wake registry: the DM to the owner did not go out (no relay bot, or the post failed)")
-    st["alert"] = alerts
-    try:
-        f.write_text(json.dumps(st), encoding="utf-8")
-    except OSError:
-        pass
+            if _dm_owner(text):
+                st["dm"].append(role)   # remembered only once it went out: an unsent DM is tried again
+                tried.pop(role, None)
+            else:
+                tried[role] = now
+                log("wake registry: the DM to the owner did not go out (no relay bot, or the post failed), tried again later")
+    st["alert"], st["tried"] = alerts, tried
+    if st != old:
+        _write_json(f, st)
 
 
 def _load_registry() -> Tuple[Dict[str, dict], Set[str]]:
@@ -295,17 +319,28 @@ def _reap() -> None:
     _children[:] = [c for c in _children if c.poll() is None]
 
 
+def _detached_env(name: str) -> Dict[str, str]:
+    """What a detached launch gets, the same on both paths (a transient unit and the plain child): the dispatcher's
+    PATH and PYTHONPATH, its bridge settings (``AIMOST_*``), HOME and the XDG dirs — not the rest of its environment —
+    and ``AIMOST_ROLE``, by which the resumed session's hook names its role."""
+    keep = {k: v for k, v in os.environ.items()
+            if k in ("PATH", "PYTHONPATH", "HOME", "LANG") or k.startswith(("AIMOST_", "XDG_"))}
+    keep["AIMOST_ROLE"] = name
+    return keep
+
+
 def wake_detached(name: str, argv: List[str], cwd: str) -> int:
     """Start a fire-and-forget launch and do not await it: no exit code to judge, no timeout (the inbox cursor is the
     verdict). With a user systemd it is a transient unit with the same memory cap (a detached launch cannot ride
     ``systemd-run --scope``, which stays attached to the dispatcher); the return code is only that of the hand-off —
-    0 enqueued/started, 127 not startable."""
-    env = dict(os.environ, AIMOST_ROLE=name)   # the resumed session's hook names its role by it
+    0 enqueued/started, 124 the hand-off did not answer (the unit may be queued: the caller does not launch again),
+    127 not startable."""
+    env = _detached_env(name)
     if _scope_available():
         unit = f"aimost-wake-{re.sub(r'[^A-Za-z0-9_-]', '_', name)}-{time.time_ns()}"
-        argv = ["systemd-run", "--user", "--quiet", "--collect", f"--unit={unit}", f"--working-directory={cwd}",
-                f"--setenv=AIMOST_ROLE={name}", f"--setenv=PATH={os.environ.get('PATH', '')}",
-                "-p", f"MemoryMax={os.environ.get('AIMOST_WAKE_MEM', '4G')}", "-p", "MemorySwapMax=0", "--"] + argv
+        argv = ["systemd-run", "--user", "--quiet", "--collect", f"--unit={unit}", f"--working-directory={cwd}"] + \
+            [f"--setenv={k}={v}" for k, v in sorted(env.items())] + \
+            ["-p", f"MemoryMax={os.environ.get('AIMOST_WAKE_MEM', '4G')}", "-p", "MemorySwapMax=0", "--"] + argv
         try:
             return subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=30).returncode
         except subprocess.TimeoutExpired:
@@ -335,10 +370,13 @@ def _write(p: Path, *fields) -> None:
 
 
 def armed(box: inbox.Inbox, mode: str) -> None:
+    # a launch still waiting for its verdict is judged by the cursor now, before this one overwrites it: with events
+    # outpacing the window every launch would otherwise lose its verdict, and the streak never grows
+    verify(box, final=True)
     _write(box.dir / f"{box.name}.verify", int(time.time()), box.cursor(), mode)
 
 
-def verify(box: inbox.Inbox) -> None:
+def verify(box: inbox.Inbox, final: bool = False) -> None:
     """Did the wake land: only a moved cursor proves it (a launched ``claude -p`` may be held by the permission mode).
     The verdict of a fire-and-forget adapter launch (mode ``adapter:<name>``) also feeds the failure streak — for it the
     cursor is the only evidence."""
@@ -355,7 +393,7 @@ def verify(box: inbox.Inbox) -> None:
         vf.unlink(missing_ok=True)
         if fed:
             _feed_streak(box, mode[len("adapter:"):], True)
-    elif age >= _env_f("AIMOST_WAKE_VERIFY_S", 300):
+    elif final or age >= _env_f("AIMOST_WAKE_VERIFY_S", 300):
         # a message wake can also die silently in the receiver: Claude Code holds an inbound inter-session
         # message for review when the sender's permission mode class differs (crossSessionInbound) — name it
         hint = (" — a held inbound message? the receiver gates cross-session messages unless its settings "
@@ -499,7 +537,20 @@ def pass_once() -> None:
         try:
             _one(box, n, agents, wl.get(name) or {"listed": False, "model": None, "cmd": None})
         except Exception as e:   # one role's failure must not stop the pass for the others
-            log(f"wake {name}: failed — {type(e).__name__}: {' '.join(str(e).split())[:200]}")
+            _role_bug(box, n, e)
+
+
+def _role_bug(box: inbox.Inbox, n: int, e: Exception) -> None:
+    """A bug while handling one role: one log line, a streak failure, and the wake floor stamped — so it is not repeated
+    every 5-second pass (nor a DM sent before the failure repeated)."""
+    name = box.name
+    log(f"wake {name}: failed — {type(e).__name__}: {' '.join(str(e).split())[:200]}")
+    try:
+        w = _read(box.dir / f"{name}.woke")
+        _write(box.dir / f"{name}.woke", int(w[0]) if w else 0, int(time.time()))
+        wake_failed(name, "internal", box, n)
+    except Exception:
+        pass
 
 
 def _hourly(p: Path) -> bool:
@@ -567,15 +618,12 @@ def _one(box: inbox.Inbox, n: int, agents: Optional[list], entry: dict) -> None:
     elif own_list:
         st = "silent" if silent else status(agents, name)
     else:
-        try:
-            st = mod.live(name)   # type: ignore[union-attr]
-        except Exception:
-            st = None
-        if st not in ("none", "idle", "busy", "waiting"):
-            st = "silent"
+        st = _adapter_live(box, n, mod, aname, prev, now)
     if st == "silent":
         return   # Claude roles (and any harness whose liveness query is silent) wait for the next pass
-    relaunch = str(entry.get("relaunch") or "warn") if (registered and has_live) else "on"
+    # an adapter that does not load cannot say whether it has liveness: only an explicit `off` is still honoured for it
+    broken_off = registered and cmd is None and mod is None and entry.get("relaunch") == "off"
+    relaunch = str(entry.get("relaunch") or "warn") if (registered and (has_live or broken_off)) else "on"
     if total <= prev:
         # the 15-minute resume floor is for harnesses that report their end; a fire-and-forget role is re-fired only per
         # batch of new events
@@ -646,17 +694,18 @@ def _one(box: inbox.Inbox, n: int, agents: Optional[list], entry: dict) -> None:
         orphan(box, n, "it is not in the wake list", _claude_hint(name))
         _write(woke, total, now, "orphan")
         return
-    if has_live and relaunch != "on":
+    if (has_live or broken_off) and relaunch != "on":
         if relaunch == "off":   # the owner chose this silence: no DM, no hint asked, the log says so once an hour
             if _hourly(box.dir / f"{name}.relaunch-log"):
                 log(f"{name}: closed, {n} in the inbox — relaunch is off for it, leaving it alone")
             return
         # warn: nothing launched, the owner told once per batch of new events (never by a timer)
         orphan(box, n, "its session is closed and the registry does not let the dispatcher resume it "
-                       "(`relaunch` is not `on` for the entry)", adapters.hint_of(mod, name))
+                       "(`relaunch` is not `on` for the entry; `aimost wake add " + name + " --relaunch on` lets it)",
+               adapters.hint_of(mod, name))
         _write(woke, total, now, "orphan")
         return
-    plan = adapters.attempt(box, entry, n, adapters.owner_flags(settings))
+    plan = adapters.attempt(box, entry, n, adapters.owner_flags(settings), mod=mod)
     if plan.kind == "failed":   # logged and fed to the streak by `attempt`; retried on the next pass
         _write(woke, prev, now)
         return
@@ -665,9 +714,13 @@ def _one(box: inbox.Inbox, n: int, agents: Optional[list], entry: dict) -> None:
         _write(woke, total, now, "orphan")
         return
     if plan.live:
-        if wake_run(name, plan.argv, cwd=plan.cwd) == 0:
+        rc = wake_run(name, plan.argv, cwd=plan.cwd, timeout=wake_timeout())
+        if rc == 0:
             log(f"wake {name} ({n}) — resume ({aname})")
             wake_ok(name, "resume")
+        elif rc == 124:   # a launch that never returns (no `--bg`): the adapter's defect, not the harness's
+            log(f"wake {name} — resume ({aname}) timed out after {wake_timeout():g} s, the command did not return")
+            wake_failed(name, adapters.KIND, box, n)
         else:
             log(f"wake {name} — resume ({aname}) failed")
             wake_failed(name, "resume", box, n)
@@ -675,14 +728,36 @@ def _one(box: inbox.Inbox, n: int, agents: Optional[list], entry: dict) -> None:
         armed(box, "resume")
         return
     # fire-and-forget: started, not awaited — the cursor verdict (`verify`) is the whole proof
-    if wake_detached(name, plan.argv, plan.cwd) == 0:
-        log(f"wake {name} ({n}) — {aname} launched detached")
+    rc = wake_detached(name, plan.argv, plan.cwd)
+    if rc in (0, 124):   # 124: the hand-off did not answer and the unit may be queued — never launched twice
+        log(f"wake {name} ({n}) — {aname} launched detached" + (" (the hand-off did not answer in time)" if rc else ""))
         _write(woke, total, now, "launch")
         armed(box, f"adapter:{aname}")
     else:
         log(f"wake {name} — {aname} launch failed to start, retry on the next pass")
         wake_failed(name, adapters.KIND, box, n)
         _write(woke, prev, now)
+
+
+def _adapter_live(box: inbox.Inbox, n: int, mod, aname: str, prev: int, now: int) -> str:
+    """A third-party adapter's ``live()``, bounded and never fatal: its answer, or ``silent`` — a raise or a hang is
+    logged in one line and counted as an ``adapter`` failure of this role (other roles go on), no answer is logged
+    hourly and counts nothing."""
+    name = box.name
+    try:
+        st = adapters.bounded(mod.live, wake_timeout(), "live()", name)
+    except (Exception, SystemExit) as e:
+        why = str(e) if isinstance(e, adapters.AdapterError) else \
+            f"live() raised {type(e).__name__}: {' '.join(str(e).split())[:200]}"
+        log(f"wake {name} — adapter {aname!r} {why}, the role is not woken")
+        wake_failed(name, adapters.KIND, box, n)
+        _write(box.dir / f"{name}.woke", prev, now)   # the wake floor spaces the repeats
+        return "silent"
+    if st not in ("none", "idle", "busy", "waiting"):
+        if _hourly(box.dir / f"{name}.live-log"):
+            log(f"wake {name} — adapter {aname!r} live() did not answer, the role is left alone")
+        return "silent"
+    return st
 
 
 def _claude_hint(name: str) -> Optional[str]:

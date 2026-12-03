@@ -436,7 +436,8 @@ class Policy(DispatchTest):
         self.box.put("more")
         self.once()
         self.once(AIMOST_WAKE_VERIFY_S="0")
-        self.assertEqual([k for k in self.streaks() if k.endswith("adapter")], [])
+        self.assertIn("NOT read within", self.dlog().splitlines()[-1])
+        self.assertEqual(self.streaks(), {}, "a NOT-read resume leaves every streak key untouched")
 
     def test_a_detached_launch_is_a_transient_unit_with_the_same_memory_cap(self):
         with mock.patch.object(dispatch, "_scope_available", return_value=True), \
@@ -449,7 +450,8 @@ class Policy(DispatchTest):
         self.assertIn("MemoryMax=4G", argv)
         self.assertIn("--working-directory=/srv/x", argv)
         self.assertEqual(argv[argv.index("--") + 1:], ["codex", "exec"])
-        self.assertNotIn("timeout", [k for k in run.call_args[1] if run.call_args[1][k] is None])
+        self.assertEqual(run.call_args[1].get("timeout"), 30, "the hand-off alone is bounded, the launch is not awaited")
+        self.assertIn("--setenv=AIMOST_ROLE=r1", argv)
 
     def test_a_detached_launch_that_cannot_start_is_a_failure_retried_next_pass(self):
         self.registry(self.codex_entry("steward"))
@@ -495,17 +497,224 @@ class Policy(DispatchTest):
         self.once()
         self.assertFalse((self.tmp / "lv-calls").exists(), "live: nothing to launch")
 
+    def lv_adapter(self, live_body, name="lv"):
+        d = self.tmp / "ad"
+        d.mkdir(exist_ok=True)
+        (d / f"{name}.py").write_text(
+            f"def live(name):\n{live_body}\n"
+            "def wake(name, **kw):\n    open(%r, 'a').write(name + '\\n'); return ['true'], '/'\n"
+            % str(self.tmp / f"{name}-calls"))
+        os.environ["AIMOST_ADAPTERS_DIR"] = str(d)
+        self.addCleanup(os.environ.pop, "AIMOST_ADAPTERS_DIR", None)
+
+    def lv_calls(self, name="lv"):
+        try:
+            return (self.tmp / f"{name}-calls").read_text().split()
+        except FileNotFoundError:
+            return []
+
     def test_a_third_party_silent_query_leaves_only_its_role(self):
+        self.lv_adapter("    return None")
+        self.registry('name = "steward"\nadapter = "lv"\nrelaunch = "on"', 'name = "side"\nrelaunch = "on"')
+        self.session("side", sid="SID-2")
+        inbox.Inbox("side").put("x")
+        self.once()
+        self.assertEqual(self.lv_calls(), [], "the silent role is not launched")
+        self.assertEqual(self.n("--resume SID-2"), 1, "the other role still gets woken")
+        self.assertRegex(self.dlog(), r"wake steward — adapter 'lv' live\(\) did not answer")
+        self.assertEqual(self.streaks(), {}, "an unanswered query is not a failure")
+
+    def test_a_third_party_live_that_raises_is_logged_fed_and_isolated(self):
+        self.lv_adapter("    raise RuntimeError('boom')")
+        self.registry('name = "steward"\nadapter = "lv"\nrelaunch = "on"', 'name = "side"\nrelaunch = "on"')
+        self.session("side", sid="SID-2")
+        self.box.put("two", via="chan9")
+        inbox.Inbox("side").put("first")
+        for _ in range(6):
+            self.once()
+            inbox.Inbox("side").put("again")
+        self.assertEqual(self.lv_calls(), [])
+        self.assertRegex(self.dlog(), r"wake steward — adapter 'lv' live\(\) raised RuntimeError: boom")
+        self.assertEqual(self.streaks()["steward" + SEP + "adapter"]["streak"], 6)
+        self.assertEqual(self.posted().count("in a row"), 1, "the fifth failure alerts the owner once")
+        self.assertEqual(self.n("--resume SID-2"), 6, "the other role is woken on every pass")
+
+    def test_a_third_party_live_that_hangs_is_bounded(self):
+        self.lv_adapter("    import time; time.sleep(30)")
+        self.registry('name = "steward"\nadapter = "lv"\nrelaunch = "on"')
+        t = time.time()
+        self.once(AIMOST_WAKE_TIMEOUT_S="1")
+        self.assertLess(time.time() - t, 10)
+        self.assertRegex(self.dlog(), r"live\(\) did not return within 1 s")
+        self.assertEqual(self.streaks()["steward" + SEP + "adapter"]["streak"], 1)
+
+    # ── a re-armed verdict is not lost
+    def test_every_launch_gets_its_verdict_when_events_outpace_the_window(self):
+        self.registry(self.codex_entry("steward"))
+        for i in range(4):          # a new event before each 300 s window ends; the session never reads
+            self.once()
+            self.codex_calls()
+            self.box.put(f"e{i}")
+        self.once()
+        self.assertEqual(self.codex_calls().count("resume sess-1"), 5)
+        self.assertEqual(self.dlog().count("NOT read"), 4)
+        self.assertEqual(self.streaks()["steward" + SEP + "adapter"]["streak"], 4)
+        self.assertNotIn("steward — read within", self.dlog())
+
+    def test_a_read_launch_survives_a_rearm_as_read(self):
+        self.registry(self.codex_entry("steward"))
+        self.once()
+        self.codex_calls()
+        self.box.unread(ack=True)
+        self.box.put("again")
+        self.once()
+        self.assertEqual(self.dlog().count("steward — read within"), 1)
+        self.assertNotIn("NOT read", self.dlog())
+
+    # ── the launch of a liveness adapter is bounded
+    def test_a_synchronous_launch_that_never_returns_does_not_stall_the_pass(self):
         d = self.tmp / "ad"
         d.mkdir()
-        (d / "lv.py").write_text("def live(name):\n    return None\n"
-                                 "def wake(name, **kw):\n    open(%r, 'a').write('x'); return ['true'], '/'\n"
-                                 % str(self.tmp / "lv-calls"))
+        (d / "lv.py").write_text("def live(name):\n    return 'none'\n"
+                                 "def wake(name, **kw):\n    return ['sleep', '60'], '/'\n")
         os.environ["AIMOST_ADAPTERS_DIR"] = str(d)
         self.addCleanup(os.environ.pop, "AIMOST_ADAPTERS_DIR", None)
         self.registry('name = "steward"\nadapter = "lv"\nrelaunch = "on"')
+        t = time.time()
+        self.once(AIMOST_WAKE_TIMEOUT_S="1")
+        self.assertLess(time.time() - t, 10)
+        self.assertRegex(self.dlog(), r"wake steward — resume \(lv\) timed out after 1 s")
+        self.assertEqual(self.streaks()["steward" + SEP + "adapter"]["streak"], 1)
+
+    def test_a_wake_that_hangs_is_bounded(self):
+        d = self.tmp / "ad"
+        d.mkdir()
+        (d / "hang.py").write_text("def wake(name, **kw):\n    import time; time.sleep(30)\n")
+        os.environ["AIMOST_ADAPTERS_DIR"] = str(d)
+        self.addCleanup(os.environ.pop, "AIMOST_ADAPTERS_DIR", None)
+        self.registry('name = "steward"\nadapter = "hang"')
+        t = time.time()
+        self.once(AIMOST_WAKE_TIMEOUT_S="1")
+        self.assertLess(time.time() - t, 10)
+        self.assertRegex(self.dlog(), r"wake\(\) did not return within 1 s")
+        self.assertEqual(self.streaks()["steward" + SEP + "adapter"]["streak"], 1)
+
+    # ── one module decides policy and launch
+    def test_the_loaded_module_is_the_one_launched(self):
+        self.registry('name = "steward"\nrelaunch = "on"')
+        real = adapters.load
+        with mock.patch.object(adapters, "load", side_effect=real) as ld:
+            self.once()
+        self.assertEqual([c[0][0] for c in ld.call_args_list].count("claude"), 1)
+
+    def test_a_broken_adapter_with_relaunch_off_runs_nothing_and_counts_nothing(self):
+        d = self.tmp / "ad"
+        d.mkdir()
+        (d / "bad.py").write_text("raise RuntimeError('x')\n")
+        os.environ["AIMOST_ADAPTERS_DIR"] = str(d)
+        self.addCleanup(os.environ.pop, "AIMOST_ADAPTERS_DIR", None)
+        self.registry('name = "steward"\nadapter = "bad"\nrelaunch = "off"')
+        for _ in range(3):
+            self.once()
+        self.assertEqual(self.streaks(), {})
+        self.assertIn("relaunch is off", self.dlog())
+
+    # ── the detached hand-off
+    def test_a_detached_unit_and_the_fallback_get_the_same_environment(self):
+        with mock.patch.dict(os.environ, {"PYTHONPATH": "/opt/aimost/src", "AIMOST_STATE": "/s", "SECRET_KEY": "k"}):
+            with mock.patch.object(dispatch, "_scope_available", return_value=True), \
+                    mock.patch.object(dispatch.subprocess, "run") as run:
+                run.return_value.returncode = 0
+                dispatch.wake_detached("r1", ["codex"], "/srv/x")
+            argv = run.call_args[0][0]
+            with mock.patch.object(dispatch, "_scope_available", return_value=False), \
+                    mock.patch.object(dispatch.subprocess, "Popen") as po:
+                dispatch.wake_detached("r1", ["codex"], "/srv/x")
+            fb = po.call_args[1]["env"]
+        setenv = {a[len("--setenv="):].split("=", 1)[0]: a[len("--setenv="):].split("=", 1)[1] for a in argv if a.startswith("--setenv=")}
+        for k in ("PYTHONPATH", "AIMOST_STATE", "PATH"):
+            self.assertIn(k, setenv)
+            self.assertIn(k, fb)
+        self.assertEqual((setenv["AIMOST_ROLE"], fb["AIMOST_ROLE"]), ("r1", "r1"))
+        self.assertNotIn("SECRET_KEY", setenv)
+        self.assertNotIn("SECRET_KEY", fb)
+
+    def test_a_timed_out_hand_off_is_not_launched_a_second_time(self):
+        self.registry(self.codex_entry("steward"))
+        with mock.patch.object(dispatch, "wake_detached", return_value=124) as wd:
+            self.once()
+            self.once()
+            self.box.put("two")
+            self.once()
+        self.assertEqual(wd.call_count, 2, "once per batch, no retry of an unknown hand-off")
+        self.assertIn("steward.verify", " ".join(x.name for x in paths.inbox_dir().iterdir()))
+
+    # ── a bug in one role
+    def test_a_bug_in_one_role_is_logged_fed_and_throttled(self):
+        self.registry('name = "steward"\nrelaunch = "on"')
+        with mock.patch.object(adapters, "attempt", side_effect=RuntimeError("bug")):
+            self.once(AIMOST_WAKE_MIN_S="120")
+            self.once(AIMOST_WAKE_MIN_S="120")
+            self.once(AIMOST_WAKE_MIN_S="120")
+        self.assertEqual(self.dlog().count("failed — RuntimeError: bug"), 1, "the floor throttles the repeat")
+        self.assertEqual(self.streaks()["steward" + SEP + "internal"]["streak"], 1)
+
+    # ── the registry's own alerts
+    def unknown_registry(self):
+        paths.wake_list().write_text('version = 1\n\n[[entry]]\nname = "steward"\nsandbox = "x"\n')
+
+    def test_an_unsent_unknown_field_dm_is_retried_not_forgotten(self):
+        self.unknown_registry()
+        with mock.patch.object(dispatch, "_dm_owner", return_value=False) as dm:
+            self.once()
+        self.assertEqual(dm.call_count, 1)
+        self.assertEqual(json.loads((paths.inbox_dir() / "registry-unknown.json").read_text())["dm"], [])
+        st = paths.inbox_dir() / "registry-unknown.json"
+        d = json.loads(st.read_text())
+        d["tried"] = {"steward": 1}
+        st.write_text(json.dumps(d))
+        with mock.patch.object(dispatch, "_dm_owner", return_value=True) as dm:
+            self.once()
+            self.once()
+        self.assertEqual(dm.call_count, 1, "the retry goes out and is then remembered")
+        self.assertEqual(json.loads(st.read_text())["dm"], ["steward"])
+
+    def test_the_unknown_state_is_written_only_when_it_changes(self):
+        self.unknown_registry()
+        with mock.patch.object(dispatch, "_dm_owner", return_value=True):
+            self.once()
+            st = paths.inbox_dir() / "registry-unknown.json"
+            m = st.stat().st_mtime_ns
+            time.sleep(0.02)
+            self.once()
+        self.assertEqual(st.stat().st_mtime_ns, m)
+        self.assertEqual([p.name for p in paths.inbox_dir().glob("registry-unknown.json*")], ["registry-unknown.json"])
+
+    def test_an_unsent_unreadable_registry_dm_is_retried(self):
+        paths.wake_list().write_text("version = 1\n[[entry]\n")
+        with mock.patch.object(dispatch, "_dm_owner", return_value=False) as dm:
+            self.once()
+            self.once()
+        self.assertEqual(dm.call_count, 1, "a failed DM is retried only after a pause, not every pass")
+        self.assertEqual(self.dlog().count("ALERT"), 1)
+        f = paths.inbox_dir() / "registry-alert.json"
+        d = json.loads(f.read_text())
+        self.assertFalse(d["sent"])
+        d["tried"] = 1
+        f.write_text(json.dumps(d))
+        with mock.patch.object(dispatch, "_dm_owner", return_value=True) as dm:
+            self.once()
+            self.once()
+        self.assertEqual(dm.call_count, 1)
+        self.assertEqual(self.dlog().count("ALERT"), 1)
+
+    # ── the knob is taught
+    def test_the_claude_hint_and_the_warn_dm_teach_the_relaunch_knob(self):
+        self.assertIn("aimost wake add steward --relaunch on", adapters.load("claude").hint("steward"))
+        self.registry('name = "steward"')
+        self.box.put("two", via="chan9")
         self.once()
-        self.assertFalse((self.tmp / "lv-calls").exists())
+        self.assertIn("aimost wake add steward --relaunch on", self.posted())
 
 
 class OwnCommand(DispatchTest):

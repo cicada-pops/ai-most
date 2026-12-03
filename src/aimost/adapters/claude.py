@@ -52,7 +52,7 @@ def live(name: str) -> Optional[str]:
 
 
 def hint(name: str) -> str:
-    return f"`claude -n {name}` in its directory, or `aimost wake add {name}`"
+    return f"`claude -n {name}` in its directory, or `aimost wake add {name} --relaunch on`"
 
 
 def wake(name: str, *, model: Optional[str], args: List[str], flags: dict, unread: int) -> Optional[Tuple[List[str], str]]:

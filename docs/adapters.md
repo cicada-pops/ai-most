@@ -37,6 +37,9 @@ The adapter also composes the text the session is told to read: the bare `/inbox
 `live(name)` returns `"none"`, `"idle"`, `"busy"` or `"waiting"`, or `None` when the query did not answer.
 `hint(name)` is optional; without it the DM names `aimost wake add <role>`.
 
+A detached launch gets the role in `AIMOST_ROLE` from the dispatcher, and the adapter's command must keep it in the environment of the session it starts, because the session's hook names its role by it.
+Every call into an adapter (`wake`, `live`, a synchronous launch) is bounded by `AIMOST_WAKE_TIMEOUT_S` (60 s); a call that raises or does not return is an `adapter` failure of that role and stops no one else.
+
 ## Discovery
 
 `aimost` looks for `<adapter>.py` in three places, in order, and the first hit wins:
@@ -148,8 +151,9 @@ A liveness harness whose resume is not read never counts toward the failure stre
 
 An adapter without `live` is fire-and-forget.
 The dispatcher starts the command detached and neither awaits it nor judges its exit code; there is no launch timeout.
+A launch whose hand-off times out is not repeated within the same batch, the cursor decides.
 The inbox cursor is the whole proof: if it moves within `AIMOST_WAKE_VERIFY_S` (300 s) the wake landed.
-A cursor that did not move counts as an `adapter` failure of the role, and five such failures in a row (`AIMOST_WAKE_ALERT_N`) make one ALERT line and one DM to the owner.
+A cursor that did not move, judged at the latest when the next launch replaces the pending one, counts as an `adapter` failure of the role, and five such failures in a row (`AIMOST_WAKE_ALERT_N`) make one ALERT line and one DM to the owner.
 A read wake ends the streak.
 A fire-and-forget role is re-fired only per batch of new events, never by the 15-minute timer.
 The only failure a detached launch can report before the hand-off is a missing executable, so an adapter checks for its binary and raises.

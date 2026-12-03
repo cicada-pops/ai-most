@@ -16,6 +16,9 @@ An adapter is a module, duck-typed — no base class, no version pin. It may def
     find(name) -> str | None         optional; the harness session the role resolves to
     hint(name) -> str                optional; the command that starts the role (the "nobody to wake" DM)
 
+A launch that runs detached gets the role in ``AIMOST_ROLE`` from the dispatcher, and an adapter's command must keep it
+in the environment of the session it starts, because the session's hook names its role by it.
+
 Anything else a module carries is ignored by the dispatcher. Discovery order: ``$AIMOST_ADAPTERS_DIR``, then
 ``~/.config/aimost/adapters/``, then the bundled ones. A module that fails to import or raises unwakes only its role,
 with a one-line reason in the dispatch log, and feeds the wake-failure streak (kind ``adapter``).
@@ -27,6 +30,7 @@ import importlib
 import importlib.util
 import os
 import shlex
+import threading
 from pathlib import Path
 from types import ModuleType
 from typing import Callable, Dict, List, Optional, Tuple
@@ -75,6 +79,27 @@ def load(name: str) -> ModuleType:
     raise AdapterError(f"adapter {name!r} not found (looked in {', '.join(map(str, search_dirs()))} and the bundled ones)")
 
 
+def bounded(fn: Callable, timeout: float, what: str, *args, **kw):
+    """``fn(*args, **kw)`` in a daemon thread, awaited at most ``timeout`` s: an adapter call that never returns cannot
+    hang the dispatcher's loop. Raises AdapterError on the timeout (the thread is abandoned — it cannot be killed) and
+    re-raises what ``fn`` raised."""
+    box: Dict[str, object] = {}
+
+    def run() -> None:
+        try:
+            box["v"] = fn(*args, **kw)
+        except BaseException as e:   # handed to the caller's thread
+            box["e"] = e
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    t.join(timeout)
+    if t.is_alive():
+        raise AdapterError(f"{what} did not return within {timeout:g} s")
+    if "e" in box:
+        raise box["e"]   # type: ignore[misc]
+    return box.get("v")
+
+
 def has_live(mod: ModuleType) -> bool:
     return callable(getattr(mod, "live", None))
 
@@ -116,21 +141,23 @@ class Plan:
         return f"Plan({self.kind}, argv={self.argv}, cwd={self.cwd!r}, reason={self.reason!r})"
 
 
-def attempt(box: "inbox.Inbox", entry: dict, unread: int, flags: Optional[Dict[str, object]] = None) -> Plan:
+def attempt(box: "inbox.Inbox", entry: dict, unread: int, flags: Optional[Dict[str, object]] = None,
+            mod: Optional[ModuleType] = None) -> Plan:
     """Build the closed launch of ``box``'s role through the adapter its registry entry names (``claude`` when none).
+    ``mod`` is the module the caller already loaded and decided policy on (loaded here only when not given).
     Never raises: a module that fails to load or raises, or an adapter that cannot start (no binary), is logged in one
     line and counted as an ``adapter`` failure of this role — other roles and the loop are untouched."""
     from .. import dispatch
     name = box.name
     aname = entry.get("adapter") or "claude"
-    mod: Optional[ModuleType] = None
     try:
-        mod = load(str(aname))
+        mod = mod if mod is not None else load(str(aname))
         w: Optional[Callable] = getattr(mod, "wake", None)
         if not callable(w):
             raise AdapterError(f"adapter {aname!r} has no wake()")
-        got = w(name, model=entry.get("model"), args=list(entry.get("args") or []),
-                flags=flags if flags is not None else owner_flags(), unread=unread)
+        got = bounded(w, dispatch.wake_timeout(), "wake()", name, model=entry.get("model"),
+                      args=list(entry.get("args") or []), flags=flags if flags is not None else owner_flags(),
+                      unread=unread)
         if got is None:
             return Plan("nobody", hint=hint_of(mod, name), module=mod, live=has_live(mod),
                         reason="no session of that name")
