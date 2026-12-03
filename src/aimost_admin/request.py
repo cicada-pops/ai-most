@@ -82,10 +82,13 @@ def claim(conn: dict, request_id: str) -> str:
 
 
 def bot_request(conn: dict, role_bot: str, owner: str, desc: str, channels, enable: bool, delete: bool = False,
-                origin: Optional[str] = None) -> dict:
+                origin: Optional[str] = None, rename: Optional[str] = None) -> dict:
     """The request ``aimost bot add``/``rm`` sends without an admin token: create a role's bot, enable a disabled one,
-    or retire one."""
+    or retire one, or rename one to the login ``rename``."""
     who = origin or conn.get("OWNER") or owner
+    if rename:
+        return {"action": "bot-rename", "origin": who, "why": f"rename the role bot {role_bot} to {rename}",
+                "target": {"username": role_bot, "new_username": rename}}
     if enable:
         return {"action": "bot-enable", "origin": who, "why": f"enable the role bot {role_bot}",
                 "target": {"username": role_bot}}

@@ -26,6 +26,8 @@ class Chat:
         self.users, self.bots, self.teams, self.channels, self.members = {}, {}, {}, {}, {}
         self.posts, self.prefs, self.cats, self.tokens, self.team_members = {}, {}, {}, {}, {}
         self.calls = []
+        self.writes = []                 # (method, path, body) of every call that is not a GET
+        self.patch_quirk = None          # None | "silent" (200, nothing changed) | "applied_400" (changed, but answers 400)
         self.me = self.user("edge", bot=True)
         self.t = int(time.time() * 1000) - 50000   # ms, like Mattermost: the arbiter reads posts since "now - 60 s"
 
@@ -60,6 +62,8 @@ class Chat:
     # the API
     def __call__(self, method, path, body=None):
         self.calls.append((method, path))
+        if method != "GET":
+            self.writes.append((method, path, body))
         p, _, q = path.partition("?")
         qs = urllib.parse.parse_qs(q)
         m = lambda rx: re.fullmatch(rx, p)  # noqa: E731
@@ -117,8 +121,15 @@ class Chat:
             b = self.bots.get(m(rf"/bots/{I}").group(1))
             if not b:
                 raise err(path, 404)
+            new = (body or {}).get("username")
+            if new is not None and self.patch_quirk != "silent":
+                if any(u["username"] == new and u["id"] != b["user_id"] for u in self.users.values()):
+                    raise err(path, 400)            # the server: 400 app.user.save.username_exists.app_error
+                b["username"] = self.users[b["user_id"]]["username"] = new
+                if self.patch_quirk == "applied_400":
+                    raise err(path, 400)
             for k in ("display_name", "description"):
-                if body and k in body:
+                if body and k in body and self.patch_quirk != "silent":
                     b[k] = body[k]
             return b
         if method == "DELETE" and m(rf"/users/{I}"):

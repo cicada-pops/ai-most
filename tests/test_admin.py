@@ -299,6 +299,174 @@ class BotDelete(World):
         self.assertTrue(self.c.bots[self.bot_user]["delete_at"] == 0, "nothing was touched")
 
 
+class BotRename(World):
+    """``bot-rename``: the login changes in place by ``PUT /bots/{id}`` and is read again (admin spec, "Renaming a bot
+    keeps its account"); the read-back alone says whether a patch took effect."""
+
+    def setUp(self):
+        super().setUp()
+        self.bot_user = self.c.user("ann-ext-ai", bot=True, owner=self.ann)
+        self.c.bots[self.bot_user].update(display_name="ann-ext-ai", description="runs the outside models")
+        self.tok = self.c.token(self.bot_user)
+        self.post_of_bot = self.c.post(self.pub, self.bot_user, "hello")
+
+    def rename(self, new="ann-ai-delegate", old="ann-ext-ai", **kw):
+        return self.ask("bot-rename", {"username": old, "new_username": new}, **kw)
+
+    def patches(self):
+        return [w for w in self.c.writes if w[0] == "PUT" and w[1].startswith("/bots/")]
+
+    def refused(self, out, word):
+        self.assertIn("refused", out)
+        self.assertIn(word, out)
+        self.assertFalse([p for p in self.c.posts.values() if (p["props"] or {}).get(P("admin_confirm"))],
+                         "no confirmation post")
+        self.assertEqual(self.patches(), [], "nothing patched")
+        self.assertEqual(self.journal()[-1]["result"], "refused")
+
+    def test_rename_own(self):
+        self.assertIn("dry run ready", self.rename()[1])
+        msg = self.confirm_post()["message"]
+        self.assertIn("@ann-ext-ai", msg)
+        self.assertIn("@ann-ai-delegate", msg)
+        self.assertIn("Display name", msg)
+        self.assertIn("id, tokens, posts, threads, channels", msg)
+        self.assertIn("Old posts keep the text `@ann-ext-ai`", msg)
+        self.assertEqual(self.patches(), [], "a dry run writes nothing")
+        r = self.press()
+        self.assertIn("✅ done 1 of 1", r["update"]["message"])
+        self.assertEqual(self.c.users[self.bot_user]["username"], "ann-ai-delegate")
+        self.assertEqual(self.c.bots[self.bot_user]["display_name"], "ann-ai-delegate", "the default display name follows")
+        self.assertEqual(self.c.bots[self.bot_user]["description"], "runs the outside models")
+        self.assertEqual(self.patches()[0][2], {"username": "ann-ai-delegate", "display_name": "ann-ai-delegate"},
+                         "no description in the patch")
+        with self.assertRaises(Exception):
+            self.c("GET", "/users/username/ann-ext-ai")
+        self.assertTrue(self.c.tokens[self.tok]["is_active"])
+        self.assertIn(self.post_of_bot, self.c.posts)
+        self.assertEqual(self.journal()[-1]["result"], "done")
+
+    def test_display_name_kept(self):
+        self.c.bots[self.bot_user]["display_name"] = "Delegate"
+        self.rename()
+        self.press()
+        self.assertEqual(self.patches()[0][2], {"username": "ann-ai-delegate"}, "no display_name in the patch")
+        self.assertEqual(self.c.bots[self.bot_user]["display_name"], "Delegate")
+        self.assertIn("kept", self.confirm_post()["message"])
+
+    def test_refusals(self):
+        c = self.c
+        c.user("bob-ext-ai", bot=True, owner=self.bob)
+        c.user("helper", bot=True, owner=self.ann)
+        gone = c.user("ann-gone", bot=True, owner=self.ann, deleted=True)
+        c.user("ann-taken")                                    # a person holds the name
+        c.user("ann-sleeper", bot=True, owner=self.ann, deleted=True)    # a disabled bot holds the name
+        self.refused(self.rename(old="bob-ext-ai", new="bob-x")[1], "not renaming someone else's bot")
+        self.refused(self.rename(old="bob", new="ann-x")[1], "is not a bot")
+        self.refused(self.rename(old="ann-gone", new="ann-back")[1], "enable it first")
+        self.refused(self.rename(new="ann-ext-ai")[1], "different")
+        self.refused(self.rename(new="channel")[1], "username rule")
+        self.refused(self.rename(new="ann-taken")[1], "taken")
+        self.refused(self.rename(new="ann-sleeper")[1], "taken")
+        self.refused(self.rename(new="bob-ext-ai")[1], "prefix")
+        self.refused(self.rename(new="bob-new")[1], "prefix")
+        self.refused(self.rename(old="helper", new="ann-helper")[1], "admin token")
+        self.assertEqual(c.users[gone]["username"], "ann-gone")
+
+    def test_server_name_rules(self):
+        """The probe of group 0: the server also refuses a leading, trailing or doubled dot; lower-case only."""
+        def form(new):
+            return {"action": "bot-rename", "origin": "ann", "why": "w",
+                    "target": {"username": "ann-ext-ai", "new_username": new}}
+        for bad in ("ann-a.", "ann..a", "ann-a..b", ".ann", "Ann-X", "ann-X", "all", "channel", "matterbot", "system",
+                    "a" * 65, "", "ann ai"):
+            with self.assertRaises(executor.Refused, msg=bad):
+                executor.validate(form(bad))
+        for good in ("ann-a.b", "ann-a_b", "ann-1", "a" * 64):
+            self.assertEqual(executor.validate(form(good))[1], {"username": "ann-ext-ai", "new_username": good})
+        with self.assertRaises(executor.Refused):
+            executor.validate(dict(form("ann-x"), target={"username": "ann-ext-ai"}))
+        self.refused(self.rename(new="ann-a..b")[1], "username rule")
+
+    def test_held_prefix_is_a_prefix(self):
+        self.c.user("ep-review", bot=True, owner=self.ann)
+        (self.tmp / "state").mkdir(exist_ok=True)
+        (self.tmp / "state" / "journal.jsonl").write_text(json.dumps(
+            {"at": 1, "action": "bot-prefix-claim", "origin": "ann", "token": "ep", "result": "done"}) + "\n")
+        self.assertIn("dry run ready", self.rename(old="ep-review", new="ep-deploy")[1])
+        out = self.rename(old="ep-review", new="ann-review")[1]    # the owner's login is not the prefix this bot carries
+        self.assertIn("refused", out)
+        self.assertIn("prefix", out)
+        self.assertEqual(self.patches(), [])
+
+    def test_edge_settings_are_residue(self):
+        self.make_edge(EDGE_CHANNEL_OWNERS="town:ann-ext-ai,other:ann-x")
+        self.rename()
+        self.assertIn("EDGE_CHANNEL_OWNERS", self.confirm_post()["message"])
+
+    def test_done_only_when_both_reads_agree(self):
+        self.c.patch_quirk = "silent"            # 200, nothing changed
+        self.rename()
+        r = self.press()
+        self.assertIn("partial 0 of 1", r["update"]["message"])
+        self.assertEqual(self.journal()[-1]["result"], "partial")
+        self.assertEqual(self.c.users[self.bot_user]["username"], "ann-ext-ai")
+
+    def test_an_answer_400_that_wrote_counts_by_the_read(self):
+        self.c.patch_quirk = "applied_400"       # the server: an upper-case name answers 400 and changes the login
+        self.rename()
+        r = self.press()
+        self.assertIn("✅ done 1 of 1", r["update"]["message"])
+        self.assertEqual(self.c.users[self.bot_user]["username"], "ann-ai-delegate")
+
+    def test_a_taken_name_meanwhile_is_not_done(self):
+        self.rename()
+        self.c.user("ann-ai-delegate")           # taken between the card and the press: the fingerprint no longer fits
+        self.assertIn("refused", self.press()["ephemeral_text"])
+        self.assertEqual(self.patches(), [])
+
+    def test_only_the_owner_presses(self):
+        self.make_edge(EDGE_ADMIN_CONFIRMERS=f"{self.ann},{self.bob}")
+        self.rename()
+        r = self.press(user=self.bob)
+        self.assertIn("only its owner renames their own bot", r["ephemeral_text"])
+        self.assertEqual(self.patches(), [])
+
+    def test_rollback(self):
+        self.c.bots[self.bot_user]["display_name"] = "ann-ext-ai"
+        self.rename()
+        self.press()
+        out = self.adm.command({"user_id": self.req_bot, "token": TOK}, ["rollback", self.confirm_post()["id"]])
+        self.assertIn("dry run ready", out)
+        self.assertIn("aimost bot rename ann-ai-delegate ann-ext-ai", self.confirm_post()["message"])
+        r = self.press()
+        self.assertIn("✅ done 1 of 1", r["update"]["message"])
+        self.assertEqual(self.c.users[self.bot_user]["username"], "ann-ext-ai")
+        self.assertEqual(self.c.bots[self.bot_user]["display_name"], "ann-ext-ai")
+        self.assertEqual(self.patches()[-1][2], {"username": "ann-ext-ai", "display_name": "ann-ext-ai"})
+        self.assertEqual(self.journal()[-1]["action"], "rollback:bot-rename")
+
+    def test_rollback_keeps_a_chosen_display_name(self):
+        self.c.bots[self.bot_user]["display_name"] = "Delegate"
+        self.rename()
+        self.press()
+        self.adm.command({"user_id": self.req_bot, "token": TOK}, ["rollback", self.confirm_post()["id"]])
+        self.press()
+        self.assertEqual(self.patches()[-1][2], {"username": "ann-ext-ai"})
+
+    def test_rollback_name_taken(self):
+        self.rename()
+        self.press()
+        self.c.user("ann-ext-ai")                # a person took the old login meanwhile
+        n = len(self.patches())
+        res = self.confirm_post()["id"]
+        out = self.adm.command({"user_id": self.req_bot, "token": TOK}, ["rollback", res])
+        self.assertIn("refused", out)
+        self.assertIn("held by", out)
+        self.assertEqual(len(self.patches()), n, "nothing patched")
+        self.assertEqual(self.c.users[self.bot_user]["username"], "ann-ai-delegate")
+
+
 class AnyPerson(World):
     """EDGE_ADMIN_ORIGINS with ``*`` (l17 30.11): any person asks for their own bot; the rest — the named admins."""
     def setUp(self):
@@ -334,6 +502,28 @@ class AnyPerson(World):
         self.c.user("ann-old", bot=True, owner=self.ann)
         self.assertIn("not retiring someone else's bot",
                       self.ask("bot-delete", {"username": "ann-old"}, origin="bob")[1])
+
+    def test_rename_own_and_foreign(self):
+        self.make_edge(EDGE_OWNER="", EDGE_ADMIN_ORIGINS="*=ann;bot-create=*;bot-enable=*;bot-delete=*;bot-rename=*",
+                       EDGE_ADMIN_CONFIRMERS=f"{self.ann},{self.bob}")
+        bob_bot = self.c.user("bob-old", bot=True, owner=self.bob)
+        self.ask("bot-rename", {"username": "bob-old", "new_username": "bob-new"}, origin="bob")
+        self.assertIn("@bob-old", self.confirm_post()["message"])
+        self.press(user=self.bob)
+        self.assertEqual(self.journal()[-1]["result"], "done")
+        self.assertEqual(self.c.users[bob_bot]["username"], "bob-new")
+        self.c.user("ann-old", bot=True, owner=self.ann)
+        self.assertIn("not renaming someone else's bot",
+                      self.ask("bot-rename", {"username": "ann-old", "new_username": "ann-new"}, origin="bob")[1])
+        self.assertIn("not renaming someone else's bot",
+                      self.ask("bot-rename", {"username": "ann-old", "new_username": "bob-new2"}, origin="bob")[1])
+
+    def test_a_named_admin_renames_the_edge_owners_bot(self):
+        self.make_edge(EDGE_OWNER="ann", EDGE_ADMIN_ORIGINS="bot-rename=*|carol")
+        self.c.user("carol")
+        self.c.user("ann-old", bot=True, owner=self.ann)
+        self.assertIn("dry run ready", self.ask("bot-rename", {"username": "ann-old", "new_username": "ann-new"},
+                                                origin="carol")[1])
 
     def test_a_named_admin_creates_for_another_person(self):
         self.make_edge(EDGE_OWNER="", EDGE_ADMIN_ORIGINS="*=ann;bot-create=*|ann;bot-enable=*")
@@ -668,6 +858,13 @@ class Refusals(World):
                          "permanent only as true")
         self.assertFalse(executor.path_ok("POST", "/bots", None), "writes outside an action")
         self.assertTrue(executor.path_ok("POST", "/posts", None), "the edge's own posts")
+        for act in ("bot-create", "rollback:bot-create", "bot-rename", "rollback:bot-rename"):
+            self.assertTrue(executor.path_ok("PUT", f"/bots/{'a' * 26}", act), act)
+        for act in ("bot-delete", "bot-enable", "channel-member-remove", "sidebar-category", "rollback:bot-delete",
+                    "posts-delete", None):
+            self.assertFalse(executor.path_ok("PUT", f"/bots/{'a' * 26}", act), f"a bot patch outside the bot actions: {act}")
+        self.assertFalse(executor.path_ok("GET", "/bots?include_deleted=true", "bot-create"))
+        self.assertTrue(executor.path_ok("GET", f"/bots/{'a' * 26}?include_deleted=true", "bot-rename"))
 
     def test_origins_setting(self):
         o = executor.parse_origins("posts-delete=ann|steward;*=ann", "ann")
@@ -695,6 +892,14 @@ class Requester(IsolatedTest):
         self.assertEqual(calls[2][2]["props"][P("admin")], req)
         self.assertEqual(calls[3][2]["command"], f"/admin {'p' * 26}")
         self.assertTrue(all(c[3] == "T" for c in calls), "the admin role's bot token")
+
+    def test_bot_request_rename(self):
+        conn = {"TEAM": "t", "OWNER": "ann"}
+        req = request.bot_request(conn, "ann-ext-ai", "ann", "", (), False, rename="ann-ai-delegate")
+        self.assertEqual((req["action"], req["origin"], req["target"]),
+                         ("bot-rename", "ann", {"username": "ann-ext-ai", "new_username": "ann-ai-delegate"}))
+        self.assertEqual(request.normalize(req)["target"], req["target"], "the requester's form is the executor's")
+        self.assertEqual(request.bot_request(conn, "ann-x", "ann", "", (), False, delete=True)["action"], "bot-delete")
 
     def test_no_admin_bot_names_bot_add(self):
         # the dead end of task 3: a person whose machine has no admin-role bot is pointed at the chat command
