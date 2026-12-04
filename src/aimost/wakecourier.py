@@ -315,17 +315,26 @@ def address() -> Optional[Tuple[str, int]]:
     return (HOST, _server.server_address[1]) if _server is not None else None
 
 
+# every variable the harness reads that can authenticate or redirect a call to a provider; the owner's own settings
+# ``env`` may carry any of them, and the harness merges ``--settings`` over it, so the courier's file blanks them
+_NEUTRAL = ("ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "AWS_BEARER_TOKEN_BEDROCK",
+            "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+            "ANTHROPIC_BEDROCK_BASE_URL", "ANTHROPIC_VERTEX_BASE_URL", "ANTHROPIC_FOUNDRY_BASE_URL")
+SETTING_SOURCES = "project"   # not ``user``: the owner's ~/.claude/settings.json is not read by the courier's launch
+
+
 def settings_path() -> Path:
     return paths.private_dir(paths.state_dir() / "wake") / "courier-settings.json"
 
 
 def _settings(port: int) -> dict:
-    return {"env": {"ANTHROPIC_BASE_URL": f"http://{HOST}:{port}", "ANTHROPIC_API_KEY": _key,
-                    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-                    # the owner's own settings may carry these: no token is offered, no proxy stands in the way
-                    "CLAUDE_CODE_OAUTH_TOKEN": "", "NO_PROXY": f"{HOST},localhost", "no_proxy": f"{HOST},localhost",
-                    "ANTHROPIC_DEFAULT_HAIKU_MODEL": STUB_MODEL},
-            "model": STUB_MODEL, "disableAllHooks": True}
+    env = {k: "" for k in _NEUTRAL}
+    env.update({"ANTHROPIC_BASE_URL": f"http://{HOST}:{port}", "ANTHROPIC_API_KEY": _key,
+                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+                # the owner's own settings may carry a proxy: none stands in the way of the loopback address
+                "NO_PROXY": f"{HOST},localhost", "no_proxy": f"{HOST},localhost",
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL": STUB_MODEL})
+    return {"env": env, "model": STUB_MODEL, "disableAllHooks": True}
 
 
 def write_settings() -> Path:
@@ -390,8 +399,8 @@ def _shutdown_for_test() -> None:
 
 def launch_argv(claude: str, wake_id: str, to: str, text: str) -> List[str]:
     """The courier's ``claude -p``: its own settings only, the bypass mode the model messenger had, the wake line."""
-    return [claude, "-p", "--settings", str(settings_path()), "--model", STUB_MODEL, "--permission-mode",
-            "bypassPermissions", prompt_line(wake_id, to, text)]
+    return [claude, "-p", "--setting-sources", SETTING_SOURCES, "--settings", str(settings_path()),
+            "--model", STUB_MODEL, "--permission-mode", "bypassPermissions", prompt_line(wake_id, to, text)]
 
 
 def launch_env(base: Mapping[str, str]) -> Dict[str, str]:

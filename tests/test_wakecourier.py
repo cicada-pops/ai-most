@@ -12,7 +12,12 @@ import json
 import os
 import socket
 import stat
+import struct
+import subprocess
+import sys
+import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from helpers import IsolatedTest
@@ -400,6 +405,22 @@ class Start(IsolatedTest):
                                       "CLAUDE_CODE_USE_FOUNDRY": "1", "AIMOST_ROLE": "steward",
                                       "AIMOST_STATE_DIR": "/s"})
         self.assertEqual(env, {"PATH": "/bin", "HOME": "/h", "AIMOST_STATE_DIR": "/s"})
+
+    def test_the_settings_blank_every_credential_and_switch_the_owners_settings_may_carry(self):
+        wakecourier.start()
+        env = json.loads(wakecourier.settings_path().read_text())["env"]
+        for k in ("ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
+                  "CLAUDE_CODE_USE_FOUNDRY", "ANTHROPIC_BEDROCK_BASE_URL", "ANTHROPIC_VERTEX_BASE_URL",
+                  "ANTHROPIC_FOUNDRY_BASE_URL", "AWS_BEARER_TOKEN_BEDROCK"):
+            self.assertEqual(env.get(k), "", f"{k} must be blanked: the harness merges this file over the owner's env")
+        self.assertEqual(env["ANTHROPIC_API_KEY"], wakecourier.key())
+        self.assertTrue(env["ANTHROPIC_BASE_URL"].startswith("http://127.0.0.1:"))
+
+    def test_the_launch_does_not_read_the_owners_user_settings(self):
+        argv = wakecourier.launch_argv("claude", "w", "peer", f"{PREFIX} peer: 1 new in inbox — /inbox")
+        self.assertEqual(argv[argv.index("--setting-sources") + 1], "project")
+        self.assertNotIn("user", argv[argv.index("--setting-sources") + 1].split(","))
+
 
 
 def _local_addresses():

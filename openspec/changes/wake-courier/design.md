@@ -28,7 +28,9 @@ The file contains nothing a stranger could use: the key is valid only against th
 ### D3. How the harness is made to accept a stub
 
 - `--settings <file>` carries the `env` above; the base URL redirects every request, the dummy key satisfies the harness's wish for a credential, the traffic flag keeps it from calling anything else (updates, telemetry).
-- The launch environment is the dispatcher's with every `ANTHROPIC_*` variable, `CLAUDE_CODE_OAUTH_TOKEN` and the cloud-provider switches removed, so no real credential is even offered to the courier; the settings `env` then sets only the three values above.
+- The launch environment is the dispatcher's with every `ANTHROPIC_*` variable, `CLAUDE_CODE_OAUTH_TOKEN` and the cloud-provider switches removed, so no real credential is even offered to the courier through the process environment.
+- The owner's own `~/.claude/settings.json` is the second door: its `env` is merged under `--settings`, so a variable the courier's file does not set survives.
+  The courier closes it twice: the launch passes `--setting-sources project` (the owner's user settings are not read at all) and the file blanks every variable listed in the facts below.
 - The model name is not one the harness knows; it prints a warning about an unrecognized model and goes on (verified 04.12).
   The warning is harmless and is not scraped.
 - `--permission-mode bypassPermissions` stays: the sender's permission class is part of the receiver's inbound review, and the courier must not change it from what the model messenger had.
@@ -46,6 +48,16 @@ Facts recorded by task group 0 (04.12.2026, `claude` 2.1.329, requests kept in `
 - Q4 is decided: the courier's settings carry `disableAllHooks: true`, which works (three requests, the same turns, 0.6 s); the bare mode of the harness does not (`--bare` leaves no `SendMessage` and ends at once).
   The receiver's hooks are not affected: they run in the receiving session.
 - The model name the harness does not know prints a warning on stderr and the wake goes on (a missing target answered `success: false`, 4.5 s cold, 0.6 s warm).
+
+Facts recorded on 04.12.2026 for the owner's settings (`claude` 2.1.329, a throwaway `HOME` whose `.claude/settings.json` carries the variable, the target a name nobody has; each case run before and after the fix with the real binary, `tests/test_live_claude.py` Live.test_the_owners_settings_cannot_authenticate_or_redirect_the_courier):
+
+- `ANTHROPIC_API_KEY` and `ANTHROPIC_BASE_URL` in the owner's `env` are overridden by the courier's file: no change was needed.
+- `ANTHROPIC_AUTH_TOKEN` in the owner's `env` is not overridden: the harness sent it as a bearer token, the courier answered 401 eight times, and `claude -p` hung until its timeout with no verdict.
+- `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX` and `CLAUDE_CODE_USE_FOUNDRY` with a base URL of the provider are not overridden: every request, the wake line included, went to that base URL and none to the courier, under `bypassPermissions`.
+- Setting each of them to the empty string in the courier's `env` works: the harness treats it as unset (the bearer token, Bedrock, Vertex and Foundry cases each ended with the verdict `target` and no request at the provider trap).
+- `--setting-sources project` works on its own: with the flag and without blanking the same cases also ended with `target`, and `--settings` still applies on top of the flag; the flag also leaves the rest of the owner's user settings out of the launch (that was not measured separately).
+  Managed (policy) settings are read whatever the flag says; the courier cannot and does not try to avoid them.
+- The courier keeps both: the flag does not depend on the list of variables being complete, and the blanking keeps the file safe if a later version reads the user settings another way.
 
 ### D4. The scripted turn
 

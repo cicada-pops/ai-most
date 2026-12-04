@@ -7,12 +7,14 @@ with ``AIMOST_LIVE_CLAUDE=1`` (it needs the installed ``claude``; it never addre
 
 from __future__ import annotations
 
+import http.server
 import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -120,22 +122,76 @@ class Live(unittest.TestCase):
         else:
             os.environ["AIMOST_STATE_DIR"] = self._old
 
-    def wake(self, to: str) -> str:
-        """Run the real harness at the courier as the dispatcher does; the verdict the courier reached."""
+    def wake(self, to: str, home: str = "", timeout: float = 90, check_key: bool = True) -> str:
+        """Run the real harness at the courier as the dispatcher does; the verdict the courier reached. ``home`` is a
+        throwaway HOME (the owner's settings of a test), as the real launch would meet the owner's own."""
         wid = self.wc.new_wake_id()
         cwd = Path(self._tmp.name) / "wake"
         cwd.mkdir(exist_ok=True)
         argv = self.wc.launch_argv(os.environ.get("AIMOST_CLAUDE_BIN") or "claude", wid, to,
                                    f"aimost dispatch → {to}: 1 new in inbox — /inbox")
-        subprocess.run(argv, cwd=str(cwd), env=self.wc.launch_env(os.environ), stdin=subprocess.DEVNULL,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90)
+        env = self.wc.launch_env(os.environ)
+        if home:
+            env["HOME"] = home
+            for k in [k for k in env if k.startswith(("XDG_CONFIG", "CLAUDE_CONFIG"))]:
+                env.pop(k)
+        try:
+            subprocess.run(argv, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            pass   # no verdict follows: the assertion below says so
         v = self.wc.take(wid)
         self.assertIsNotNone(v, "the harness never reached the courier or never ended its turn")
-        self.assertEqual(self.wc.stats()["refused_key"], 0, "the courier saw a credential other than its dummy key")
+        if check_key:
+            self.assertEqual(self.wc.stats()["refused_key"], 0, "the courier saw a credential other than its dummy key")
         return v[0]
 
     def test_a_missing_target(self):
         self.assertEqual(self.wake("no-such-session-aimost-live"), "target")
+
+    def test_the_owners_settings_cannot_authenticate_or_redirect_the_courier(self):
+        """The harness merges the courier's ``--settings`` over the ``env`` of the owner's own settings: a key the
+        courier's file does not set survives (found 04.12: a bearer token gave 401 to every wake; a cloud-provider switch
+        sent the wake prompt to a provider under ``bypassPermissions``). Each case is a throwaway HOME."""
+        hits = []
+
+        class Trap(http.server.BaseHTTPRequestHandler):
+            def do_POST(self_):
+                n = int(self_.headers.get("Content-Length") or 0)
+                hits.append(self_.rfile.read(n)[:20000])
+                self_.send_response(500)
+                self_.end_headers()
+
+            def log_message(self_, *a):
+                pass
+
+        trap = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Trap)
+        threading.Thread(target=trap.serve_forever, daemon=True).start()
+        self.addCleanup(trap.server_close)
+        self.addCleanup(trap.shutdown)
+        url = f"http://127.0.0.1:{trap.server_address[1]}"
+        cases = {
+            "bearer token": {"ANTHROPIC_AUTH_TOKEN": "not-a-real-token"},
+            "api key": {"ANTHROPIC_API_KEY": "not-a-real-key"},
+            "base url": {"ANTHROPIC_BASE_URL": url},
+            "bedrock": {"CLAUDE_CODE_USE_BEDROCK": "1", "CLAUDE_CODE_SKIP_BEDROCK_AUTH": "1", "AWS_REGION": "us-east-1",
+                        "ANTHROPIC_BEDROCK_BASE_URL": url},
+            "vertex": {"CLAUDE_CODE_USE_VERTEX": "1", "CLAUDE_CODE_SKIP_VERTEX_AUTH": "1", "ANTHROPIC_VERTEX_PROJECT_ID": "p",
+                       "CLOUD_ML_REGION": "us-east5", "ANTHROPIC_VERTEX_BASE_URL": url},
+            "foundry": {"CLAUDE_CODE_USE_FOUNDRY": "1", "CLAUDE_CODE_SKIP_FOUNDRY_AUTH": "1",
+                        "ANTHROPIC_FOUNDRY_BASE_URL": url},
+        }
+        for name, owner_env in cases.items():
+            with self.subTest(name):
+                home = Path(self._tmp.name) / ("home-" + name.replace(" ", "-"))
+                (home / ".claude").mkdir(parents=True)
+                (home / ".claude" / "settings.json").write_text(json.dumps({"env": owner_env}))
+                del hits[:]
+                refused = self.wc.stats()["refused_key"]
+                self.assertEqual(self.wake("no-such-session-aimost-live", home=str(home), timeout=40, check_key=False),
+                                 "target")
+                self.assertEqual(hits, [], "the wake prompt reached a provider")
+                self.assertEqual(self.wc.stats()["refused_key"], refused, "the courier was offered another credential")
 
     def test_the_harness_still_gives_the_recorded_turns(self):
         """The recorded answer is one the harness gives today: the same three requests, in the same order."""
