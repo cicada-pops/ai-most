@@ -452,6 +452,7 @@ def start() -> int:
     global _server, _thread, _key, _registered
     with _lock:
         if alive() and _server is not None:
+            write_settings()   # one read and compare; restores a file another process swept
             return _server.server_address[1]
         if _server is not None:
             try:

@@ -504,6 +504,14 @@ class Start(IsolatedTest):
         self.assertEqual(conn.getresponse().status, 200)
         conn.close()
 
+    def test_start_on_a_living_server_restores_a_settings_file_that_vanished(self):
+        wakecourier.start()
+        f = wakecourier.settings_path()
+        want = f.read_text()
+        f.unlink()
+        wakecourier.start()
+        self.assertEqual(f.read_text(), want)
+
     def test_the_settings_file_is_private_and_holds_no_real_value(self):
         os.environ["ANTHROPIC_API_KEY"] = "real-key-do-not-copy"
         os.environ["CLAUDE_CODE_OAUTH_TOKEN"] = "real-oauth-do-not-copy"
