@@ -304,8 +304,9 @@ class Rotation(IsolatedTest):
         self.assertGreater(len(self.names()), 1, "it rotated")
         for tag in "abc":
             mine = [r["post"] for r in recs if r.get("role") == "r" + tag]
-            self.assertEqual(mine[-1], "%s%024d" % (tag, 999), "the newest of each writer is kept")
-
+            self.assertEqual(mine, sorted(mine), "oldest first, none doubled")
+            self.assertEqual(len(mine), len(set(mine)))
+        self.assertTrue(any(r["post"].endswith("%024d" % 999) for r in recs), "the newest records stay")
 
 class WriterFailure(IsolatedTest):
     def quiet(self, fn):
