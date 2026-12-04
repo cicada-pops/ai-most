@@ -387,5 +387,47 @@ class Token(Served):
         self.assertEqual(self.get("/?token=s3cr3t-token-value", host="evil.example")[0], 403)
 
 
+class Limits(Served):
+    def test_a_long_search_is_refused_and_a_short_one_is_cheap(self):
+        self.start()
+        t = time.time()
+        st, _, body = self.get("/events?q=" + "a." * 10000)
+        self.assertEqual(st, 400)
+        self.assertIn("200", body)
+        self.assertEqual(self.get("/events?q=" + "a" * 200)[0], 200)
+        self.assertEqual(self.get("/events?q=" + "a" * 201)[0], 400)
+        self.assertLess(time.time() - t, 3)
+
+    def test_a_stalled_or_dribbling_client_is_cut_off(self):
+        import socket
+        with mock.patch.object(web, "REQUEST_S", 0.5):
+            self.start()
+            s = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+            self.addCleanup(s.close)
+            s.sendall(b"GET / HTTP/1.1\r\nHost: x")      # never finished
+            t = time.time()
+            self.assertEqual(s.recv(100), b"", "closed by the server")
+            self.assertLess(time.time() - t, 3)
+
+    def test_connections_over_the_cap_are_closed_unanswered(self):
+        import socket
+        with mock.patch.object(web, "MAX_CONNECTIONS", 3), mock.patch.object(web, "REQUEST_S", 3):
+            self.start()
+            socks = [socket.create_connection(("127.0.0.1", self.port), timeout=5) for _ in range(12)]
+            for s in socks:
+                self.addCleanup(s.close)
+            time.sleep(0.5)
+            closed = 0
+            for s in socks:
+                s.settimeout(0.3)
+                try:
+                    if s.recv(10) == b"":
+                        closed += 1
+                except socket.timeout:
+                    pass
+            self.assertEqual(closed, 9, "three held, the rest refused at once")
+            self.assertLessEqual(threading.active_count(), 12)
+
+
 if __name__ == "__main__":
     unittest.main()

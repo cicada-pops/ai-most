@@ -16,6 +16,7 @@ import ipaddress
 import re
 import socket
 import subprocess
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -29,6 +30,9 @@ LIVE_TTL_S = 15
 LIVE_ASK_S = 5
 JOURNAL_S = 5
 ROWS = 200
+Q_MAX = 200            # characters of the search word; a longer one is refused
+REQUEST_S = 5.0        # the whole request must arrive within this (a stalled or dribbling client is cut off)
+MAX_CONNECTIONS = 32   # at once; a connection over it is closed unanswered
 FILE_TAIL = 64 * 1024
 REFRESH_S = 10
 COOKIE = "aimost_web"
@@ -144,6 +148,8 @@ def events_page(q: Dict[str, List[str]], now: float) -> str:
                         since=since)
     if f["code"]:
         recs = [r for r in recs if r.get("code") == f["code"]]
+    if len(f["q"]) > Q_MAX:
+        raise BadQuery(f"the search word is longer than {Q_MAX} characters")
     if f["q"]:
         needle = f["q"].lower()
         recs = [r for r in recs if needle in str(trace_story.clean(r)).lower()]
@@ -225,6 +231,24 @@ def logs_page() -> str:
 class Handler(BaseHTTPRequestHandler):
     server_version = "aimost-web"
     protocol_version = "HTTP/1.1"
+
+    def setup(self) -> None:
+        self.timeout = REQUEST_S                 # per read; the timer below bounds the whole request
+        super().setup()
+        self._deadline = threading.Timer(REQUEST_S, self._expire, (self.request,))
+        self._deadline.daemon = True
+        self._deadline.start()
+
+    @staticmethod
+    def _expire(sock: socket.socket) -> None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def finish(self) -> None:
+        self._deadline.cancel()
+        super().finish()
 
     def log_message(self, *a: object) -> None:   # nothing is logged: the viewer leaves no trace of its own
         pass
@@ -311,6 +335,30 @@ class Server(ThreadingHTTPServer):
     allow_reuse_address = True
     allowed_hosts: frozenset = frozenset()
     token: Optional[str] = None
+
+    def __init__(self, *a: object, **kw: object) -> None:
+        self._slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+        super().__init__(*a, **kw)  # type: ignore[arg-type]
+
+    def process_request(self, request: object, client_address: object) -> None:  # type: ignore[override]
+        if not self._slots.acquire(blocking=False):
+            return self.shutdown_request(request)   # no thread: the descriptor goes back at once
+        try:
+            super().process_request(request, client_address)  # type: ignore[arg-type]
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def handle_error(self, request: object, client_address: object) -> None:  # type: ignore[override]
+        if isinstance(sys.exc_info()[1], (ConnectionError, socket.timeout)):
+            return   # a client that went away is no news
+        super().handle_error(request, client_address)  # type: ignore[arg-type]
+
+    def process_request_thread(self, request: object, client_address: object) -> None:  # type: ignore[override]
+        try:
+            super().process_request_thread(request, client_address)  # type: ignore[arg-type]
+        finally:
+            self._slots.release()
 
 
 class Server6(Server):
