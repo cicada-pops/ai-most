@@ -22,19 +22,45 @@ A crash of a stdlib handler is contained by the server's per-request thread, and
 The dispatcher is the bridge's own process on the owner's machine and holds no more power than the courier gives away.
 A child per wake stays an option if the thread proves to leak (Q2).
 
-The settings file lives in the bridge's private state directory, mode 0600, and holds `env.ANTHROPIC_BASE_URL=http://127.0.0.1:<port>`, a dummy `env.ANTHROPIC_API_KEY` minted per dispatcher start, `env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, and the model names that make the harness resolve one name to a stub name (`ANTHROPIC_DEFAULT_HAIKU_MODEL`, `model`).
+The settings file lives in the bridge's private state directory, mode 0600, one file per dispatcher process (`courier-settings-<pid>.json`): a one-shot `aimost dispatch once` has its own port and key and must not overwrite the file of the running service (found in review 04.12).
+A process removes its file when it exits and sweeps the files of processes that are gone when it starts a server.
+A SIGTERM (a service stop) skips the exit hook, so that file stays — mode 0600, its key dead with the process — until the next start sweeps it.
+The file holds `env.ANTHROPIC_BASE_URL=http://127.0.0.1:<port>`, a dummy `env.ANTHROPIC_API_KEY` minted per dispatcher start, `env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, every credential and provider switch of the harness set to the empty string (D3) and `NO_PROXY` for the loopback address (the owner's settings may carry a proxy), the model names that make the harness resolve one name to a stub name (`ANTHROPIC_DEFAULT_HAIKU_MODEL`, `model`), and `disableAllHooks` (Q4).
 The file contains nothing a stranger could use: the key is valid only against the courier, and the courier accepts it only on loopback.
 
 ### D3. How the harness is made to accept a stub
 
 - `--settings <file>` carries the `env` above; the base URL redirects every request, the dummy key satisfies the harness's wish for a credential, the traffic flag keeps it from calling anything else (updates, telemetry).
-- The launch environment is the dispatcher's with every `ANTHROPIC_*` variable, `CLAUDE_CODE_OAUTH_TOKEN` and the cloud-provider switches removed, so no real credential is even offered to the courier; the settings `env` then sets only the three values above.
+- The launch environment is the dispatcher's with every `ANTHROPIC_*` variable, `CLAUDE_CODE_OAUTH_TOKEN` and the cloud-provider switches removed, so no real credential is even offered to the courier through the process environment.
+- The owner's own `~/.claude/settings.json` is the second door: its `env` is merged under `--settings`, so a variable the courier's file does not set survives.
+  The courier closes it twice: the launch passes `--setting-sources project` (the owner's user settings are not read at all) and the file blanks every variable listed in the facts below.
 - The model name is not one the harness knows; it prints a warning about an unrecognized model and goes on (verified 04.12).
   The warning is harmless and is not scraped.
 - `--permission-mode bypassPermissions` stays: the sender's permission class is part of the receiver's inbound review, and the courier must not change it from what the model messenger had.
 - The launch runs in the private wake directory, as today.
 
-Facts the task group 0 records before code, because they were seen once on one version and the design leans on them: that the first tool list lacks `SendMessage` and offers `ToolSearch`; that the deferred tool is in the next request's list; which header carries the credential; that the owner's hooks and plugins loaded into the courier turn do nothing (they are silent without `AIMOST_ROLE`, which the courier's environment lacks); that a logged-in subscription is ignored when the key is set.
+Facts recorded by task group 0 (04.12.2026, `claude` 2.1.329, requests kept in `tests/fixtures/wakecourier/`):
+
+- The first tool list has `ToolSearch` and no `SendMessage` (12 tools); after the `ToolSearch` turn `SendMessage` is in the list (13 tools).
+  The harness merges the two tool uses into one assistant message in the last request, and answers the `ToolSearch` use with a `tool_reference` result that has no text, so the courier reads only the result of the `SendMessage` use.
+- The credential travels in the header `x-api-key` and nowhere else: no `Authorization` header is sent while the key is set, though the owner's settings carry an OAuth token and the machine is logged in — the subscription is ignored.
+  The harness sends a request to `/v1/messages?beta=true`, streaming, with `anthropic-version: 2023-06-01`; it did not call `count_tokens` in this version, and that route stays for other versions.
+- The owner's hooks and plugins do run in the courier turn: a plugin's `SessionStart` hook adds a message with the role `system` between the user messages, so the script reads messages by role and never assumes alternation.
+  They cost about 0.9 s of 1.5 s per wake (1.5 s with them, 0.6 s without).
+- The owner's settings can carry proxy variables and a token in their `env`; a request to the loopback address is not sent to a proxy while `NO_PROXY` covers it, and the courier's settings set it themselves.
+- Q4 is decided: the courier's settings carry `disableAllHooks: true`, which works (three requests, the same turns, 0.6 s); the bare mode of the harness does not (`--bare` leaves no `SendMessage` and ends at once).
+  The receiver's hooks are not affected: they run in the receiving session.
+- The model name the harness does not know prints a warning on stderr and the wake goes on (a missing target answered `success: false`, 4.5 s cold, 0.6 s warm).
+
+Facts recorded on 04.12.2026 for the owner's settings (`claude` 2.1.329, a throwaway `HOME` whose `.claude/settings.json` carries the variable, the target a name nobody has; each case run before and after the fix with the real binary, `tests/test_live_claude.py` Live.test_the_owners_settings_cannot_authenticate_or_redirect_the_courier):
+
+- `ANTHROPIC_API_KEY` and `ANTHROPIC_BASE_URL` in the owner's `env` are overridden by the courier's file: no change was needed.
+- `ANTHROPIC_AUTH_TOKEN` in the owner's `env` is not overridden: the harness sent it as a bearer token, the courier answered 401 eight times, and `claude -p` hung until its timeout with no verdict.
+- `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX` and `CLAUDE_CODE_USE_FOUNDRY` with a base URL of the provider are not overridden: every request, the wake line included, went to that base URL and none to the courier, under `bypassPermissions`.
+- Setting each of them to the empty string in the courier's `env` works: the harness treats it as unset (the bearer token, Bedrock, Vertex and Foundry cases each ended with the verdict `target` and no request at the provider trap).
+- `--setting-sources project` works on its own: with the flag and without blanking the same cases also ended with `target`, and `--settings` still applies on top of the flag; the flag also leaves the rest of the owner's user settings out of the launch (that was not measured separately).
+  Managed (policy) settings are read whatever the flag says; the courier cannot and does not try to avoid them.
+- The courier keeps both: the flag does not depend on the list of variables being complete, and the blanking keeps the file safe if a later version reads the user settings another way.
 
 ### D4. The scripted turn
 
@@ -55,6 +81,11 @@ Responses: for `stream: true`, the events `message_start` (a message with the us
 For a request without `stream`, the same message as one json body.
 `POST /v1/messages/count_tokens` answers `{"input_tokens": 1}`.
 A verdict is recorded when the turn ends in a final text of steps 2 and 5 (`ok`, `target`, `protocol`); the dispatcher reads it by the wake id after `claude -p` returns and forgets it.
+
+### D4a. The observer seam
+
+`wakecourier.observer` is a module variable, `None` in service, that the live check sets to a callable `(request body, turn)`; the handler calls it after the turn is decided and ignores whatever it raises.
+It lets `tests/test_live_claude.py` watch what the real harness sends without a second server, and it is not part of the delivered behaviour.
 
 ### D5. Which failures are the courier's, and what happens
 
@@ -96,9 +127,18 @@ The courier is a way to make a harness process send one message, so it is closed
 - It refuses a `Host` header that is not the loopback address and port it serves (a page in a browser reaching a local port by a rebinding name), and a body over 16 MiB.
 - It acts only on a prompt line of the shape above: `to` must match the session-name pattern the bridge accepts (no whitespace, no path characters), `text` must begin with the wake prefix and be one line under 300 characters; otherwise the turn is the final text `error: …` with the verdict `protocol`, and no tool use is ever produced.
   So a request that is not the dispatcher's own cannot make the harness send an arbitrary message to an arbitrary session.
+- It serves at most 32 connections at once (`MAX_CONNECTIONS`): a connection over the cap is closed unanswered, with no thread and no descriptor kept, and a client has 5 s (`READ_TIMEOUT`) for its header and its body.
+  Without the cap any local user could hold open sockets that send nothing and exhaust the dispatcher's descriptors, and the dispatcher had no listening socket before this change.
+  A flood can still keep the courier busy while it lasts: the wakes then take the fault path to the model, and the dispatcher itself survives.
+- A request with a second `Host`, `x-api-key`, `Authorization` or `Content-Length` header, or a negative length, is a 400, and a body that stops short is a 400 at once; a client that goes away mid-answer leaves no traceback in the journal.
 - A tool result is read for one boolean and, on failure, at most 300 characters of it are echoed into the final text and the log; the stub never obeys an instruction in a tool result, a message or a tool list.
 
 What it cannot protect: any local process can reach the port, but with the key unknown (it lives in the 0600 file and in the dispatcher's memory) it gets 401.
+
+### D8a. A gap in the tests
+
+The launch inside a `systemd-run` scope (`AIMOST_WAKE_NO_SCOPE` unset) is not covered: a test would need a live user unit, and the tests do not start units.
+The courier launch passes its environment to the scope through the same `wake_run` as the model launch, and the live check ran without a scope.
 
 ### D9. What does not change
 
@@ -107,12 +147,18 @@ The idle branch's timeout becomes `wake_timeout()` (60 s) for the courier — a 
 
 ## Open questions for the owners
 
-- Q1. When the role's bot can speak, should the streak alert go to the relay direct message too, or is "the relay only when the role's bot cannot" enough?
+- Q1 (default taken 04.12, awaiting the owner).
+  When the role's bot can speak, should the streak alert go to the relay direct message too, or is "the relay only when the role's bot cannot" enough?
   The design says the latter, so the owner gets one message, not two.
-- Q2. Is the dispatcher thread the right host (D2), or should the courier be a child per wake, keeping the dispatcher free of any listener at the price of a process start and a handshake per wake?
-- Q3. Should a courier fault fall back to the model automatically (D5), spending tokens and needing the provider, or only alert and leave the events waiting?
-- Q4. Should the courier launch skip the owner's hooks and plugins (a bare mode of the harness) if the live check shows they load and cost time?
-  The design leaves them as they are until group 0 shows a need.
-- Q5. After a version change should the first wake go through the model once as a safe path, instead of only logging?
+- Q2 (default taken 04.12, awaiting the owner).
+  Is the dispatcher thread the right host (D2), or should the courier be a child per wake, keeping the dispatcher free of any listener at the price of a process start and a handshake per wake?
+- Q3 (default taken 04.12, awaiting the owner).
+  Should a courier fault fall back to the model automatically (D5), spending tokens and needing the provider, or only alert and leave the events waiting?
+- Q4 (decided by the live check 04.12, awaiting the owner's word).
+  Should the courier launch skip the owner's hooks and plugins (a bare mode of the harness) if the live check shows they load and cost time?
+  The design left them as they are until group 0 showed a need; it did, and the answer is yes, with `disableAllHooks` (D3).
+- Q5 (default taken 04.12, awaiting the owner).
+  After a version change should the first wake go through the model once as a safe path, instead of only logging?
   The design says no: the fallback covers it and the guard names the cause.
-- Q6. Should the courier fault streak use the same threshold as the other kinds (`AIMOST_WAKE_ALERT_N`, 5), or alert at the first fallback that follows a version change?
+- Q6 (default taken 04.12, awaiting the owner).
+  Should the courier fault streak use the same threshold as the other kinds (`AIMOST_WAKE_ALERT_N`, 5), or alert at the first fallback that follows a version change?

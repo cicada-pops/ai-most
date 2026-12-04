@@ -7,9 +7,13 @@ closed launch is a harness adapter's (``adapters``: the command that resumes the
 the bridge's Claude Code support — the live-session list (``claude agents --json``), the ``claude -p`` message nudge, the
 busy-path transcript reads and the ``crossSessionInbound`` hint — and the policy around any launch:
 
-    live and idle (``claude agents --json``: status idle) → an inter-session message "N new in inbox — /inbox", sent by a
-        short ``claude -p`` on a cheap model with SendMessage — the standard path, independent of the terminal; the
-        messenger carries ``$AIMOST_WAKE_ARGS`` and the role's ``--settings`` too, so it runs where the role runs;
+    live and idle (``claude agents --json``: status idle) → an inter-session message "N new in inbox — /inbox", sent by
+        a ``claude -p`` whose model is the courier (``wakecourier``: a loopback server that plays the one scripted turn,
+        no tokens, no provider) — the standard path, independent of the terminal. A target that refuses is the wake's
+        failure; a fault of the courier itself (the harness changed its protocol) is a failure of kind ``courier`` and
+        the same pass goes on with the model messenger — a short ``claude -p`` on a cheap model, which carries
+        ``$AIMOST_WAKE_ARGS`` and the role's ``--settings`` so it runs where the role runs; ``AIMOST_WAKE_COURIER=model``
+        makes it the only path;
     live and busy → nothing (the hook delivers), unless the turn has ended (the transcript's last meaningful record is
         the end of a turn) or the transcript has been silent for AIMOST_BUSY_QUIET_S (120 s): "busy" is then background
         work after the turn, and the session is woken as idle;
@@ -56,7 +60,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
-from . import activity, adapters, connections, inbox, paths, turn_origin
+from . import activity, adapters, connections, inbox, paths, turn_origin, wakecourier
 
 MODEL_RE = re.compile(r"^[a-z0-9][a-z0-9.-]*$")
 
@@ -463,14 +467,20 @@ def _streaks() -> dict:
         return {}
 
 
+_alerted_in_pass: set = set()   # the roles the owner was already told, in this pass, that events are not delivered
+_pending_courier: dict = {}     # name -> (box, kind, streak, note): a courier alert waits for the end of the pass
+
+
 def wake_ok(name: str, kind: str) -> None:
     st = _streaks()
     if st.pop(f"{name}{kind}", None) is not None:
         _save_streaks(st)
 
 
-def wake_failed(name: str, kind: str, box: inbox.Inbox, n: int) -> None:
-    """One failure is ordinary and stays in the log; a streak of the same kind is a defect — one DM per streak."""
+def wake_failed(name: str, kind: str, box: inbox.Inbox, n: int, note: str = "") -> None:
+    """One failure is ordinary and stays in the log; a streak of the same kind is a defect — one DM per streak: from the
+    role's bot, or, when it cannot speak (no connection named, the post failed), the relay DM of the registry alerts.
+    ``note`` is added to the alert text (a harness version change that likely caused it)."""
     key = f"{name}{kind}"
     st = _streaks()
     rec = st.setdefault(key, {"streak": 0, "alerted": 0})
@@ -478,18 +488,67 @@ def wake_failed(name: str, kind: str, box: inbox.Inbox, n: int) -> None:
     now = time.time()
     if rec["streak"] >= int(_env_f("AIMOST_WAKE_ALERT_N", 5)) and now - rec.get("alerted", 0) >= _env_f(
             "AIMOST_WAKE_ALERT_COOLDOWN_S", 3600):
-        rec["alerted"] = now
-        log(f"ALERT wake {name}: {rec['streak']} failures in a row ({kind}) — events are not delivered")
-        via = _last_via(box)
-        if via:
-            text = (f"🔁 {name}: the dispatcher's wake ({kind}) has failed {rec['streak']} in a row — unread events "
-                    "are not delivered. Check the harness, the wake registry and the wake environment; details in dispatch.log.")
-            try:
-                subprocess.run(post_argv() + ["--via", via, "--channel", "dm", "--plain", text],
-                               capture_output=True, timeout=30, env=dict(os.environ, AIMOST_ROLE=name))
-            except (OSError, subprocess.TimeoutExpired):
-                log(f"wake {name}: the streak DM to the owner did not go out")
+        if kind == "courier":
+            # whether the model messenger really delivers is known only when the pass is over: the alert waits for it
+            _pending_courier[name] = (box, key, rec["streak"], note)
+        elif name in _alerted_in_pass:   # not stamped: nothing was sent
+            log(f"ALERT wake {name}: {rec['streak']} failures in a row ({kind}) — events are not delivered")
+            log(f"wake {name}: no second alert in this pass (the first one covers it)")
+        else:
+            rec["alerted"] = now
+            _alerted_in_pass.add(name)
+            _pending_courier.pop(name, None)   # "events are not delivered" says more than "the courier is at fault"
+            log(f"ALERT wake {name}: {rec['streak']} failures in a row ({kind}) — events are not delivered")
+            _alert_owner(name, box, _alert_text(name, kind, rec["streak"], note))
     _save_streaks(st)
+
+
+def _flush_courier_alerts() -> None:
+    """The end of a pass: a courier alert whose role had no worse alert in the pass goes out and is stamped."""
+    pending = dict(_pending_courier)
+    _pending_courier.clear()
+    for name, (box, key, streak, note) in pending.items():
+        if name in _alerted_in_pass:
+            continue
+        st = _streaks()
+        rec = st.setdefault(key, {"streak": streak, "alerted": 0})
+        rec["alerted"] = time.time()
+        _save_streaks(st)
+        log(f"ALERT wake {name}: {streak} failures in a row (courier) — the courier is at fault"
+            + (f", {note}" if note else "") + "; the model messenger wakes it meanwhile")
+        _alert_owner(name, box, _alert_text(name, "courier", streak, note))
+
+
+def _alert_text(name: str, kind: str, streak: int, note: str) -> str:
+    if kind == "courier":
+        text = (f"🔁 {name}: the wake courier ({kind}) has failed {streak} in a row — the harness has probably changed what "
+                "it sends or expects; the model messenger delivers the wakes meanwhile and costs tokens. "
+                "`AIMOST_WAKE_COURIER=model` makes it the only path until the courier is fixed; details in dispatch.log.")
+    else:
+        text = (f"🔁 {name}: the dispatcher's wake ({kind}) has failed {streak} in a row — unread events "
+                "are not delivered. Check the harness, the wake registry and the wake environment; details in dispatch.log.")
+    return text + (f" {note[:1].upper()}{note[1:]}." if note else "")
+
+
+def _alert_owner(name: str, box: inbox.Inbox, text: str) -> None:
+    """The role's bot first (it needs a connection named by the role's last event); when it cannot speak or its post
+    failed, the relay DM — an alert is never left only in the log."""
+    sent = False
+    via = _last_via(box)
+    if via:
+        try:
+            r = subprocess.run(post_argv() + ["--via", via, "--channel", "dm", "--plain", text],
+                               capture_output=True, timeout=30, env=dict(os.environ, AIMOST_ROLE=name))
+            sent = r.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            sent = False
+    if not sent:
+        try:
+            sent = _dm_owner(text)
+        except Exception:
+            sent = False
+    if not sent:
+        log(f"wake {name}: the alert did not go out (the role's bot cannot speak and no relay bot answered)")
 
 
 def _save_streaks(st: dict) -> None:
@@ -508,10 +567,18 @@ def _mode(name: str) -> str:
 
 # ── one pass ───────────────────────────────────────────────────────────────────────────────────────────────────────────
 def pass_once() -> None:
+    try:
+        _pass_once()
+    finally:
+        _flush_courier_alerts()
+
+
+def _pass_once() -> None:
     d = paths.inbox_dir()
     if not d.is_dir():
         return
     _reap()
+    _alerted_in_pass.clear()
     agents = agents_list()
     from . import services
     if agents is None:
@@ -662,35 +729,8 @@ def _one(box: inbox.Inbox, n: int, agents: Optional[list], entry: dict) -> None:
             log(f"{name}: busy, but the transcript has been silent for {age} s — waking by message")
     if st == "busy":
         return
-    settings = ""
-    if os.environ.get("AIMOST_WAKE_SETTINGS"):
-        try:
-            r = subprocess.run(shlex.split(os.environ["AIMOST_WAKE_SETTINGS"]) + [name], capture_output=True,
-                               text=True, timeout=10)
-            settings = r.stdout.strip() if r.returncode == 0 else ""
-        except (OSError, subprocess.TimeoutExpired):
-            settings = ""
     if st == "idle":
-        model = os.environ.get("AIMOST_WAKE_MODEL", "haiku")
-        prompt = (f"Load tools via ToolSearch 'select:SendMessage,ListAgents'. Send exactly one SendMessage to the local "
-                  f"session named '{name}' with text: '{turn_origin.WAKE_PREFIX} {name}: {n} new in inbox — /inbox'. "
-                  "Reply only 'done' or the error.")
-        # the messenger must live where the role's sessions live — on another provider it wakes the subscription, not the role
-        argv = [claude_bin(), "-p"] + shlex.split(os.environ.get("AIMOST_WAKE_ARGS", "")) + \
-            ["--model", model, "--permission-mode", "bypassPermissions"]
-        if settings:
-            argv += ["--settings", settings]
-        argv.append(prompt)
-        rc = wake_run(name, argv, cwd=paths.private_dir(paths.state_dir() / "wake").as_posix(), timeout=120)
-        if rc != 0:
-            log(f"wake {name} ({n}) — claude -p failed, retry on the next pass")
-            wake_failed(name, "-p", box, n)
-            _write(woke, prev, now)
-            return
-        wake_ok(name, "-p")
-        log(f"wake {name} ({n}) — message")
-        _write(woke, total, now)
-        armed(box, "message")
+        _wake_idle(box, n, name, prev, total, now, woke)
         return
     # nobody alive: launch through the entry's adapter as `relaunch` allows, or tell the owner
     if not registered:
@@ -710,7 +750,7 @@ def _one(box: inbox.Inbox, n: int, agents: Optional[list], entry: dict) -> None:
                adapters.hint_of(mod, name))
         _write(woke, total, now, "orphan")
         return
-    plan = adapters.attempt(box, entry, n, adapters.owner_flags(settings), mod=mod)
+    plan = adapters.attempt(box, entry, n, adapters.owner_flags(_role_settings(name)), mod=mod)
     if plan.kind == "failed":   # logged and fed to the streak by `attempt`; retried on the next pass
         _write(woke, prev, now)
         return
@@ -742,6 +782,145 @@ def _one(box: inbox.Inbox, n: int, agents: Optional[list], entry: dict) -> None:
         log(f"wake {name} — {aname} launch failed to start, retry on the next pass")
         wake_failed(name, adapters.KIND, box, n)
         _write(woke, prev, now)
+
+
+def _role_settings(name: str) -> str:
+    """The ``--settings`` file the owner's resolver (``AIMOST_WAKE_SETTINGS``) names for a role, or empty — for the launches
+    that talk to a provider (the model messenger and the closed-session ones), never for the courier."""
+    if not os.environ.get("AIMOST_WAKE_SETTINGS"):
+        return ""
+    try:
+        r = subprocess.run(shlex.split(os.environ["AIMOST_WAKE_SETTINGS"]) + [name], capture_output=True,
+                           text=True, timeout=10)
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def _wake_idle(box: inbox.Inbox, n: int, name: str, prev: int, total: int, now: int, woke: Path) -> None:
+    """The message to a live idle session: by the courier, and by the model messenger only when the owner chose it
+    (``AIMOST_WAKE_COURIER=model``) or the courier itself is at fault (the harness changed what it sends or expects)."""
+    if os.environ.get("AIMOST_WAKE_COURIER") != "model":
+        res = _courier_wake(box, n, name)
+        if res == "ok":
+            wake_ok(name, "-p")
+            wake_ok(name, "courier")
+            log(f"wake {name} ({n}) — message")
+            _write(woke, total, now)
+            armed(box, "message")
+            return
+        if res != "fault":   # the target refused: a model would meet the same refusal and spend tokens
+            log(f"wake {name} ({n}) — claude -p failed ({res}), retry on the next pass")
+            wake_failed(name, "-p", box, n)
+            _write(woke, prev, now)
+            return
+        log(f"wake {name} ({n}) — the courier is at fault, woken by the model messenger instead")
+    model = os.environ.get("AIMOST_WAKE_MODEL", "haiku")
+    prompt = (f"Load tools via ToolSearch 'select:SendMessage,ListAgents'. Send exactly one SendMessage to the local "
+              f"session named '{name}' with text: '{turn_origin.WAKE_PREFIX} {name}: {n} new in inbox — /inbox'. "
+              "Reply only 'done' or the error.")
+    # the messenger must live where the role's sessions live — on another provider it wakes the subscription, not the role
+    argv = [claude_bin(), "-p"] + shlex.split(os.environ.get("AIMOST_WAKE_ARGS", "")) + \
+        ["--model", model, "--permission-mode", "bypassPermissions"]
+    settings = _role_settings(name)
+    if settings:
+        argv += ["--settings", settings]
+    argv.append(prompt)
+    rc = wake_run(name, argv, cwd=_wake_dir(), timeout=120)
+    if rc != 0:
+        log(f"wake {name} ({n}) — claude -p failed, retry on the next pass")
+        wake_failed(name, "-p", box, n)
+        _write(woke, prev, now)
+        return
+    wake_ok(name, "-p")
+    log(f"wake {name} ({n}) — message")
+    _write(woke, total, now)
+    armed(box, "message")
+
+
+_ver: dict = {"read": False, "current": None}
+
+
+def _forget_version() -> None:
+    """A dispatcher start, for the version guard: the installed version is read again at the next courier wake."""
+    _ver.update(read=False, current=None)
+
+
+def _courier_file() -> Path:
+    return paths.private_dir(paths.state_dir() / "wake") / "courier.json"
+
+
+def _claude_version() -> Optional[str]:
+    """``claude --version``, bounded; None when it did not answer (never fatal)."""
+    try:
+        r = subprocess.run([claude_bin(), "--version"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    out = r.stdout.strip()
+    return " ".join(out.split())[:80] if r.returncode == 0 and out else None
+
+
+def _version_change(force: bool = False) -> Optional[Tuple[str, str]]:
+    """(the version the courier was verified under, the installed one) when they differ — logged once for that change
+    (remembered in the record, so a restart does not repeat it); None when equal, unrecorded or unreadable. The
+    installed version is read once per dispatcher start, and again on ``force`` (after a courier failure)."""
+    if force or not _ver["read"]:
+        _ver["read"] = True
+        _ver["current"] = _claude_version()
+    cur = _ver["current"]
+    rec = _read_json(_courier_file())
+    old = rec.get("version")
+    if not cur or not isinstance(old, str) or cur == old:
+        return None
+    if rec.get("noticed") != cur:
+        log(f"claude changed from {old} to {cur}; the courier is unverified")
+        rec["noticed"] = cur
+        _write_json(_courier_file(), rec)
+    return old, cur
+
+
+def _record_version() -> None:
+    """A courier wake succeeded under the installed version: that is the version it is verified against."""
+    cur = _ver["current"]
+    if cur and _read_json(_courier_file()).get("version") != cur:
+        _write_json(_courier_file(), {"version": cur, "verified": int(time.time())})
+
+
+def _wake_dir() -> str:
+    return paths.private_dir(paths.state_dir() / "wake").as_posix()
+
+
+def _courier_wake(box: inbox.Inbox, n: int, name: str) -> str:
+    """One wake through the courier: ``ok``; the tool result of a refusal (the target is at fault — a missing session);
+    or ``fault`` (the courier is — no verdict, a protocol verdict, a launch that never reached it), already counted as
+    a failure of kind ``courier``. The outcome is the courier's verdict, never the exit code of ``claude -p``."""
+    wid = wakecourier.new_wake_id()
+    _version_change()
+    try:
+        wakecourier.start()
+        argv = wakecourier.launch_argv(claude_bin(), wid, name,
+                                       f"{turn_origin.WAKE_PREFIX} {name}: {n} new in inbox — /inbox")
+        rc = wake_run(name, argv, cwd=_wake_dir(), timeout=wake_timeout(), env=wakecourier.launch_env(os.environ))
+        v = wakecourier.take(wid)
+    except OSError as e:
+        rc, v = 127, None
+        why = f"the courier did not start ({e})"
+    else:
+        why = ""
+    if v is not None and v[0] == "ok":
+        _record_version()
+        return "ok"
+    if v is not None and v[0] == "target":
+        wake_ok(name, "courier")   # the courier did its whole turn; the refusal is the target's
+        return v[1] or "no detail"
+    if not why:
+        why = f"protocol: {v[1]}" if v is not None else \
+            (f"claude -p timed out after {wake_timeout():g} s" if rc == 124 else f"no verdict, claude -p exit {rc}")
+    chg = _version_change(force=True)
+    note = f"after the claude change {chg[0]} → {chg[1]}" if chg else ""
+    log(f"wake {name} — courier fault: {why}" + (f" ({note})" if note else ""))
+    wake_failed(name, "courier", box, n, note=note)
+    return "fault"
 
 
 def _adapter_live(box: inbox.Inbox, n: int, mod, aname: str, prev: int, now: int) -> str:
