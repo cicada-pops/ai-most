@@ -16,6 +16,7 @@ import threading
 import time
 import unittest
 import urllib.error
+import urllib.request
 
 from helpers import IsolatedTest
 from itenv import IT, requires_mattermost
@@ -698,3 +699,185 @@ class BotRenameProbe(IsolatedTest):
         self.assertEqual(user["username"], f"{base}-c2")
         self.assertGreater(user["delete_at"], 0, "the rename did not enable it")
         self.assertGreater(self.call(self.edge, "GET", f"/bots/{mine}?include_deleted=true")[1]["delete_at"], 0)
+
+
+@requires_mattermost
+@unittest.skipUnless(IT.get("AIMOST_IT_EDGE_BOT_ID"), "no edge on the stand — re-run tests/integration/edge-up.sh")
+class UserInvite(IsolatedTest):
+    """What the server says about an account the edge makes (user-invite design D4, D12; probed 04.12 on the stand's
+    Mattermost 12.1.0 with sign-up, mail and email verification off, no licence — the chat host's settings). A probe,
+    not a spec test: each step asserts the answer the server gave when the design recorded it and prints it, so a
+    different server version shows up as a failure with the new answer next to it."""
+
+    PW_MIN, PW_MAX = 8, 72
+
+    def setUp(self):
+        super().setUp()
+        self.admin = IT["AIMOST_IT_TOKEN_OWNER"]
+        self.team = IT["AIMOST_IT_TEAM_ID"]
+        self.sfx = secrets.token_hex(3)
+        self.made = []
+        self.addCleanup(self.cleanup)
+        _, t = self.call(self.admin, "POST", f"/users/{IT['AIMOST_IT_EDGE_BOT_ID']}/tokens", {"description": "probe"})
+        self.edge = t["token"]                      # what the executor sends: the edge's own system-admin token
+        self.addCleanup(self.revoke, IT["AIMOST_IT_EDGE_BOT_ID"])
+
+    def call(self, token, method, path, body=None):
+        """The answer as a client sees it: (status, parsed body), a refusal included; a success is 200 (the client
+        helper does not keep 201)."""
+        try:
+            return 200, mattermost.api({"URL": IT["AIMOST_IT_URL"]}, method, path, body, token=token)
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode(errors="replace")
+            try:
+                return e.code, json.loads(raw)
+            except ValueError:
+                return e.code, raw
+            finally:
+                e.close()
+
+    def sign_in(self, login, password):
+        """→ (status, session token or None, the signed-in user's own record)."""
+        req = urllib.request.Request(
+            IT["AIMOST_IT_URL"] + "/api/v4/users/login", method="POST",
+            data=json.dumps({"login_id": login, "password": password}).encode(),
+            headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                return r.status, r.headers.get("Token"), json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            try:
+                return e.code, None, json.loads(e.read() or b"null")
+            finally:
+                e.close()
+
+    def note(self, what, code, body=None):
+        text = json.dumps(body, ensure_ascii=False)[:150] if body is not None else ""
+        print(f"[probe] {what}: {code} {text}")
+
+    def revoke(self, uid):
+        _, toks = self.call(self.admin, "GET", f"/users/{uid}/tokens")
+        for t in toks if isinstance(toks, list) else []:
+            if t.get("is_active") and t.get("description") == "probe":
+                self.call(self.admin, "POST", "/users/tokens/revoke", {"token_id": t["id"]})
+
+    def cleanup(self):
+        for uid in self.made:
+            self.call(self.admin, "DELETE", f"/users/{uid}")
+
+    def make(self, name=None, email=None, password=None):
+        name = name or f"inv{self.sfx}{len(self.made)}"
+        email = email or f"{name}@example.test"
+        password = password or secrets.token_urlsafe(18)
+        code, u = self.call(self.edge, "POST", "/users", {"username": name, "email": email, "password": password,
+                                                          "disable_welcome_email": True})
+        if code == 200:
+            self.made.append(u["id"])
+        return code, u, name, email, password
+
+    def test_probe(self):
+        # D4/D12: an account the edge made signs in with the password it was made with — before and after the team
+        code, u, name, email, pw = self.make()
+        self.note("POST /users by the edge", code, {"roles": u["roles"], "email_verified": u.get("email_verified")})
+        self.assertEqual((code, u["roles"]), (200, "system_user"))
+        uid = u["id"]
+        code, _, me = self.sign_in(name, pw)
+        self.note("sign in before any team", code)
+        self.assertEqual((code, me["id"]), (200, uid), "an admin-created account signs in with its password")
+        self.assertEqual(self.sign_in(email, pw)[0], 200, "the address works as the login too")
+        self.assertEqual(self.sign_in(name, pw + "x")[0], 401, "a wrong password does not")
+        code, body = self.call(self.edge, "POST", f"/teams/{self.team}/members", {"team_id": self.team, "user_id": uid})
+        self.assertEqual((code, body["roles"]), (200, "team_user"))
+        code, _ = self.call(self.edge, "POST", f"/channels/{IT['AIMOST_IT_CHANNEL_AGENTS']}/members", {"user_id": uid})
+        self.assertEqual(code, 200)
+        self.assertEqual(self.sign_in(name, pw)[0], 200)
+
+        # a taken address and a taken login, active or deactivated: 400 and a fixed text, the address is not echoed
+        for what, kw, want in (("address", {"email": email}, "app.user.save.email_exists.app_error"),
+                               ("address, other case", {"email": email.upper()}, "app.user.save.email_exists.app_error"),
+                               ("login", {"name": name}, "app.user.save.username_exists.app_error"),
+                               ("login, other case", {"name": name.upper()}, "app.user.save.username_exists.app_error")):
+            code, body, *_ = self.make(**kw)
+            self.note(f"POST /users, taken {what}", code, body)
+            self.assertEqual((code, body["id"]), (400, want))
+            self.assertNotIn(email, json.dumps(body), "the server's text does not carry the address")
+        code, body, *_ = self.make(name=name, email=email)
+        self.assertEqual(body["id"], "app.user.save.username_exists.app_error", "both taken: the login is named first")
+        for path in (f"/users/email/{email}", f"/users/email/{email.upper()}", f"/users/username/{name}"):
+            code, body = self.call(self.edge, "GET", path)
+            self.assertEqual((code, body["id"]), (200, uid), path)
+        code, body = self.call(self.edge, "GET", f"/users/email/nobody{self.sfx}@example.test")
+        self.note("GET by an address nobody has", code, body)
+        self.assertEqual((code, body["id"]), (404, "app.user.missing_account.const"))
+        code, body = self.call(self.edge, "GET", f"/users/username/nobody{self.sfx}")
+        self.assertEqual((code, body["id"]), (404, "app.user.get_by_username.app_error"))
+
+        # the password rule: 8..72 characters, no other rule on the stand; the url-safe alphabet is accepted
+        code, cfg = self.call(self.edge, "GET", "/config")
+        rule = cfg["PasswordSettings"]
+        self.assertEqual((code, rule["MinimumLength"], rule["Lowercase"], rule["Uppercase"], rule["Number"],
+                          rule["Symbol"]), (200, self.PW_MIN, False, False, False, False))
+        for n, ok in ((self.PW_MIN - 1, False), (self.PW_MIN, True), (self.PW_MAX, True), (self.PW_MAX + 1, False)):
+            code, body, *_ = self.make(password="aB3-" * (n // 4) + "a" * (n % 4))
+            self.note(f"password of {n} characters", code, None if code == 200 else body["id"])
+            self.assertEqual(code == 200, ok, n)
+        code, body, *_ = self.make(password=secrets.token_urlsafe(18))
+        self.assertEqual(code, 200, "a 24-character url-safe password satisfies the rule")
+
+        # the person changes the password: the other sessions end, the changing one stays; the admin cannot read
+        # `last_password_update` of another person at all, `update_at` moves with other things, and the person's
+        # audit record holds the change
+        _, tok_a, own = self.sign_in(name, pw)
+        _, tok_b, _ = self.sign_in(name, pw)
+        first = own["last_password_update"]
+        self.assertEqual(first, u["create_at"], "the person's own record: created with this password")
+        for who, token in (("admin", self.admin), ("edge", self.edge)):
+            _, rec = self.call(token, "GET", f"/users/{uid}")
+            self.note(f"GET /users/{{id}} as {who} shows last_password_update", "last_password_update" in rec)
+            self.assertNotIn("last_password_update", rec, "the server hides it from anyone but the person")
+        _, before = self.call(self.edge, "GET", f"/users/{uid}")
+        time.sleep(1.1)
+        new_pw = pw + "A"
+        code, body = self.call(tok_a, "PUT", f"/users/{uid}/password", {"current_password": pw, "new_password": new_pw})
+        self.note("the person changes the password", code, body)
+        self.assertEqual(code, 200)
+        self.assertEqual(self.call(tok_a, "GET", "/users/me")[0], 200, "the session that changed it stays")
+        code, body = self.call(tok_b, "GET", "/users/me")
+        self.note("another session of the person after the change", code, body["id"])
+        self.assertEqual((code, body["id"]), (401, "api.context.session_expired.app_error"))
+        self.assertEqual(self.sign_in(name, pw)[0], 401, "the old password no longer signs in")
+        _, tok_a2, own2 = self.sign_in(name, new_pw)
+        self.assertGreater(own2["last_password_update"], first, "the person's own record: moved by the change")
+        _, after = self.call(self.edge, "GET", f"/users/{uid}")
+        self.assertGreater(after["update_at"], before["update_at"], "update_at moves on a change, and on more than that")
+        _, audits = self.call(self.edge, "GET", f"/users/{uid}/audits")
+        changes = [a["extra_info"] for a in audits if a["action"] == f"/api/v4/users/{uid}/password"]
+        self.note("the person's audit record, password lines", 200, changes)
+        self.assertEqual(sorted(changes), ["attempted", "completed"], "an admin can see that the person changed it")
+
+        # the edge replaces the password (the burn): all the person's sessions end, the old password is dead,
+        # `PUT /users/{id}/password` needs no current password from an admin, and it leaves no line in the
+        # person's audit record (it is the admin's own action)
+        random_pw = secrets.token_urlsafe(24)
+        time.sleep(1.1)
+        code, body = self.call(self.edge, "PUT", f"/users/{uid}/password", {"new_password": random_pw})
+        self.note("the edge sets a password", code, body)
+        self.assertEqual(code, 200)
+        for what, token in (("the session that changed it", tok_a), ("the later session", tok_a2)):
+            code, body = self.call(token, "GET", "/users/me")
+            self.note(f"{what} after the edge's replacement", code, body["id"])
+            self.assertEqual((code, body["id"]), (401, "api.context.session_expired.app_error"), what)
+        self.assertEqual(self.sign_in(name, new_pw)[0], 401, "the replaced password is dead")
+        self.assertEqual(self.sign_in(name, random_pw)[0], 200, "the replacing one signs in (nobody knows it)")
+        _, audits = self.call(self.edge, "GET", f"/users/{uid}/audits")
+        self.assertEqual(sum(1 for a in audits if a["action"] == f"/api/v4/users/{uid}/password"), 2,
+                         "the edge's own set is not in the person's record")
+
+        # a deactivated account still holds its address and login
+        self.assertEqual(self.call(self.edge, "DELETE", f"/users/{uid}")[0], 200)
+        _, gone = self.call(self.edge, "GET", f"/users/email/{email}")
+        self.assertGreater(gone["delete_at"], 0, "a read by address finds a deactivated account")
+        code, body, *_ = self.make(email=email)
+        self.assertEqual((code, body["id"]), (400, "app.user.save.email_exists.app_error"))
+        code, body, *_ = self.make(name=name)
+        self.assertEqual((code, body["id"]), (400, "app.user.save.username_exists.app_error"))

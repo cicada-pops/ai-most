@@ -2,9 +2,9 @@
 
 ## 0. Probe the first sign-in before any code (the answers go into design D4 and D12)
 
-- [ ] Against the disposable Mattermost of `tests/integration/` (SMTP off, `EnableUserCreation` off, `RequireEmailVerification` off, no licence, like the chat host): create a user with the edge's token and a generated password, add it to the team, and record whether it signs in with that password.
-- [ ] Record the answer for an address and a login that are taken, how `last_password_update` moves on a password change by the person and by `PUT /users/{id}/password`, and what the replaced password does to the person's sessions.
-- [ ] Record the answers in `design.md` before group 1 starts.
+- [x] Against the disposable Mattermost of `tests/integration/` (SMTP off, `EnableUserCreation` off, `RequireEmailVerification` off, no licence, like the chat host): create a user with the edge's token and a generated password, add it to the team, and record whether it signs in with that password.
+- [x] Record the answer for an address and a login that are taken, how `last_password_update` moves on a password change by the person and by `PUT /users/{id}/password`, and what the replaced password does to the person's sessions.
+- [x] Record the answers in `design.md` before group 1 starts.
 
 Verify: `AIMOST_IT=1 python3 -m unittest tests.test_admin_it.UserInvite.test_probe -v` — the check must catch: an admin-created account that cannot sign in, a password path that does not change what signs in, a taken address the server accepts, and a recorded answer the server does not give.
 

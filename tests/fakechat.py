@@ -13,8 +13,10 @@ import urllib.error
 import urllib.parse
 
 
-def err(path: str, code: int):
-    return urllib.error.HTTPError(path, code, "fake", {}, io.BytesIO(b"{}"))
+def err(path: str, code: int, eid: str = ""):
+    """A server refusal; ``eid`` is the server's error id (probed on Mattermost 12.1.0: the id is what tells refusals apart)."""
+    body = {"id": eid, "message": "fake", "status_code": code} if eid else {}
+    return urllib.error.HTTPError(path, code, "fake", {}, io.BytesIO(json.dumps(body).encode()))
 
 
 def nid() -> str:
@@ -28,6 +30,7 @@ class Chat:
         self.calls = []
         self.born = 1_000_000_000_000    # ms: every account and bot gets the next one, like the server's ``create_at``
         self.writes = []                 # (method, path, body) of every call that is not a GET
+        self.passwords, self.sessions, self.audits = {}, {}, {}   # uid → password; token → uid; uid → [password lines of the person]
         self.patch_quirk = None          # None | "silent" (200, nothing changed) | "applied_400" (changed, but answers 400)
         self.me = self.edge = self.user("edge", bot=True)     # the edge's account: a bot here, a person's (admin) on a server
         self.t = int(time.time() * 1000) - 50000   # ms, like Mattermost: the arbiter reads posts since "now - 60 s"
@@ -86,9 +89,25 @@ class Chat:
         if method == "GET" and m(r"/users/username/([^/]+)"):
             n = m(r"/users/username/([^/]+)").group(1)
             for u in self.users.values():
-                if u["username"] == n:
+                if u["username"] == n.lower():
                     return u
-            raise err(path, 404)
+            raise err(path, 404, "app.user.get_by_username.app_error")
+        if method == "GET" and m(r"/users/email/([^/]+)"):
+            n = m(r"/users/email/([^/]+)").group(1).lower()
+            for u in self.users.values():
+                if u.get("email") == n:
+                    return u
+            raise err(path, 404, "app.user.missing_account.const")
+        if method == "PUT" and m(rf"/users/{I}/password"):
+            uid = m(rf"/users/{I}/password").group(1)
+            if uid not in self.users:
+                raise err(path, 404)
+            self.set_password(uid, (body or {}).get("new_password") or "", path)      # an admin: no current password
+            for t in [t for t, u in self.sessions.items() if u == uid]:         # the server ends every session
+                del self.sessions[t]
+            return {"status": "OK"}
+        if method == "GET" and m(rf"/users/{I}/audits"):
+            return self.audits.get(m(rf"/users/{I}/audits").group(1)) or None   # the person's own actions only
         # a bot's own token reads no bot record at all (design Q13, probed on Mattermost 12.1.0): 403 on the list, 404 on
         # a bot — its own too; the admin's token (any non-bot caller here) reads them
         caller_is_bot = self.users[self.me]["is_bot"] and self.me != self.edge
@@ -109,14 +128,22 @@ class Chat:
                 raise err(path, 403)
             uid = self.user(body["username"], bot=True)
             return self.bots[uid]
-        if method == "POST" and p == "/users":     # an ordinary account, as an admin creates it
-            for k in ("username", "email", "password"):
-                if not (body or {}).get(k):
-                    raise err(path, 400)
-            if any(u["username"] == body["username"] for u in self.users.values()):
-                raise err(path, 400)
-            uid = self.user(body["username"])
-            self.users[uid]["email"] = body["email"]
+        if method == "POST" and p == "/users":     # an ordinary account, as an admin creates it (probed, Mattermost 12.1.0)
+            body = body or {}
+            name, mail = str(body.get("username") or "").lower(), str(body.get("email") or "").lower()
+            if not name:
+                raise err(path, 400, "model.user.is_valid.username.app_error")
+            if not re.fullmatch(r"[^@\s]+@[^@\s]+", mail):
+                raise err(path, 400, "model.user.is_valid.email.app_error")
+            self.check_password(body.get("password") or "", path)
+            if any(u["username"] == name for u in self.users.values()):      # the login is named first when both are taken
+                raise err(path, 400, "app.user.save.username_exists.app_error")
+            if any(u.get("email") == mail for u in self.users.values()):
+                raise err(path, 400, "app.user.save.email_exists.app_error")
+            uid = self.user(name)
+            self.users[uid]["email"] = mail                 # the server lower-cases the address
+            self.users[uid]["delete_at"] = 0
+            self.passwords[uid] = body["password"]
             return self.users[uid]
         if method == "POST" and m(rf"/users/{I}/convert_to_bot"):
             uid = m(rf"/users/{I}/convert_to_bot").group(1)
@@ -154,7 +181,9 @@ class Chat:
         if method == "GET" and p == "/config":
             if getattr(self, "config_forbidden", False):
                 raise err(path, 403)
-            return {"ServiceSettings": {"SiteURL": "https://chat.test"}}
+            return {"ServiceSettings": {"SiteURL": "https://chat.test"},
+                    "PasswordSettings": {"MinimumLength": 8, "Lowercase": False, "Uppercase": False, "Number": False,
+                                         "Symbol": False}}
         if method == "PUT" and m(rf"/posts/{I}/patch"):
             pid = m(rf"/posts/{I}/patch").group(1)
             po = self.posts.get(pid)
@@ -315,6 +344,43 @@ class Chat:
             self.tokens[tid]["is_active"] = False
             return {}
         raise err(path, 501)
+
+    @staticmethod
+    def check_password(pw, path):
+        """The stand's rule: 8 to 72 characters, nothing else."""
+        if len(pw) < 8:
+            raise err(path, 400, "model.user.is_valid.pwd_min_length.app_error")
+        if len(pw) > 72:
+            raise err(path, 400, "model.user.is_valid.pwd_max_length.app_error")
+
+    def set_password(self, uid, pw, path="/users/password"):
+        self.check_password(pw, path)
+        self.passwords[uid] = pw
+
+    # the person's side, as a client of the server (not through the edge's token)
+    def sign_in(self, login, password):
+        """→ a session token, or None: the login or the address, a deactivated account refused."""
+        for uid, u in self.users.items():
+            if login.lower() in (u["username"], u.get("email")) and not u.get("delete_at") \
+                    and self.passwords.get(uid) == password:
+                tok = nid()
+                self.sessions[tok] = uid
+                return tok
+        return None
+
+    def alive(self, token):
+        return token in self.sessions
+
+    def change_password(self, token, old, new):
+        """The person changes their own password: the other sessions end, this one stays, the person's audit
+        record gets the two lines the server writes."""
+        uid = self.sessions[token]
+        if self.passwords.get(uid) != old:
+            raise err("/users/password", 400, "api.user.update_password.incorrect.app_error")
+        self.set_password(uid, new)
+        self.sessions = {t: u for t, u in self.sessions.items() if u != uid or t == token}
+        self.audits.setdefault(uid, []).extend(
+            {"action": f"/api/v4/users/{uid}/password", "extra_info": x, "user_id": uid} for x in ("completed", "attempted"))
 
     def token(self, uid):
         tid = nid()

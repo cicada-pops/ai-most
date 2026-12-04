@@ -1591,3 +1591,63 @@ class ButtonPath(unittest.TestCase):
         self.assertEqual(run("").stdout.strip(), "/admin-press")
         self.assertEqual(run("/admin").stdout.strip(), "/admin")
         self.assertNotEqual(run("/../x").returncode, 0)
+
+
+class FakeChatFacts(unittest.TestCase):
+    """The fake server answers about an account the edge makes the way the real one did (user-invite design, probe of
+    04.12; the same facts are asserted over the real server by `UserInvite.test_probe`)."""
+
+    def setUp(self):
+        self.c = Chat()
+
+    def make(self, name="bob", email="Bob@Example.Test", password="pw-bob-1234"):
+        return self.c("POST", "/users", {"username": name, "email": email, "password": password})
+
+    def refusal(self, call, *a, **k):
+        try:
+            call(*a, **k)
+        except Exception as e:
+            return e.code, json.loads(e.read())["id"]
+        self.fail("the server accepted it")
+
+    def test_an_account_signs_in_with_its_password(self):
+        u = self.make()
+        self.assertEqual(u["email"], "bob@example.test", "the address is stored lower-cased")
+        self.assertTrue(self.c.sign_in("bob", "pw-bob-1234"))
+        self.assertTrue(self.c.sign_in("bob@example.test", "pw-bob-1234"), "the address is a login too")
+        self.assertIsNone(self.c.sign_in("bob", "pw-bob-12345"))
+
+    def test_a_taken_address_or_login(self):
+        self.make()
+        self.assertEqual(self.refusal(self.make, name="bob2", email="BOB@example.test"),
+                         (400, "app.user.save.email_exists.app_error"))
+        self.assertEqual(self.refusal(self.make, name="BOB", email="x@example.test"),
+                         (400, "app.user.save.username_exists.app_error"))
+        self.assertEqual(self.refusal(self.make), (400, "app.user.save.username_exists.app_error"), "the login first")
+        self.assertEqual(self.refusal(self.make, name="n", email="nomail"), (400, "model.user.is_valid.email.app_error"))
+        self.assertEqual(self.c("GET", "/users/email/BOB@example.test")["username"], "bob")
+        self.assertEqual(self.refusal(self.c, "GET", "/users/email/no@example.test"),
+                         (404, "app.user.missing_account.const"))
+        self.assertEqual(self.refusal(self.c, "GET", "/users/username/nobody"),
+                         (404, "app.user.get_by_username.app_error"))
+
+    def test_the_password_rule(self):
+        for n, code in ((7, "model.user.is_valid.pwd_min_length.app_error"), (73, "model.user.is_valid.pwd_max_length.app_error")):
+            self.assertEqual(self.refusal(self.make, password="a" * n), (400, code))
+        self.make(password="a" * 72)
+        rule = self.c("GET", "/config")["PasswordSettings"]
+        self.assertEqual((rule["MinimumLength"], rule["Symbol"]), (8, False))
+
+    def test_a_change_and_a_replacement_end_sessions(self):
+        uid = self.make()["id"]
+        a, b = self.c.sign_in("bob", "pw-bob-1234"), self.c.sign_in("bob", "pw-bob-1234")
+        self.c.change_password(a, "pw-bob-1234", "pw-bob-new-1")
+        self.assertTrue(self.c.alive(a))
+        self.assertFalse(self.c.alive(b), "the person's change ends the other sessions")
+        self.assertIsNone(self.c.sign_in("bob", "pw-bob-1234"))
+        self.assertEqual([x["extra_info"] for x in self.c("GET", f"/users/{uid}/audits")], ["completed", "attempted"])
+        self.assertNotIn("last_password_update", self.c("GET", f"/users/{uid}"), "hidden from an admin")
+        self.c("PUT", f"/users/{uid}/password", {"new_password": "random-nobody-knows"})
+        self.assertFalse(self.c.alive(a), "the replacement ends all of them")
+        self.assertIsNone(self.c.sign_in("bob", "pw-bob-new-1"))
+        self.assertEqual(len(self.c("GET", f"/users/{uid}/audits")), 2, "the edge's own set is not the person's line")
