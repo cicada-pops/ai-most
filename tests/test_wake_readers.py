@@ -14,6 +14,7 @@ import unittest
 import test_dispatch as td
 from helpers import IsolatedTest
 
+import aimost
 from aimost import dispatch, firstrun, inbox, install, paths, wake_registry
 
 NEITHER = 'name = "foo"\n[[entry]]\nname = "baz"\n'     # TOML-looking, not a legal registry; the scan finds foo and baz
@@ -74,10 +75,10 @@ class FirstRunRegistry(IsolatedTest):
         (cfg / "bots" / "w").mkdir(parents=True)
         (cfg / "bots" / "w" / "review").write_text("tok")
         self.home = self.tmp / "claude"
-        self.cached = self.home / "plugins" / "cache" / "ai-most" / "ai-most" / firstrun.TOML_REGISTRY_FIRST_RELEASE
+        self.cached = self.home / "plugins" / "cache" / "ai-most" / "ai-most" / aimost.__version__
         (self.cached / "src" / "aimost").mkdir(parents=True)
         (self.cached / "src" / "aimost" / "__init__.py").write_text(
-            f'__version__ = "{firstrun.TOML_REGISTRY_FIRST_RELEASE}"\n')
+            f'__version__ = "{aimost.__version__}"\n')
         (self.home / "plugins" / "installed_plugins.json").write_text(
             json.dumps({"plugins": {firstrun.PLUGIN_KEY: [{"installPath": str(self.cached)}]}}))
         settings = self.home / "settings.json"
@@ -130,7 +131,7 @@ class FirstRunRegistry(IsolatedTest):
 
     def test_fix_migrates_a_legacy_file_only_behind_a_provably_current_unit(self):
         self.registry.write_text("keep\n")
-        self.unit_at(firstrun.TOML_REGISTRY_FIRST_RELEASE)
+        self.unit_at(aimost.__version__)   # "provably current" is the running release, which later releases move
         out = []
         firstrun.fix(out=out.append)
         self.assertEqual(sorted(wake_registry.load(self.registry).entries), ["keep", "review"])
@@ -186,9 +187,9 @@ class FirstRunRegistry(IsolatedTest):
 
     def test_the_floor_is_a_named_constant_not_the_running_version(self):
         self.assertEqual(firstrun.TOML_REGISTRY_FIRST_RELEASE, "0.1.25")
-        # the floor is the release that ships the reader: never below the running version, which the release bumps to it
-        self.assertGreaterEqual(install._version_key(firstrun.TOML_REGISTRY_FIRST_RELEASE),
-                                install._version_key(__import__("aimost").__version__))
+        # the floor is the release that ships the reader: it never rises with later releases
+        self.assertLessEqual(install._version_key(firstrun.TOML_REGISTRY_FIRST_RELEASE),
+                             install._version_key(aimost.__version__))
 
 
 class DispatcherReadsTheRegistry(td.DispatchTest):
