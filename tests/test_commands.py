@@ -598,16 +598,16 @@ class UserInvite(test_admin.World):
     def test_usage_and_refusals(self):
         usage = "Usage:"
         for bad in ("invite newbie --role member --channel town",                       # no --email
-                    "invite newbie --email a@b.org --channel town",                      # no --role
-                    "invite newbie --email a@b.org --role admin --channel town",         # no such role
-                    "invite newbie --email a@b.org --email c@d.org --role member",       # a flag twice
-                    "invite newbie --email a@b.org --role member --role member",
-                    "invite newbie --email a@b.org --role member --origin ann",          # an unknown flag
-                    "invite newbie --email a@b.org --role member --channel",             # a missing value
+                    "invite newbie --email a@example.test --channel town",                      # no --role
+                    "invite newbie --email a@example.test --role admin --channel town",         # no such role
+                    "invite newbie --email a@example.test --email c@example.test --role member",       # a flag twice
+                    "invite newbie --email a@example.test --role member --role member",
+                    "invite newbie --email a@example.test --role member --origin ann",          # an unknown flag
+                    "invite newbie --email a@example.test --role member --channel",             # a missing value
                     "invite newbie --email --role member",                               # a flag as a value
-                    "invite --email a@b.org --role member",                              # no login
-                    "invite newbie extra --email a@b.org --role member",                 # a stray word
-                    "invite New:Bie --email a@b.org --role member"):                     # not a login
+                    "invite --email a@example.test --role member",                              # no login
+                    "invite newbie extra --email a@example.test --role member",                 # a stray word
+                    "invite New:Bie --email a@example.test --role member"):                     # not a login
             out = self.say(self.carol, bad)
             self.assertIn(usage, out, bad)
             self.assertIn("/user invite", out)
@@ -617,7 +617,7 @@ class UserInvite(test_admin.World):
         self.assertIn("not offered", guest)
         self.assertEqual(self.cards(), [])
         self.assertEqual(self.orders(), [], "no journal line of an order")
-        for bad in ("a@b.org@c.org", "no-at-sign"):
+        for bad in ("a@example.test@example.test", "no-at-sign"):
             out = self.say(self.carol, self.cmd(email=bad))
             self.assertIn("one address", out, bad)
             self.assertNotIn(bad, out, "a refusal does not echo what was typed")
@@ -639,7 +639,7 @@ class UserInvite(test_admin.World):
         for i in range(11):
             self.c.channel(self.team, f"c{i}", "O", {self.carol})
         cases = [("guest", self.cmd(role="guest"), "guest accounts"),
-                 ("address", self.cmd(email="a@b.org@c.org"), "one address"),
+                 ("address", self.cmd(email="a@example.test@example.test"), "one address"),
                  ("reserved", self.cmd(login="system"), "reserved"),
                  ("channels", self.cmd(channel=[f"c{i}" for i in range(11)]), "at most 10")]
         for what, text, want in cases:
@@ -651,7 +651,7 @@ class UserInvite(test_admin.World):
             self.assertEqual(len(refused), before + 1, f"{what}: one refused journal line")
             self.assertEqual((refused[-1]["action"], refused[-1]["origin"]), ("user-invite", "carol"), what)
         self.nothing_recorded()
-        self.assertNotIn("a@b.org@c.org", json.dumps(self.journal()), "the typed address is masked in the line")
+        self.assertNotIn("a@example.test@example.test", json.dumps(self.journal()), "the typed address is masked in the line")
         status = self.say(self.carol, "invite status")
         self.assertEqual(status.count("refused"), 4, status)
         self.assertIn("guest accounts", status)

@@ -252,6 +252,8 @@ def validate(req, origins: Optional[Dict[str, Tuple[str, ...]]] = None):
         if role != "member":
             raise Refused("role: `member` is the only role — `--role member`")
         ch = t.get("channels", [])
+        if isinstance(ch, list) and all(isinstance(x, str) for x in ch):
+            ch = sorted(set(ch))                # the count is of channels, not of words typed
         if not isinstance(ch, list) or len(ch) > MAX_INVITE_CHANNELS:
             raise Refused(f"channels: a list of at most {MAX_INVITE_CHANNELS} public channels")
         ch = _names(ch, "channels", limit=MAX_INVITE_CHANNELS) if ch else []
@@ -1862,6 +1864,7 @@ class Admin:
         return caller
 
     def command(self, form: Dict[str, str], args: List[str]) -> str:
+        self._begin()                           # this Admin is shared: nothing of an earlier operation is carried over
         if args and args[0] == "claim":
             return self.claim(form, args)
         uid = form.get("user_id", "")

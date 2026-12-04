@@ -24,7 +24,7 @@ Verify: `AIMOST_IT=0 python3 -m unittest tests.test_admin -v` — the check must
 - [x] Write the failing tests first: `tests/test_admin.py` (UserInvite: the password goes to the approver once, it is in no post, journal or log, the claim is for the approver only, an unchanged password is burned, a changed one is recorded).
 - [x] The generator from `PasswordSettings`; the answer to the press carries the value as an ephemeral text; the hold in the edge's state (0600), moved before read, removed after the window.
 - [x] `/user invite claim`: the approver only, once, within `EDGE_INVITE_HOLD_S`; refusals name the request, never the value.
-- [x] The temporary-password record and the sweep thread in `edge.py` (`EDGE_INVITE_SWEEP_S`, `EDGE_INVITE_TTL_H`): the person's own `completed` password line in `GET /users/{id}/audits` after the account's creation is `changed`, none within the term is `burned`, the log channel line; the path `GET /users/{id}/audits` joins the list for `user-invite`.
+- [x] The temporary-password record and the sweep worker (`sweep_loop` in `executor.py`, registered by `aimost_admin/__init__.py` as the plugin's edge worker; `EDGE_INVITE_SWEEP_S`, `EDGE_INVITE_TTL_H`): the person's own `completed` password line in `GET /users/{id}/audits` after the account's creation is `changed`, none within the term is `burned`, the log channel line; the path `GET /users/{id}/audits` joins the list for `user-invite`.
 
 Verify: `AIMOST_IT=0 python3 -m unittest tests.test_admin -v` — the check must catch: the password in any post, journal line, edge log or error text, a second claim that answers, a claim by the asker or another confirmer, a hold left after the window, a burn of an account the edge did not make, and a changed password that is burned.
 
@@ -39,7 +39,7 @@ Verify: `AIMOST_IT=0 python3 -m unittest tests.test_admin -v` — the check must
 ## 4. The command `/user invite` (red first)
 
 - [x] Write the failing tests first: `tests/test_commands.py` (UserInvite: the command forms the request, usage and refusals, a bot cannot ask), `tests/test_hooks.py` (PeerGuard: `aimost admin request` in a peer turn).
-- [x] Register `user invite`, `user invite status`, `user invite claim` in `commands.py`; the handlers in `edgecmds.py` — flags, the team of the channel, the answer; the help line.
+- [x] Register `user invite` (with `status` and `claim` as its subcommands) and write its handler in `edgecmds.py`, which holds the registry the core reads — flags, the team of the channel, the answer; the help line; `commands.py` is not changed.
 - [x] `aimost commands register` prints the `user` trigger.
 
 Verify: `AIMOST_IT=0 python3 -m unittest tests.test_commands tests.test_hooks -v` — the check must catch: a flag taken from anywhere but the callback, a caller the origins do not name reaching a card, a malformed command recording an order, and a session's request in a peer turn that goes through.

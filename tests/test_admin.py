@@ -1763,6 +1763,32 @@ class UserInvite(World):
         self.assertEqual(self.cards(), [])
         self.assertFalse(any(m == "POST" and p == "/users" for m, p, b in self.c.writes if b and b.get("username") == "newbie"))
 
+    def test_channels_are_deduplicated_before_they_are_counted(self):
+        """Review of #109 (M10): ``len(channels) > 10`` was checked before the duplicates were dropped."""
+        base = {"action": "user-invite", "origin": "carol", "why": "x"}
+        ok = executor.validate(dict(base, target=self.target(channels=["town"] * 11 + ["lounge"])))
+        self.assertEqual(ok[1]["channels"], ["lounge", "town"])
+        names = [f"c{i}" for i in range(10)]
+        self.assertEqual(executor.validate(dict(base, target=self.target(channels=names + names)))[1]["channels"], sorted(names))
+        with self.assertRaises(executor.Refused):
+            executor.validate(dict(base, target=self.target(channels=names + ["c10"])))
+        with self.assertRaises(executor.Refused):
+            executor.validate(dict(base, target=self.target(channels=[["town"], "town"])))      # not a list of names
+        with self.assertRaises(executor.Refused):
+            executor.validate(dict(base, target=self.target(channels=[1])))
+
+    def test_a_later_operation_does_not_inherit_the_addresses(self):
+        """Review of #109 (M10): the cached ``Admin`` kept ``addrs`` of the previous operation, and a later ``/admin
+        <post id>`` masked that address in its lines."""
+        self.invite()
+        self.assertTrue(self.adm.addrs, "the invitation's address is masked while it is handled")
+        self.adm.command({"user_id": self.req_bot, "token": TOK}, ["help"])
+        self.assertEqual((self.adm.addrs, self.adm.secrets), (set(), set()))
+        self.adm.addrs.add("stale@example.test")
+        pid, _ = self.ask("channel-member-add", {"team": "t", "channel": "town", "user": "bob"})
+        self.assertEqual(self.adm.addrs, set())
+        self.assertEqual(self.adm._cl("stale@example.test"), "stale@example.test")
+
     def test_a_failed_team_step_leaves_no_reach(self):
         self.invite()
         self.c.fail_once = [rf"POST /teams/{self.team}/members"]
