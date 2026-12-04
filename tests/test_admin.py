@@ -2290,6 +2290,72 @@ class UserInvite(World):
         self.assertEqual(self.refusals()[0]["action"], "user-invite")
         self.assertEqual(self.cards(), [])
 
+    def log_requests(self):
+        return [p for p in self.c.posts.values() if p["channel_id"] == self.log and (p["props"] or {}).get(P("admin"))]
+
+    def taken(self, n):
+        """``n`` accounts whose addresses are ``x<i>@corp.test``: what an asker would probe."""
+        for i in range(n):
+            self.c.users[self.c.user(f"exists{i}")]["email"] = f"x{i}@corp.test"
+
+    def test_a_refusal_of_the_dry_run_leaves_no_request_post_and_no_address(self):
+        """Review of #109 (S1): the dry run's refusals ("already in use") posted a request with the full address into
+        the log channel and counted nowhere — an asker could probe without limit and leave every address there."""
+        self.taken(2)
+        for i in range(2):
+            self.assertIn(self.COMMON, self.invite("carol", login=f"fresh{i}", email=f"x{i}@corp.test"))
+        self.assertEqual(self.log_requests(), [], "no request post for a refusal")
+        self.assertNotIn("@corp.test", json.dumps(list(self.c.posts.values())), "the address is in no post")
+        self.assertEqual(self.cards(), [])
+        self.assertEqual([j["result"] for j in self.journal()], ["refused", "refused"], "the journal has the refusals only")
+        j = self.refusals()[0]
+        self.assertEqual((j["origin"], j["stage"], j["address"]), ("carol", "dry-run", "x***@corp.test"))
+        self.assertIn("address in use", j["why"], "the journal keeps the precise reason")
+        self.assertNotIn("x0@corp.test", json.dumps(self.journal()))
+        self.assertIn("refused", self.adm.invite_status("carol"), "the asker sees them in status")
+
+    def test_refusals_are_limited_per_asker(self):
+        """Review of #109 (S1): a listed asker probes addresses by the refusals; each asker has
+        ``EDGE_INVITE_REFUSED_MAX`` (10) of them in 24 hours, and past it the answer is the same for a taken and a free
+        address, so nothing is learned from it."""
+        self.env["EDGE_INVITE_REFUSED_MAX"] = "3"
+        self.make_edge()
+        self.taken(5)
+        answers = [self.invite("carol", login=f"fresh{i}", email=f"x{i}@corp.test") for i in range(5)]
+        free = self.invite("carol", login="fresh9", email="nobody@corp.test")
+        self.assertTrue(all(self.COMMON in a for a in answers[:3]), answers)
+        for a in answers[3:] + [free]:
+            self.assertIn("too many invitation requests today", a)
+            self.assertNotIn("in use", a)
+            self.assertEqual(a, free, "a taken and a free address are answered alike")
+        self.assertEqual(self.log_requests(), [], "no request post, no card")
+        self.assertEqual(len(self.refusals()), 6, "every refusal is a line")
+        self.assertIn("EDGE_INVITE_REFUSED_MAX", self.refusals()[-1]["why"])
+        for i in list(range(5)) + ["nobody"]:
+            self.assertNotIn(f"x{i}@corp.test" if i != "nobody" else "nobody@corp.test", json.dumps(self.journal()))
+        n = len(self.refusals())
+        self.make_edge()                                                # a restart does not reset it
+        self.assertIn("too many", self.invite("carol", login="fresh9", email="nobody@corp.test"))
+        self.assertEqual(len(self.refusals()), n + 1)
+        self.assertIn("dry run ready", self.invite("dave", login="d1", email="d1@example.test"), "another asker has their own")
+        self.adm.clock = lambda: time.time() + 25 * 3600                # a day later
+        self.assertIn("dry run ready", self.invite("carol", login="fresh9", email="nobody@corp.test"))
+
+    def test_only_refusals_that_tell_something_count(self):
+        """A typo (a bad address, a guest role) reveals nothing about the server and does not use up the day."""
+        self.env["EDGE_INVITE_REFUSED_MAX"] = "1"
+        self.make_edge()
+        for _ in range(3):
+            self.assertIn("one address", self.invite("carol", email="no-at-sign"))
+            self.assertIn("guest", self.invite("carol", role="guest"))
+        self.assertIn("dry run ready", self.invite("carol"))
+
+    def test_the_refusal_limit_defaults_to_ten(self):
+        self.taken(11)
+        outs = [self.invite("carol", login=f"fresh{i}", email=f"x{i}@corp.test") for i in range(11)]
+        self.assertEqual([("in use" in o) for o in outs], [True] * 10 + [False])
+        self.assertIn("too many", outs[-1])
+
     def test_status_lists_only_the_askers_own(self):
         self.invite("carol", login="c1", email="c1@example.test")
         self.press(post=self.cards()[-1], user=self.ann)

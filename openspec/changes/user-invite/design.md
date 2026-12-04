@@ -82,17 +82,19 @@ The press is refused without spending the card, as the owner-only presses of the
 The dry run reads the address (`GET /users/email/<address>`) and the login with the edge's own rights.
 A taken address or login, active or deactivated, refuses before any card.
 The asker gets one answer for both ("that address or login is already in use"): an asker who is not an admin must not be able to probe which addresses have accounts; the card-less refusal is in the journal with the precise reason for the admins.
+That answer still tells a taken address from a free one, so the refusals themselves are limited (D9): the dry run runs before the request post is written, a refusal leaves no post and no card, and each asker has `EDGE_INVITE_REFUSED_MAX` (10) such refusals in 24 hours, after which the answer is "too many invitation requests today" for a taken and a free address alike.
 Adding an existing person to channels is `channel-member-add`'s job; reactivating is an operator's.
 
 ### D9. Limits
 
-Three open cards per asker and ten accounts per day on the server, both counted from the journal so a restart does not reset them, both refusing before a card exists.
-The numbers are defaults of environment settings; Q10 asks the owners.
-The origin `*` refusal (D7) is the first flood control; the open-card cap bounds a single asker; the daily cap bounds a compromised asker.
+Three open cards per asker, ten accounts per day on the server and ten dry-run refusals per asker in 24 hours, all counted from the journal so a restart does not reset them, all refusing before a card exists.
+The numbers are defaults of environment settings (`EDGE_INVITE_OPEN_MAX`, `EDGE_INVITE_DAILY_MAX`, `EDGE_INVITE_REFUSED_MAX`); Q10 asks the owners.
+The refusals counted are the `refused` journal lines the dry run writes (marked `stage: dry-run`: a taken address or login, an unknown team, a private channel, an unreadable password rule); a malformed command or the guest role reveals nothing about the server and is not counted, and the refusal of the limit itself is not counted either, so it ends 24 hours after the last counted one.
+The origin `*` refusal (D7) is the first flood control; the open-card cap bounds a single asker; the refusal cap bounds probing by a listed asker; the daily cap bounds a compromised asker.
 
 ### D10. The address is personal data
 
-It must be on the card (a confirmer cannot approve what they cannot read) and in the request post's props (the executor reads the request from the post, as for every action) — both in the private log channel.
+It must be on the card (a confirmer cannot approve what they cannot read) and in the request post's props (the executor reads the request from the post, as for every action) — both in the private log channel; the post is written only after the dry run found the request possible, so a refused request leaves no post and the address does not accumulate there.
 Everywhere else it is masked (`b***@example.org`) with a 12-hex digest to match lines: the journal, the edge log, the answer to the asker, and error texts carried from the server, which may echo it.
 Q11 asks whether the address may stay in the request post after the account is made or should be rewritten to the masked form at `done`; until the owners answer, it stays (the executor reads the request from that post, and the post lives in the private log channel), while the copy before the execution keeps it masked.
 
@@ -167,6 +169,6 @@ Each line has `action`, `extra_info`, `create_at` (ms) and the record is paged b
 - Q5. Do the people who approve invitations equal the confirmers of every other action, or is a separate list wanted?
   Is "the asker does not approve themselves, except the edge owner" the right rule?
 - Q6. Who are the first askers (the logins for `user-invite=` in `EDGE_ADMIN_ORIGINS`), and who are the confirmers?
-- Q10. Are three open cards per asker and ten accounts per day right?
+- Q10. Are three open cards per asker, ten accounts per day and ten dry-run refusals per asker per day right?
 - Q11. May the address stay in the request post after the account exists, or should the edge rewrite it to the masked form at `done`?
 - Q12. Is the trigger name `user` free on the chat server, and who registers the command (the operator, with `aimost commands register`)?

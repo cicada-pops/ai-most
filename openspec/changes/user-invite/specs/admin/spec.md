@@ -67,7 +67,7 @@ Test: `tests/test_admin.py` (UserInvite.test_a_failed_team_step_leaves_no_reach)
 
 ### Requirement: A person who is already in the chat is not created again
 The dry run SHALL read the address and the login with the edge's own rights and refuse when either belongs to an account, active or deactivated, naming the way out: `channel-member-add` for a person already in the chat, an operator for a deactivated one.
-The answer to the asker SHALL be the same for a taken address and for a taken login ("that address or login is already in use"), so a request cannot be used to learn which addresses have accounts; the journal and the card keep the precise reason.
+The answer to the asker SHALL be the same for a taken address and for a taken login ("that address or login is already in use"), so a request cannot be used to learn which addresses have accounts; the journal keeps the precise reason.
 The login SHALL be one `NAME` login and not a reserved one; the address SHALL be one address as in "The address is personal data".
 
 #### Scenario: the address has an account
@@ -77,12 +77,19 @@ Test: `tests/test_admin.py` (UserInvite.test_existing_person_is_refused_the_same
 
 ### Requirement: Creating people is rate-limited
 `user-invite` SHALL refuse the request when its asker already has `EDGE_INVITE_OPEN_MAX` (default 3) cards not yet pressed or expired, or when `EDGE_INVITE_DAILY_MAX` (default 10) accounts have been created in the last 24 hours on this server, each time with a `refused` journal line naming the limit.
+`user-invite` SHALL also refuse the request, with the answer "too many invitation requests today" (the same for a taken and a free address) and a `refused` journal line naming the limit, when its asker already has `EDGE_INVITE_REFUSED_MAX` (default 10) `refused` journal lines of the dry run (`stage: dry-run`) in the last 24 hours.
+The dry run SHALL run before the request post is written: a request it refuses MUST leave no request post, so the address does not accumulate in the log channel, and no card.
 A refused request MUST NOT post a card, and the limits MUST be counted from the journal, so a restart does not reset them.
 
 #### Scenario: a fourth open card
 - **WHEN** alice has three unpressed cards and asks again
 - **THEN** refused: the limit of open requests; no fourth card
 Test: `tests/test_admin.py` (UserInvite.test_limits_are_counted_from_the_journal) — NEW
+
+#### Scenario: probing addresses
+- **WHEN** alice asks eleven times for addresses that already have accounts
+- **THEN** the first ten are answered "already in use" with no request post and no card, each with a `refused` journal line of the dry run; the eleventh and every later one, for a taken or a free address, is answered "too many invitation requests today"
+Test: `tests/test_admin.py` (UserInvite.test_a_refusal_of_the_dry_run_leaves_no_request_post_and_no_address, UserInvite.test_refusals_are_limited_per_asker, UserInvite.test_only_refusals_that_tell_something_count, UserInvite.test_the_refusal_limit_defaults_to_ten) — NEW
 
 ### Requirement: The address is personal data and is masked outside the card
 The address SHALL be checked as one address (one `@`, no whitespace, control or invisible characters, at most 254 characters, lower-cased) and SHALL appear in full only on the request card and the request post, which live in the private log channel.

@@ -26,7 +26,8 @@ as the ephemeral text of the press's answer, and is held in ``invite-held/`` for
 ``EDGE_INVITE_SWEEP_S`` 600) watches it: the person's own change — a ``completed`` line for ``/api/v4/users/{id}/password`` in
 ``GET /users/{id}/audits`` after the account was created — is ``changed``; none within ``EDGE_INVITE_TTL_H`` (24) burns the
 password (replaced by one nobody sees; ``burned``). The address is masked outside the card (``mask_address``); at most
-``EDGE_INVITE_OPEN_MAX`` (3) open cards per asker and ``EDGE_INVITE_DAILY_MAX`` (10) accounts a day, both from the journal.
+``EDGE_INVITE_OPEN_MAX`` (3) open cards per asker, ``EDGE_INVITE_DAILY_MAX`` (10) accounts a day and
+``EDGE_INVITE_REFUSED_MAX`` (10) dry-run refusals per asker a day, all from the journal.
 No rollback exists.
 
 Posts are deleted permanently: the copy goes into the journal before the first DELETE, attachments' files are not copied
@@ -54,6 +55,7 @@ from aimost.names import P
 TTL_S = 900
 ROLLBACK_TTL_S = 24 * 3600
 HELD = "held"
+DRY_STAGE = "dry-run"               # the mark of a journal line of a refusal made by the dry run (the limit of refusals counts them)
 INVITE_HELD = "invite-held"        # the one-time password of a person, for one claim by the one who pressed
 MAX_POSTS = 100
 MAX_PEOPLE = 500
@@ -1504,6 +1506,19 @@ class Admin:
             raise Refused(f"{origin} already has {open_} open invitation cards — the limit is {cap} (EDGE_INVITE_OPEN_MAX): "
                           "a confirmer presses or declines one, or it expires in 15 minutes")
 
+    def _check_refused(self, origin: str) -> None:
+        """What the asker learns from refusals: a request the dry run refuses ("already in use") tells a taken address
+        from a free one, so each asker has ``EDGE_INVITE_REFUSED_MAX`` of them in 24 hours (the ``refused`` lines of the
+        dry run in the journal). Past it the answer says only that the day's requests are used up."""
+        cap, since = self._env_int("EDGE_INVITE_REFUSED_MAX", 10), self.clock() * 1000 - 24 * 3600 * 1000
+        n = sum(1 for r in self._journal_records()
+                if r.get("action") == "user-invite" and r.get("result") == "refused" and r.get("origin") == origin
+                and r.get("stage") == DRY_STAGE and r.get("at", 0) >= since)
+        if n >= cap:
+            raise Refused("too many invitation requests today — try again tomorrow",
+                          detail=f"{origin}: {n} requests refused at the dry run in the last 24 hours — the limit is {cap} "
+                                 "(EDGE_INVITE_REFUSED_MAX)")
+
     def _check_daily(self) -> None:
         """Accounts made in the last 24 hours on this server: the ``started`` lines of ``user-invite``."""
         cap, since = self._env_int("EDGE_INVITE_DAILY_MAX", 10), self.clock() * 1000 - 24 * 3600 * 1000
@@ -1855,6 +1870,8 @@ class Admin:
         self.secret()
         self._begin()
         who = {}
+        plan = None
+        stage = {}
         try:
             action, target = validate(req, self.origins())
             if action == "user-invite":
@@ -1862,13 +1879,21 @@ class Admin:
                 who = {"address": mask_address(target["email"]), "digest": address_digest(target["email"])}
                 self._check_open(req["origin"])
                 self._check_daily()
+                self._check_refused(req["origin"])
+                # the dry run comes before any post: a request the server's state refuses leaves no post and no full address
+                # in the log channel, only a journal line — and that line counts against the asker (``_check_refused``)
+                stage = {"stage": DRY_STAGE}
+                plan = self.plan(action, target, req["origin"])
+                stage = {}
         except Refused as e:
             raw = (req.get("target") or {}).get("email") if isinstance(req.get("target"), dict) else None
             if req.get("action") == "user-invite" and isinstance(raw, str) and "@" in raw and not who:
                 who = {"address": mask_address(raw), "digest": address_digest(raw)}
                 self.addrs.add(raw)
             self.journal(action=req.get("action"), origin=req.get("origin"), requester=by, result="refused",
-                         why=e.detail or str(e), **who)
+                         why=e.detail or str(e), **({"shown": self._cl(str(e))} if stage else {}), **stage, **who)
+            if stage:
+                raise Refused(self._cl(str(e)), detail=e.detail)
             raise
         self.action = None
         post = self.api("POST", "/posts", {"channel_id": self.log_channel(), "props": {REQ: dict(req, via="command")},
@@ -1879,14 +1904,15 @@ class Admin:
                      bot=target.get("username"), **({"token": target["token"]} if action == "bot-prefix-claim" else {}),
                      **({"login": target["login"], **who} if action == "user-invite" else {}))
         try:
-            return pid, self._ask(post, False, self._uname(self.edge.me(), {}))
+            return pid, self._ask(post, False, self._uname(self.edge.me(), {}), plan)
         except Refused as e:
             self.journal(action=req.get("action"), target=pid, origin=req.get("origin"), result="refused",
                          why=e.detail or str(e), **({"shown": str(e), **who} if e.detail or who else {}))
             return pid, f"admin: refused — {self._cl(str(e))}"
 
-    def _ask(self, post: dict, rollback: bool, caller_name: str) -> str:
-        """The dry run and the confirmation post for a request post that already lies in the log channel."""
+    def _ask(self, post: dict, rollback: bool, caller_name: str, plan: Optional[dict] = None) -> str:
+        """The dry run and the confirmation post for a request post that already lies in the log channel; ``plan`` is
+        a dry run already made for the request (the command made it before posting)."""
         if rollback:
             res = (post.get("props") or {}).get(RESULT) or {}
             plan = self.rollback_plan(res)
@@ -1896,7 +1922,7 @@ class Admin:
             action, target = validate(req, self.origins())
             if action == "user-invite":
                 self.edge_formed(post)
-            plan = self.plan(action, target, req["origin"])
+            plan = plan or self.plan(action, target, req["origin"])
         fp = self.fp(action, target, plan["resolved"])
         ctx = {"kind": "admin", "post": post["id"], "rb": rollback, "fp": fp, "at": int(time.time()),
                "nonce": secrets.token_hex(8)}
