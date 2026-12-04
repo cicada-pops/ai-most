@@ -927,3 +927,98 @@ class UserInvite(IsolatedTest):
         every = json.dumps(journal) + "\n".join(lines)
         for secret in (pw, ipw, f"{iname}@example.test", f"{name}@example.test"):
             self.assertNotIn(secret, every)
+
+    def test_creation_on_a_real_server(self):
+        """The whole chain over the stand with no bridge process: `colleague` types the command, the edge forms the request
+        and the card, `owner` (the confirmer) presses as the chat server does and claims the one-time password, the
+        person signs in with it and is in the team and the channel; of two accounts the one that changed its password
+        stands and the unchanged one is burned after the term (the stand's edge runs with a term of 36 seconds)."""
+        col, owner = IT["AIMOST_IT_TOKEN_COLLEAGUE"], self.admin
+        agents = IT["AIMOST_IT_CHANNEL_AGENTS"]
+
+        def cmd(token, text):
+            return (self.call(token, "POST", "/commands/execute", {"channel_id": agents, "command": text})[1] or {}).get("text", "")
+
+        def log_posts():
+            posts = self.call(owner, "GET", f"/channels/{IT['AIMOST_IT_ADMIN_CHANNEL']}/posts?per_page=200")[1]["posts"]
+            return list(posts.values())
+
+        def wait(what, ok, timeout=25):
+            deadline, got = time.time() + timeout, None
+            while time.time() < deadline:
+                got = ok()
+                if got:
+                    return got
+                time.sleep(0.4)
+            raise AssertionError("never happened: " + what)
+
+        def ask(login):
+            out = cmd(col, f"/user invite {login} --email {login}@example.test --role member --channel agents")
+            m = re.search(r"request `([a-z0-9]{26})`", out)
+            self.assertTrue(m, out)
+            self.assertNotIn("@example.test", out, "the address is not echoed to the asker")
+            return m.group(1), out
+
+        def press(rid):
+            card = wait("the card of " + rid, lambda: next(
+                (p for p in log_posts() if (p.get("props") or {}).get(executor.CONFIRM, {}).get("post") == rid), None))
+            self.assertEqual(self.call(owner, "POST", f"/posts/{card['id']}/actions/adminyes", {})[0], 200)
+            return wait("the card of " + rid + " done", lambda: (
+                lambda m: m if "✅ done" in m else None)(self.call(owner, "GET", f"/posts/{card['id']}")[1]["message"]))
+
+        a, b = f"inva{self.sfx}", f"invb{self.sfx}"
+        rids, passwords = {}, {}
+        for login in (a, b):
+            rids[login], out = ask(login)
+            self.assertIn("15 minutes", out)
+            self.assertEqual(self.call(owner, "GET", f"/users/username/{login}")[0], 404, "nothing is created before the press")
+            req = next(p for p in log_posts() if p["id"] == rids[login])
+            self.assertEqual(req["user_id"], IT["AIMOST_IT_EDGE_BOT_ID"], "the request is the edge's own post")
+            self.assertIn("(asks `colleague`", req["message"], "the asker came from the callback")
+            self.assertNotIn(f"{login}@", req["message"], "the address is in the request's props only (admin spec), not its text")
+        # a person who is not named cannot ask; a colleague cannot claim; the confirmer is not blocked by the origins list
+        self.assertIn("not open to you", cmd(IT["AIMOST_IT_TOKEN_OUTSIDER"], f"/user invite x{self.sfx} --email x@example.test --role member"))
+        self.assertIn("guest accounts", cmd(col, f"/user invite g{self.sfx} --email g@example.test --role guest"))
+        self.assertIn("Usage:", cmd(col, f"/user invite g{self.sfx} --role member"))
+        for login in (a, b):
+            done = press(rids[login])
+            self.assertIn("the one-time password went to @owner only", done, "the card says who has it, not what it is")
+            self.assertIn("nothing is held", cmd(col, f"/user invite claim {rids[login]}"), "the asker cannot claim")
+            text = cmd(owner, f"/user invite claim {rids[login]}")
+            m = re.search(r"```\n([^`\n]+)\n```", text)
+            self.assertTrue(m, "the confirmer gets the password as the answer to the claim")
+            passwords[login] = m.group(1).strip()
+            self.assertIn("nothing is held", cmd(owner, f"/user invite claim {rids[login]}"), "once")
+            code, _, me = self.sign_in(login, passwords[login])
+            self.assertEqual(code, 200, "the delivered password signs in")
+            self.made.append(me["id"])
+            self.assertEqual(self.call(owner, "GET", f"/teams/{self.team}/members/{me['id']}")[0], 200, "in the team")
+            self.assertEqual(self.call(owner, "GET", f"/channels/{agents}/members/{me['id']}")[0], 200, "in the channel")
+            self.assertEqual(me["roles"], "system_user", "a member, no admin role")
+        status = cmd(col, "/user invite status")
+        self.assertIn("created", status)
+        self.assertIn(f"{a[0]}***@example.test", status, "the address is masked")
+        self.assertNotIn(f"{a}@example.test", status)
+        self.assertEqual(cmd(IT["AIMOST_IT_TOKEN_OUTSIDER"], "/user invite status").count("created"), 0, "only the asker's own")
+        # no password anywhere in the admin log channel
+        every = json.dumps(log_posts())
+        for pw in passwords.values():
+            self.assertNotIn(pw, every)
+        # the person of a changes the password; b does not: after the term b's old password is dead
+        _, tok, me = self.sign_in(a, passwords[a])
+        time.sleep(1.1)
+        new = passwords[a] + "A"
+        self.assertEqual(self.call(tok, "PUT", f"/users/{me['id']}/password",
+                                   {"current_password": passwords[a], "new_password": new})[0], 200)
+        burned = cmd(col, "/user invite status").count("password burned")    # a stand is reused: earlier runs leave lines
+        wait("the burn of the unchanged password", lambda: cmd(col, "/user invite status").count("password burned") > burned,
+             timeout=90)
+        self.assertEqual(self.sign_in(b, passwords[b])[0], 401, "an unchanged password stops working after the term")
+        self.assertEqual(self.sign_in(a, new)[0], 200, "a changed password stands")
+        status = cmd(col, "/user invite status")
+        self.assertIn("password changed", status)
+        self.assertEqual(self.call(owner, "GET", f"/users/username/{b}")[1]["username"], b, "the burned account stays")
+        notes = [p["message"] for p in log_posts() if "was not changed" in (p.get("message") or "")]
+        self.assertTrue(any(f"@{b}" in n for n in notes) and not any(f"@{a}" in n for n in notes), notes)
+        for pw in list(passwords.values()) + [new]:
+            self.assertNotIn(pw, json.dumps(log_posts()))

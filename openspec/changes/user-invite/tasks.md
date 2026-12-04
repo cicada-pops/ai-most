@@ -46,8 +46,8 @@ Verify: `AIMOST_IT=0 python3 -m unittest tests.test_commands tests.test_hooks -v
 
 ## 5. Over the disposable Mattermost, and the spec gates
 
-- [ ] `tests/test_admin_it.py` (UserInvite.test_creation_on_a_real_server with no bridge process, UserInvite.test_probe).
-- [ ] The lines in `docs/backlog.md` for the email way and the guest role; the glossary entry when the spec is applied.
-- [ ] Spec gates green after the delta is applied.
+- [x] `tests/test_admin_it.py` (UserInvite.test_creation_on_a_real_server with no bridge process, UserInvite.test_probe).
+- [x] The lines in `docs/backlog.md` for the email way and the guest role; the glossary entry when the spec is applied.
+- [x] Spec gates green after the delta is applied.
 
 Verify: `AIMOST_IT=1 python3 -m unittest tests.test_admin_it -v` and `AIMOST_IT=0 python3 -m unittest tests.test_glossary tests.test_openspec_shape tests.test_prose_lines -v` — the check must catch: a created account that cannot sign in, an unchanged password that still signs in after the term, and a requirement without its `Test:` line.

@@ -534,7 +534,7 @@ class UserInvite(test_admin.World):
         super().setUp()
         self.carol = self.c.user("carol")
         self.dave = self.c.user("dave")
-        self.env.update(EDGE_ADMIN_CONFIRMERS=self.ann, EDGE_ADMIN_ORIGINS="user-invite=carol|dave|ann")
+        self.env.update(EDGE_ADMIN_CONFIRMERS=self.ann, EDGE_ADMIN_ORIGINS="user-invite=carol|dave")  # ann confirms and is not an asker
         self.make_edge()
         self.eve = self.c.user("eve")
         self.c.channel(self.team, "lounge", "O", {self.carol})
@@ -664,6 +664,7 @@ class UserInvite(test_admin.World):
         self.assertIn("recorded", self.say(self.carol, "invite status"))
         self.assertNotIn("Nothing recorded", self.say(self.carol, "invite status"))
         self.assertIn("Nothing recorded", self.say(self.dave, "invite status"), "another person's request is not listed")
+        self.assertIn("not open to you", self.say(self.ann, self.cmd(login="other")), "the confirmer does not ask")
         r = self.press(user=self.ann)
         self.assertIn("created", self.say(self.carol, "invite status"))
         pw = next(b["password"] for m, p, b in self.c.writes if (m, p) == ("POST", "/users"))

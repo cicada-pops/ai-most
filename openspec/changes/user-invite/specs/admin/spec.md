@@ -5,7 +5,7 @@
 The [edge](../../../../../docs/glossary.md#edge) SHALL accept `user-invite` only from a request it formed itself from a slash command: the [origin](../../../../../docs/glossary.md#origin) is the user the callback carried, and the request post MUST be authored by the edge's own bot.
 A request that arrives through `aimost admin request`, from any other bot, from a session or from a file SHALL be refused with a `refused` [journal](../../../../../docs/glossary.md#journal) line and no card — so a turn started by a peer's post, which may only read, cannot create a person.
 The execution SHALL happen only on a press by a [confirmer](../../../../../docs/glossary.md#confirmer) on that card, within the window, once, under the fingerprint rules of every admin action; the fingerprint covers the address, the login, the role and the channels.
-The card SHALL show who asks, the login, the address, the role, the channels, that the account is created at once with a one-time password handed to the one who presses and that the person is asked in words to change it at the first sign-in (the server cannot force it), that **no rollback exists**, and who can press.
+The card SHALL show who asks, the login, the address, the role, the channels, that the account is created at once with a [one-time password](../../../../../docs/glossary.md#one-time-password) handed to the one who presses and that the person is asked in words to change it at the first sign-in (the server cannot force it), that **no rollback exists**, and who can press.
 A press by the origin itself SHALL be refused, without spending the card, unless the origin is the edge owner (`EDGE_OWNER`).
 
 #### Scenario: a request from a session is not a card

@@ -5,7 +5,7 @@
 Every flag SHALL be required except `--channel`; a flag given twice other than `--channel`, an unknown flag and a missing value SHALL be answered with the usage line and record nothing.
 A caller who is a bot SHALL be refused; a caller the origins list does not name SHALL be answered that inviting is not open to them.
 Without the admin plugin the command SHALL answer that inviting is not set up on this server.
-`/user invite status` SHALL list the caller's own requests (admin spec); `/user invite claim <request post id>` SHALL deliver the held one-time password to the confirmer who pressed, once (admin spec).
+`/user invite status` SHALL list the caller's own requests (admin spec); `/user invite claim <request post id>` SHALL deliver the held [one-time password](../../../../../docs/glossary.md#one-time-password) to the confirmer who pressed, once (admin spec).
 `/user help` and `/user invite help` SHALL list the subcommands the caller may use.
 
 #### Scenario: a colleague asks for a person

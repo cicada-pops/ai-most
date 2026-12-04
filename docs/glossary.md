@@ -36,6 +36,10 @@ Defined in: [`openspec/specs/commands/spec.md`](../openspec/specs/commands/spec.
 The edge's own record of requests it formed and actions it executed; `/bot add status` and refusal auditing read it, no session involved.
 Defined in: [`openspec/specs/admin/spec.md`](../openspec/specs/admin/spec.md).
 
+### one-time password
+The generated password of an account the edge made for an invited person: it is shown once, in an answer only the confirmer who pressed sees, is in no post, journal line or log, and is replaced by a random one nobody knows when the person does not change it within the term.
+Defined in: [`openspec/specs/admin/spec.md`](../openspec/specs/admin/spec.md).
+
 ### origin
 Whose request an admin action is, as the edge recorded it at formation — for command-formed requests it is the server-verified callback user, never a client-sent field.
 Defined in: [`openspec/specs/admin/spec.md`](../openspec/specs/admin/spec.md).

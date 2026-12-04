@@ -39,11 +39,15 @@ EDGE_OWNER=owner
 EDGE_ADMIN_SECRET=$admin_secret
 EDGE_ADMIN_CMD_TOKEN=$cmd_token
 EDGE_ADMIN_REQUESTER=$(env_get AIMOST_IT_ADMIN_BOT_ID)
-EDGE_ADMIN_ORIGINS="bot-create=*"                     # any person may order their own bot (/bot add, admin spec)
+EDGE_ADMIN_ORIGINS="bot-create=*;user-invite=colleague"   # any person may order their own bot (/bot add); only colleague invites a person (never *)
 EDGE_ADMIN_CONFIRMERS=$(env_get AIMOST_IT_USER_ID_OWNER)
 EDGE_ADMIN_LOG_CHANNEL=$(env_get AIMOST_IT_ADMIN_CHANNEL)
 EDGE_ADMIN_STATE=/edge-data/admin
 EDGE_ADMIN_HOLD_S=10
+EDGE_INVITE_TTL_H=0.01
+EDGE_INVITE_SWEEP_S=2
+EDGE_INVITE_OPEN_MAX=20     # a stand is reused: cards of a failed run stay open for 15 minutes
+EDGE_INVITE_DAILY_MAX=100
 EOT
 # it.env is read by every test run: rewrite it in place (it may be a symlink), edge lines replaced, nothing else changed
 python3 - "$here/it.env" "$bid" "$master" "$secret" "$slash" "${AIMOST_IT_EDGE_PORT:-8068}" <<'PY'

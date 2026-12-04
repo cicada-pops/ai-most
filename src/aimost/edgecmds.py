@@ -622,13 +622,13 @@ def user_invite(call: Call) -> str:
     if not login:
         return "The command did not carry your login — run it once more from your account."
     admin = executor.admin(edge)
-    if login not in admin.origins().get("user-invite", ()):
-        return "Inviting is not open to you — ask the chat admin to name you for it."
     if args[0] == "status":
         return admin.invite_status(login)
-    if args[0] == "claim":
+    if args[0] == "claim":          # the confirmer who pressed claims: no origin is needed, the executor checks who pressed
         out = admin.invite_claim(call.user_id, args[1] if len(args) == 2 else "")
         return ("Cannot claim — " + out[len("admin: refused — "):]) if out.startswith("admin: refused — ") else out
+    if login not in admin.origins().get("user-invite", ()):
+        return "Inviting is not open to you — ask the chat admin to name you for it."
     parsed = _invite_parse(args)
     if parsed is None:
         return USER_INVITE_USAGE
