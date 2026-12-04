@@ -15,6 +15,7 @@ verdict of a turn that ends is kept by the wake id for the dispatcher to take; t
 
 from __future__ import annotations
 
+import atexit
 import hmac
 import json
 import os
@@ -294,6 +295,7 @@ class _Server(ThreadingHTTPServer):
 
 
 _server: Optional[_Server] = None
+_registered = False
 _thread: Optional[threading.Thread] = None
 
 
@@ -323,8 +325,10 @@ _NEUTRAL = ("ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "AWS_BEARER_TOKEN
 SETTING_SOURCES = "project"   # not ``user``: the owner's ~/.claude/settings.json is not read by the courier's launch
 
 
-def settings_path() -> Path:
-    return paths.private_dir(paths.state_dir() / "wake") / "courier-settings.json"
+def settings_path(pid: Optional[int] = None) -> Path:
+    """The settings file of one dispatcher process (``dispatch serve`` and a one-shot ``dispatch once`` have each their own
+    port and key, so each its own file)."""
+    return paths.private_dir(paths.state_dir() / "wake") / f"courier-settings-{os.getpid() if pid is None else pid}.json"
 
 
 def _settings(port: int) -> dict:
@@ -355,10 +359,38 @@ def write_settings() -> Path:
     return f
 
 
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True   # exists, not ours
+    return True
+
+
+def _sweep_settings() -> None:
+    """Remove the files of processes that are gone (a crash leaves its file behind)."""
+    for f in settings_path(0).parent.glob("courier-settings-*.json*"):
+        m = re.match(r"courier-settings-(\d+)\.json", f.name)
+        if m and int(m.group(1)) != os.getpid() and not _pid_alive(int(m.group(1))):
+            try:
+                f.unlink()
+            except OSError:
+                pass
+
+
+def _remove_settings() -> None:
+    try:
+        settings_path().unlink()
+    except OSError:
+        pass
+
+
 def start() -> int:
     """Start the server thread when it is not alive (a dead one is started again on a new port and its settings file
     rewritten); returns the port."""
-    global _server, _thread, _key
+    global _server, _thread, _key, _registered
     with _lock:
         if alive() and _server is not None:
             return _server.server_address[1]
@@ -375,6 +407,10 @@ def start() -> int:
         _thread.start()
         port = _server.server_address[1]
     write_settings()
+    _sweep_settings()
+    if not _registered:
+        _registered = True
+        atexit.register(_remove_settings)
     return port
 
 

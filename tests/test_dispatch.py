@@ -91,7 +91,7 @@ if "-p" not in a:
 seen = {k: v for k, v in os.environ.items() if k.startswith(("ANTHROPIC_", "CLAUDE_CODE_OAUTH", "AIMOST_ROLE"))}
 open(d + "/env", "a").write(json.dumps(seen) + "\n")
 st = a[a.index("--settings") + 1] if "--settings" in a else ""
-if not st.endswith("courier-settings.json"):
+if not os.path.basename(st).startswith("courier-settings"):
     sys.exit(int(f("model_rc", "0")))
 mode = f("mode", "ok")
 if mode == "down":

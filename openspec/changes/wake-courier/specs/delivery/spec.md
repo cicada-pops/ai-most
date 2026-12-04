@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: The idle wake is sent through a local courier, not a model
-The dispatcher SHALL wake a live idle session by running `claude -p` against the courier, a [bridge](../../../../../docs/glossary.md#bridge)-side server that stands in for the model: it listens on the loopback interface only, in a thread of the dispatcher, on a random port written to a settings file of its own (mode 0600) with a dummy key, and answers one scripted turn — load the `SendMessage` tool when the tool list lacks it, send the message the dispatcher asked for to the named session, and end with `done`, or with `error: …` when the tool result's `success` is not true.
+The dispatcher SHALL wake a live idle session by running `claude -p` against the courier, a [bridge](../../../../../docs/glossary.md#bridge)-side server that stands in for the model: it listens on the loopback interface only, in a thread of the dispatcher, on a random port written to a settings file of its own (mode 0600, one per dispatcher process, so a second process never rewrites the file of the running one) with a dummy key, and answers one scripted turn — load the `SendMessage` tool when the tool list lacks it, send the message the dispatcher asked for to the named session, and end with `done`, or with `error: …` when the tool result's `success` is not true.
 The harness process itself executes the tool, so the message carries the harness's own sender authentication.
 The courier launch SHALL carry its own `--settings` only, with an environment that offers no real credential (no `ANTHROPIC_*` variable, no OAuth token, no cloud-provider switch), SHALL NOT read the owner's user settings (`--setting-sources project`), and its settings file SHALL blank every credential and provider switch of the harness, so that nothing in the owner's own settings can authenticate or redirect the call; no prompt of a wake SHALL reach any provider.
 `AIMOST_WAKE_COURIER=model` SHALL restore the model messenger for every idle wake; any other value, or none, is the courier.
@@ -26,6 +26,11 @@ Test: `tests/test_dispatch.py` (Courier.test_the_courier_launch_carries_no_crede
 - **WHEN** the owner's `settings.json` `env` carries a bearer token, a cloud-provider switch with a base URL, or a base URL, and a real `claude` is run at the courier with `AIMOST_LIVE_CLAUDE=1`
 - **THEN** the verdict is `target`, nothing reaches the provider and the courier saw no credential other than the dummy key
 Test: `tests/test_live_claude.py` (Live.test_the_owners_settings_cannot_authenticate_or_redirect_the_courier) — skipped unless `AIMOST_LIVE_CLAUDE=1`; the unit side is `tests/test_wakecourier.py` (Start.test_the_settings_blank_every_credential_and_switch_the_owners_settings_may_carry, Start.test_the_launch_does_not_read_the_owners_user_settings)
+
+#### Scenario: a second dispatcher process
+- **WHEN** a second process (`aimost dispatch once`) starts a courier on the same state directory while the service runs
+- **THEN** the service's settings file still carries the service's port and key, and the second process's file is gone when it exits
+Test: `tests/test_wakecourier.py` (Start.test_a_second_process_on_the_same_state_directory_leaves_the_services_settings_alone)
 
 #### Scenario: the live harness
 - **WHEN** a real `claude` is run at the courier with `AIMOST_LIVE_CLAUDE=1`, once at a real idle peer and once at a name nobody has

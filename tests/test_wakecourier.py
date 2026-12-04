@@ -421,6 +421,40 @@ class Start(IsolatedTest):
         self.assertEqual(argv[argv.index("--setting-sources") + 1], "project")
         self.assertNotIn("user", argv[argv.index("--setting-sources") + 1].split(","))
 
+    def _other_process(self):
+        """A second dispatcher process (``aimost dispatch once``) on the same state directory: (port, its settings file)."""
+        src = str(Path(wakecourier.__file__).resolve().parent.parent)
+        code = ("import sys; sys.path.insert(0, sys.argv[1]); from aimost import wakecourier; "
+                "print(wakecourier.start()); print(wakecourier.settings_path())")
+        out = subprocess.run([sys.executable, "-c", code, src], capture_output=True, text=True, env=dict(os.environ),
+                             check=True).stdout.split()
+        return int(out[0]), Path(out[1])
+
+    def test_a_second_process_on_the_same_state_directory_leaves_the_services_settings_alone(self):
+        port = wakecourier.start()
+        mine = wakecourier.settings_path()
+        other_port, other_file = self._other_process()
+        self.assertNotEqual(other_file, mine)
+        self.assertEqual(wakecourier.start(), port)
+        env = json.loads(mine.read_text())["env"]
+        self.assertEqual(env["ANTHROPIC_BASE_URL"], f"http://127.0.0.1:{port}")
+        self.assertEqual(env["ANTHROPIC_API_KEY"], wakecourier.key())
+        self.assertFalse(other_file.exists(), "a process that ended takes its file with it")
+
+    def test_the_file_of_a_process_that_is_gone_is_swept_and_a_live_ones_is_not(self):
+        d = wakecourier.settings_path().parent
+        d.mkdir(parents=True, exist_ok=True)
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        gone = d / f"courier-settings-{dead.pid}.json"
+        gone.write_text("{}")
+        live = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        self.addCleanup(live.kill)
+        alive = d / f"courier-settings-{live.pid}.json"
+        alive.write_text("{}")
+        wakecourier.start()
+        self.assertFalse(gone.exists())
+        self.assertTrue(alive.exists())
 
 
 def _local_addresses():
