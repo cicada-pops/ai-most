@@ -33,7 +33,7 @@ roles are left alone for the pass (never resumed blind) while ``cmd`` and other-
 A session is woken at most once per AIMOST_WAKE_MIN_S (120 s) and only for inbox lines that arrived since the last wake —
 except a closed session of a harness that reports its end, with unread events, that was last woken by a message (it ended
 meanwhile): it is resumed, a repeated resume at most every AIMOST_RESUME_RETRY_S (900 s); a fire-and-forget role is
-re-fired only per batch of new events. A session in CLI mode is never woken. A wake that failed to launch is retried on
+re-fired only per batch of new events. A session in CLI mode is woken only for an unread local peer message and only when it is live and idle (never launched). A wake that failed to launch is retried on
 the next pass; a launched wake is never retried by itself — the log says whether the inbox cursor moved within
 AIMOST_WAKE_VERIFY_S (300 s). The same kind failing AIMOST_WAKE_ALERT_N (5) times in a row per role is a defect, not bad
 luck: one ``ALERT`` log line and one DM to the owner per streak (re-alert at earliest every AIMOST_WAKE_ALERT_COOLDOWN_S,
@@ -691,6 +691,56 @@ def _hourly(p: Path) -> bool:
     return True
 
 
+def _peer_lines(box: inbox.Inbox) -> List[int]:
+    """Line numbers of the unread local peer events: kind ``message`` (or none), no ``via`` (put on this machine by
+    another session — a chat event carries the connection), not held."""
+    return [i for i, e in box._visible()
+            if e.get("kind", "message") == "message" and not e.get("via") and not e.get("held")]
+
+
+def _resolve_busy(agents: list, name: str, st: str, now: int) -> str:
+    """``busy`` becomes ``idle`` when the turn has ended or the transcript has been silent long enough."""
+    sid = str((live(agents, name) or [{}])[0].get("sessionId") or "")
+    tp = transcript_of(sid)
+    age = now - int(tp.stat().st_mtime) if tp else 0
+    if tp and turn_origin.turn_ended(str(tp)):
+        log(f"{name}: busy, but the turn has ended — waking by message")
+        return "idle"
+    if age >= _env_f("AIMOST_BUSY_QUIET_S", 120):
+        log(f"{name}: busy, but the transcript has been silent for {age} s — waking by message")
+        return "idle"
+    return st
+
+
+def _cli_peer_wake(box: inbox.Inbox, peers: List[int], agents: Optional[list], source: str = "") -> None:
+    """A `cli` session with unread local peer events: woken only when it is live and idle — never launched, resumed or
+    reported as an orphan (a hand-started session that is closed is normal)."""
+    name = box.name
+    w = _read(box.dir / f"{name}.woke")
+    prev, last = (int(w[0]) if w else 0), (int(w[1]) if len(w) > 1 else 0)
+    now = int(time.time())
+    if now - last < _env_f("AIMOST_WAKE_MIN_S", 120) or max(peers) <= prev:
+        return
+    if agents is None:
+        _skip(box, "silent")
+        return
+    st = status(agents, name)
+    if st == "none":
+        if _hourly(box.dir / f"{name}.cli-log"):
+            log(f"{name}: cli, {len(peers)} unread peer message(s), no live session — leaving it alone")
+        _skip(box, "cli-no-live", source=source)
+        return
+    if st == "waiting":
+        _skip(box, "waiting")
+        return
+    if st == "busy":
+        st = _resolve_busy(agents, name, st, now)
+    if st == "busy":
+        _skip(box, "busy")
+        return
+    _wake_idle(box, len(peers), name, prev, len(box._lines()), now, box.dir / f"{name}.woke")
+
+
 def _one(box: inbox.Inbox, n: int, agents: Optional[list], entry: dict) -> None:
     name = box.name
     silent = agents is None   # the Claude Code live-session query did not answer this pass
@@ -711,6 +761,10 @@ def _one(box: inbox.Inbox, n: int, agents: Optional[list], entry: dict) -> None:
                 log(f"{name}: live role or background session without a mode label — chat")
                 mode, mode_source = "chat", "label"
     if mode == "cli":
+        peers = _peer_lines(box)
+        if peers:
+            _cli_peer_wake(box, peers, None if silent else agents, mode_source)
+            return
         cl = box.dir / f"{name}.cli-log"
         try:
             fresh = time.time() - cl.stat().st_mtime < 3600
@@ -783,15 +837,7 @@ def _one(box: inbox.Inbox, n: int, agents: Optional[list], entry: dict) -> None:
     if registered and not own_list and st != "none":
         return   # a live session of another harness: the bridge has no nudge for it, its own hooks deliver
     if st == "busy":
-        sid = str((live(agents, name) or [{}])[0].get("sessionId") or "")
-        tp = transcript_of(sid)
-        age = now - int(tp.stat().st_mtime) if tp else 0
-        if tp and turn_origin.turn_ended(str(tp)):
-            st = "idle"
-            log(f"{name}: busy, but the turn has ended — waking by message")
-        elif age >= _env_f("AIMOST_BUSY_QUIET_S", 120):
-            st = "idle"
-            log(f"{name}: busy, but the transcript has been silent for {age} s — waking by message")
+        st = _resolve_busy(agents, name, st, now)
     if st == "busy":
         _skip(box, "busy")
         return

@@ -59,8 +59,8 @@ For a role in mode `cli` the `not woken` sentence names the mode's source and th
 | `event-written` | the inbox | The event is in the inbox at the recorded line number. |
 | `released` | the inbox, the dispatcher | Held events were handed to the session once the hours opened. |
 | `read` | the inbox | A session acknowledged the line range; the record names the reader (`hook`, `cli` or `service`). |
-| `wake-sent` | the dispatcher | A wake was made: the kind (`message`, `resume`, `launch`, `cmd`), the adapter and the result (`ok`, `failed`, `timeout`); never the command line. |
-| `wake-skipped` | the dispatcher | No wake was made, once per role and unread batch; the reason is `mode-cli` (with the mode's source), `busy`, `waiting`, `served`, `relaunch-off`, `relaunch-warn`, `nobody`, `adapter-error`, `silent` or `unknown-fields`. |
+| `wake-sent` | the dispatcher | A wake was made: the kind (`message`, `resume`, `launch`, `cmd`), the adapter and the result (`ok`, `failed`, `timeout`); never the command line. In `cli` mode the wake text counts only the local peer events, while the record's line range covers all unread lines. |
+| `wake-skipped` | the dispatcher | No wake was made, once per role and unread batch; the reason is `mode-cli` (with the mode's source; no local peer message is unread), `cli-no-live` (a `cli` session with a peer's message and no live session), `busy`, `waiting`, `served`, `relaunch-off`, `relaunch-warn`, `nobody`, `adapter-error`, `silent` or `unknown-fields`. |
 | `wake-verdict` | the dispatcher | The check after a wake: `read` or `not-read` with the seconds; a `not-read` of a message wake names `crossSessionInbound`. |
 | `peer-deferred` | a hook | A peer's post was kept out of the owner's turn; it waits for a turn of its own. |
 
