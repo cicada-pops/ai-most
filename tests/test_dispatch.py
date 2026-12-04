@@ -1134,7 +1134,7 @@ class OwnCommand(DispatchTest):
 class CliMode(DispatchTest):
     def test_cli_never_woken_logged_hourly(self):
         sid = self.session("hand")
-        inbox.Inbox("hand").put("task")
+        inbox.Inbox("hand").put("task", sender="owner1", via="conn")
         self.set_agents([{"name": "hand", "sessionId": sid, "status": "idle", "kind": "interactive"}])
         self.box.unread(ack=True)
         self.once()
@@ -1173,6 +1173,65 @@ class CliMode(DispatchTest):
         self.assertEqual(inbox.mode_of("idler")[0], "chat")
 
 
+class CliPeerWake(DispatchTest):
+    """delivery spec, "Session mode": in `cli` a local peer's message wakes an idle live session; nothing else does."""
+
+    def setUp(self):
+        super().setUp()
+        self.box.unread(ack=True)
+        self.sid = self.session("hand")
+        self.hand = inbox.Inbox("hand")
+        inbox.set_mode("hand", "cli")
+
+    def live(self, status="idle"):
+        self.set_agents([{"name": "hand", "sessionId": self.sid, "status": status, "kind": "interactive"}])
+
+    def test_a_peer_message_wakes_an_idle_cli_session_with_the_peer_count(self):
+        self.hand.put("from a peer", sender="peer-a")
+        self.hand.put("from chat", sender="owner1", via="conn")
+        self.hand.put("from another peer", sender="peer-b")
+        self.live()
+        self.once()
+        self.assertEqual(self.n("named 'hand'"), 1)
+        self.assertIn("hand: 2 new in inbox", self.calls())
+        self.once()
+        self.assertEqual(self.n("named 'hand'"), 1, "once per batch")
+
+    def test_chat_events_wake_nobody_in_cli(self):
+        self.hand.put("from chat", sender="owner1", via="conn")
+        self.hand.put("an answer", kind="answer")
+        self.live()
+        self.once()
+        self.assertEqual(self.calls(), "")
+        self.assertEqual(self.skips_of("mode-cli"), 1)
+
+    def test_a_closed_cli_session_is_left_alone(self):
+        self.hand.put("from a peer", sender="peer-a")
+        self.set_agents([])
+        self.once()
+        self.once()
+        self.assertEqual(self.calls(), "")
+        self.assertEqual(self.posted(), "")
+        self.assertEqual(self.dlog().count("hand: cli, 1 unread peer"), 1)
+        self.assertEqual(self.skips_of("cli-no-live"), 1)
+
+    def test_a_busy_cli_session_is_not_woken(self):
+        self.hand.put("from a peer", sender="peer-a")
+        self.live("busy")
+        self.once()
+        self.assertEqual(self.calls(), "")
+
+    def test_a_held_peer_event_does_not_count(self):
+        self.hand.put("held", sender="peer-a", held=True)
+        self.live()
+        with mock.patch.object(inbox.Inbox, "hours_open", return_value=False):
+            self.once()
+        self.assertEqual(self.calls(), "")
+
+    def skips_of(self, reason):
+        return len([r for r in trace.read_all() if r["code"] == "wake-skipped" and r["data"]["reason"] == reason])
+
+
 class Scope(DispatchTest):
     @unittest.skipUnless(shutil.which("systemd-run") and subprocess.run(
         ["systemctl", "--user", "show-environment"], capture_output=True).returncode == 0, "no user systemd")
@@ -1197,22 +1256,28 @@ class Trace(DispatchTest):
     def skips(self):
         return [(r["data"]["reason"], r.get("lines")) for r in self.recs("wake-skipped")]
 
+    def chat_batch(self):
+        """The steward's setUp event is a local peer message; a `cli` skip is about a chat event (via set)."""
+        f = self.box.dir / "steward.jsonl"
+        f.write_text("".join(json.dumps(dict(json.loads(x), via="conn")) + "\n" for x in f.read_text().splitlines()))
+
     def test_cli_role_is_skipped_once_per_batch(self):
         inbox.set_mode("steward", "cli")
+        self.chat_batch()
         for _ in range(3):
             self.once()
         (r,) = self.recs("wake-skipped")
         self.assertEqual((r["src"], r["role"], r["lines"], r["data"]["reason"]), ("dispatch", "steward", [1, 1], "mode-cli"))
         self.assertRegex(r["data"]["source"], r"^label since \d\d\.\d\d \d\d:\d\d$")
         self.assertEqual((self.recs("wake-sent"), self.calls()), ([], ""))
-        self.box.put("two")
+        self.box.put("two", sender="owner1", via="conn")
         self.once()
         self.once()
         self.assertEqual(self.skips(), [("mode-cli", [1, 1]), ("mode-cli", [1, 2])], "a new event is a new batch")
 
     def test_a_cli_role_by_default_names_the_default(self):
         self.wake_list()
-        inbox.Inbox("plain").put("x")
+        inbox.Inbox("plain").put("x", sender="owner1", via="conn")
         self.once()
         (r,) = [r for r in self.recs("wake-skipped") if r["role"] == "plain"]
         self.assertEqual((r["role"], r["data"]["reason"], r["data"]["source"]), ("plain", "mode-cli", "default"))
@@ -1230,10 +1295,11 @@ class Trace(DispatchTest):
 
     def test_a_read_inbox_forgets_the_batch(self):
         inbox.set_mode("steward", "cli")
+        self.chat_batch()
         self.once()
         self.box.unread(ack=True)
         self.once()
-        self.box.put("again")
+        self.box.put("again", sender="owner1", via="conn")
         self.once()
         self.assertEqual(self.skips(), [("mode-cli", [1, 1]), ("mode-cli", [2, 2])])
 
