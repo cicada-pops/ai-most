@@ -36,7 +36,7 @@ Verify: `AIMOST_IT=0 python3 -m unittest tests.test_trace_cli -v` — the check 
 
 - [x] Add the `decision log` entry to `docs/glossary.md` (defined in the delivery spec) and link it from the new delivery requirements.
 - [x] A section "Why was it not delivered or woken" in the README or `docs/` with the three commands the owner types and the reason codes table, one sentence per line.
-- [ ] After the first step merges, move the `delivery` and `status` deltas of groups 1–3 into canon with the archive step of the change flow.
+- [x] After the first step merges, move the `delivery` and `status` deltas of groups 1–3 into canon with the archive step of the change flow.
 
 Verify: `AIMOST_IT=0 python3 -m unittest tests.test_glossary tests.test_openspec_shape tests.test_prose_lines -v` — the check must catch: a glossary entry nothing links, a link to a missing entry, a requirement without a `Test:` line, a prose line that breaks mid-clause.
 

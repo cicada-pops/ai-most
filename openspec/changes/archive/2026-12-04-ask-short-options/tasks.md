@@ -17,6 +17,6 @@ Verify: `AIMOST_IT=0 python3 -m unittest tests.test_hooks tests.test_questions t
 
 ## 3. The spec gates
 
-- [ ] The delta applied to `openspec/specs/questions/spec.md` when the change is archived; no new glossary term.
+- [x] The delta applied to `openspec/specs/questions/spec.md` when the change is archived; no new glossary term.
 
 Verify: `AIMOST_IT=0 python3 -m unittest tests.test_glossary tests.test_openspec_shape tests.test_prose_lines -v` and the full suite `AIMOST_IT=0 python3 -m unittest discover -s tests -t tests` — the check must catch: a requirement without its `Test:` line, and a line that breaks mid-clause.
