@@ -886,6 +886,22 @@ class UserInvite(IsolatedTest):
         code, body, *_ = self.make(name=name)
         self.assertEqual((code, body["id"]), (400, "app.user.save.username_exists.app_error"))
 
+    def test_probe_a_change_through_users_me(self):
+        """What the person's audit record holds when the change is made through ``PUT /users/me/password`` (review of
+        #109, M6): the path as the client sent it, ``me``, not the id — the watch must recognise both forms."""
+        code, u, name, email, pw = self.make()
+        uid = u["id"]
+        _, tok, _ = self.sign_in(name, pw)
+        time.sleep(1.1)
+        code, body = self.call(tok, "PUT", "/users/me/password", {"current_password": pw, "new_password": pw + "A"})
+        self.note("the person changes the password through /users/me/password", code, body)
+        self.assertEqual(code, 200)
+        _, audits = self.call(self.edge, "GET", f"/users/{uid}/audits")
+        lines = sorted((a["action"].replace(uid, "<id>"), a["extra_info"]) for a in audits if "password" in a["action"])
+        self.note("the person's audit record, password lines", 200, lines)
+        self.assertEqual(lines, [("/api/v4/users/me/password", "attempted"), ("/api/v4/users/me/password", "completed")])
+        self.assertEqual(self.sign_in(name, pw + "A")[0], 200)
+
     def test_the_watch_on_a_real_server(self):
         """The sweep over the real server: a person who changed the password is recorded as `changed` and never burned;
         a person who did not is `burned` after the term (the clock is injected) and the old password stops signing in."""
@@ -894,7 +910,7 @@ class UserInvite(IsolatedTest):
                "EDGE_ADMIN_LOG_CHANNEL": IT["AIMOST_IT_ADMIN_CHANNEL"], "EDGE_OWNER": "owner"}
         e = edgemod.Edge(env=env, log=lines.append)
         who = {}
-        for tag in ("changes", "idle"):
+        for tag in ("changes", "viame", "idle"):
             adm = executor.Admin(e)
             name = f"w{tag[:2]}{self.sfx}"
             target = {"team": IT["AIMOST_IT_TEAM"], "login": name, "email": f"{name}@example.test", "role": "member",
@@ -912,8 +928,12 @@ class UserInvite(IsolatedTest):
         time.sleep(1.1)
         code, _ = self.call(tok, "PUT", f"/users/{uid}/password", {"current_password": pw, "new_password": pw + "A"})
         self.assertEqual(code, 200)
+        muid, mname, mpw = who["viame"]                          # the same through `me`: the audit line holds `me`
+        _, mtok, _ = self.sign_in(mname, mpw)
+        code, _ = self.call(mtok, "PUT", "/users/me/password", {"current_password": mpw, "new_password": mpw + "A"})
+        self.assertEqual(code, 200)
         out = executor.sweep(e)
-        self.assertEqual((out["changed"], out["burned"], out["errors"]), (1, 0, 0), lines)
+        self.assertEqual((out["changed"], out["burned"], out["errors"]), (2, 0, 0), lines)
         late = time.time() + 25 * 3600
         out = executor.sweep(e, clock=lambda: late)
         self.assertEqual((out["changed"], out["burned"], out["errors"]), (0, 1, 0), lines)
@@ -922,10 +942,11 @@ class UserInvite(IsolatedTest):
         self.assertEqual(self.sign_in(iname, ipw)[0], 401, "an unchanged password stops working after the term")
         self.assertEqual(self.call(self.edge, "GET", f"/users/{iuid}")[1]["username"], iname, "the account stays")
         journal = [json.loads(x) for x in (self.tmp / "state" / "journal.jsonl").read_text().splitlines()]
-        self.assertEqual([(j["result"], j["login"]) for j in journal if j.get("result") in ("changed", "burned")],
-                         [("changed", name), ("burned", iname)])
+        self.assertEqual(sorted((j["result"], j["login"]) for j in journal if j.get("result") in ("changed", "burned")),
+                         sorted([("changed", name), ("changed", mname), ("burned", iname)]))
+        self.assertEqual(self.sign_in(mname, mpw + "A")[0], 200, "a change through `me` stands as well")
         every = json.dumps(journal) + "\n".join(lines)
-        for secret in (pw, ipw, f"{iname}@example.test", f"{name}@example.test"):
+        for secret in (pw, mpw, ipw, f"{iname}@example.test", f"{name}@example.test", f"{mname}@example.test"):
             self.assertNotIn(secret, every)
 
     def test_creation_on_a_real_server(self):

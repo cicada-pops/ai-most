@@ -47,9 +47,12 @@ The server has no API to force a password change at the first sign-in (the opera
 It keeps the created account in its state as having a temporary password, and a sweep (`EDGE_INVITE_SWEEP_S`, default 600) looks for the person's own change.
 The sweep passes once when the edge starts (it removes the holds past their window too) and is never off: a value that is not a finite number from 1 to 86400 seconds, `0` included, is the default with a line in the edge log.
 The signal is the person's audit record, `GET /users/{id}/audits` read with the edge's own token: the person's own `/api/v4/users/{id}/password` line with `completed`, dated after the account's creation, means "changed" and the journal says `changed`; the edge's own `PUT /users/{id}/password` leaves no line there (the probe of 04.12, below).
+The line holds the path as the client sent it, so a change through `PUT /users/me/password` leaves `/api/v4/users/me/password` in the person's own record: both forms count (the probe of 04.12, below).
 The server hides `last_password_update` of another person from every admin token, so that field cannot be the signal.
 When `EDGE_INVITE_TTL_H` (24) passes without such a line, the edge sets a random password nobody sees (`PUT /users/{id}/password`) and records `burned`; the account stays, the person asks an operator, and a password that lives forever in someone's notes does not exist.
 A server error while reading the record leaves the account for the next pass, because burning an account whose state is unknown could lock out a person who did change it.
+The record is read once more right before the burn's `PUT`, and the burn is skipped (`changed`) when a `completed` line appeared; what stays open is the one request between that last read and the `PUT`, in which a change by the person is overwritten and the person asks an operator for a new start.
+A pass that fails for an account (a 403 or a 500 on its audit record that does not go away) is counted in the account's record; after `EDGE_INVITE_WATCH_FAILS` (6) passes in a row the edge posts one line in the log channel naming the account (the login and the masked address), the request and the last answer, once per account, and goes on not burning it; a pass that works resets the count.
 This is the edge's own housekeeping of a credential it issued, not a password reset feature: the path is open only for accounts this edge created and recorded (Q4 asks whether the burn is wanted).
 
 ### D5. The bot's rights: the closed path list is the only boundary
@@ -141,6 +144,7 @@ The stand was set to the chat host's settings in `tests/integration/compose.yaml
   `last_password_update` is absent from `GET /users/{id}` for the admin and the edge, from `POST /users/ids` and from the list calls: the server shows it only to the person.
   `update_at` moves on a change but also on other things (a second sign-in moved it), so it is not a signal.
   `GET /users/{id}/audits` as an admin lists the person's own actions, and a change by the person leaves `attempted` and `completed` lines for `/api/v4/users/{id}/password` there.
+  A change through `PUT /users/me/password` leaves the same two lines with the path `/api/v4/users/me/password`, in the person's own record.
 - What the edge's replacement does.
   `PUT /users/{id}/password` by the admin takes no current password, ends all the person's sessions, kills the old password and leaves no line in the person's audit record (the line is the admin's own).
 

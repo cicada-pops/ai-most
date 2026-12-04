@@ -83,6 +83,9 @@ class Chat:
             if re.fullmatch(rx, f"{method} {p}"):
                 self.fail_with.remove((rx, code, eid, msg))
                 raise err(path, code, eid, msg)
+        for rx, code in getattr(self, "fail_always", []):          # a refusal that does not pass (a 403 on a path)
+            if re.fullmatch(rx, f"{method} {p}"):
+                raise err(path, code)
         if method == "GET" and p == "/users/me":
             return self.users[self.me]
         if method == "GET" and m(rf"/users/{I}"):
@@ -377,16 +380,17 @@ class Chat:
     def alive(self, token):
         return token in self.sessions
 
-    def change_password(self, token, old, new):
+    def change_password(self, token, old, new, via="id"):
         """The person changes their own password: the other sessions end, this one stays, the person's audit
-        record gets the two lines the server writes."""
+        record gets the two lines the server writes. The line holds the path as the client sent it (probed on
+        Mattermost 12.1.0): ``via="id"`` is ``PUT /users/{id}/password``, ``via="me"`` is ``PUT /users/me/password``."""
         uid = self.sessions[token]
         if self.passwords.get(uid) != old:
             raise err("/users/password", 400, "api.user.update_password.incorrect.app_error")
         self.set_password(uid, new)
         self.sessions = {t: u for t, u in self.sessions.items() if u != uid or t == token}
         self.audits.setdefault(uid, []).extend(
-            {"action": f"/api/v4/users/{uid}/password", "extra_info": x, "user_id": uid,
+            {"action": f"/api/v4/users/{uid if via == 'id' else 'me'}/password", "extra_info": x, "user_id": uid,
              "create_at": int(time.time() * 1000)} for x in ("completed", "attempted"))
 
     def token(self, uid):

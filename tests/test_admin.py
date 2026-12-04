@@ -2060,6 +2060,90 @@ class UserInvite(World):
         self.assertEqual([w for w in self.c.writes if w[0] == "PUT" and w[1].endswith("/password")], [])
         self.assertEqual([j["result"] for j in self.journal()].count("changed"), 1)
 
+    def test_a_change_through_users_me_is_recorded(self):
+        """Review of #109 (M6): a client that changes the password through ``PUT /users/me/password`` leaves ``me`` in
+        the audit line instead of the id (probed on Mattermost 12.1.0); the watch recognises both forms."""
+        _, pw, uid = self.pressed()
+        tok = self.c.sign_in("newbie", pw)
+        self.c.change_password(tok, pw, "my-own-new-pass-1", via="me")
+        self.assertEqual([a["action"] for a in self.c.audits[uid]], ["/api/v4/users/me/password"] * 2)
+        out = self.sweep(time.time() + 60)
+        self.assertEqual((out["changed"], out["burned"]), (1, 0))
+        self.assertEqual(self.journal()[-1]["result"], "changed")
+        self.sweep(time.time() + 48 * 3600)
+        self.assertTrue(self.c.sign_in("newbie", "my-own-new-pass-1"), "the person's own password stands")
+
+    def test_a_line_about_another_account_is_not_a_change(self):
+        _, pw, uid = self.pressed()
+        for other in (f"/api/v4/users/{'b' * 26}/password", "/api/v4/users/me/passwords", "/api/v4/users/mex/password"):
+            self.c.audits.setdefault(uid, []).append({"action": other, "extra_info": "completed", "user_id": uid,
+                                                      "create_at": int(time.time() * 1000) + 1000})
+        self.assertEqual(self.sweep(time.time() + 60)["changed"], 0)
+
+    def test_a_change_between_the_read_and_the_burn_is_not_overwritten(self):
+        """Review of #109 (M5): the person changed the password after the audit read of the pass and before the
+        burn's ``PUT``, and the new password was overwritten. The record is read again right before the ``PUT``."""
+        _, pw, uid = self.pressed()
+        line = {"action": f"/api/v4/users/{uid}/password", "extra_info": "completed", "user_id": uid,
+                "create_at": int(time.time() * 1000) + 5000}
+        reads = []
+
+        class Audits(dict):
+            def get(self, key, default=None):
+                reads.append(key)
+                return [] if len(reads) == 1 else [line]            # the person changes it right after the first read
+        self.c.audits = Audits()
+        out = self.sweep(time.time() + 25 * 3600)
+        self.assertEqual(len(reads), 2, "read again right before the PUT")
+        self.assertEqual((out["burned"], out["changed"], out["errors"]), (0, 1, 0))
+        self.assertEqual([w for w in self.c.writes if w[0] == "PUT" and w[1].endswith("/password")], [], "nothing overwritten")
+        self.assertEqual(self.invited(uid)["status"], "changed")
+        self.assertEqual([j["result"] for j in self.journal() if j["result"] in ("changed", "burned")], ["changed"])
+        self.assertFalse([p for p in self.c.posts.values() if "burned" in p["message"]])
+
+    def test_a_watch_that_keeps_failing_tells_the_owner_once(self):
+        """Review of #109 (M7): a permanent 403 or 500 on the audit read was only an edge log line; after
+        ``EDGE_INVITE_WATCH_FAILS`` (6) passes in a row the log channel gets one line naming the account."""
+        _, pw, uid = self.pressed()
+        late = time.time() + 25 * 3600
+        self.c.fail_always = [(rf"GET /users/{uid}/audits", 403)]
+        told = lambda: [p["message"] for p in self.c.posts.values() if "is not being watched" in p["message"]]  # noqa: E731
+        for i in range(5):
+            self.assertEqual(self.sweep(late)["errors"], 1)
+            self.assertEqual(told(), [], f"pass {i + 1}")
+        self.sweep(late)
+        self.assertEqual(len(told()), 1, "the sixth pass tells")
+        self.assertIn("@newbie", told()[0])
+        self.assertIn("403", told()[0])
+        self.assertIn("n***@example.test", told()[0], "the address, masked")
+        self.assertNotIn("newbie@example.test", told()[0].lower())
+        for _ in range(3):
+            self.sweep(late)
+        self.assertEqual(len(told()), 1, "once per account")
+        self.assertEqual([w for w in self.c.writes if w[0] == "PUT" and w[1].endswith("/password")], [], "still not burned")
+        self.assertTrue(self.c.sign_in("newbie", pw))
+        self.assertEqual(self.invited(uid).get("fails"), 9)
+        self.make_edge()                                            # the count is in the record: a restart keeps it
+        self.assertEqual(self.sweep(late)["errors"], 1)
+        self.assertEqual(self.invited(uid).get("fails"), 10)
+        self.c.fail_always = []                                     # the chat answers again: burned, the count is reset
+        self.assertEqual(self.sweep(late)["burned"], 1)
+
+    def test_the_failure_count_is_for_consecutive_passes_and_the_threshold_is_a_setting(self):
+        self.env["EDGE_INVITE_WATCH_FAILS"] = "2"
+        self.make_edge()
+        _, pw, uid = self.pressed()
+        self.c.fail_always = [(rf"GET /users/{uid}/audits", 500)]
+        self.sweep()
+        self.c.fail_always = []
+        self.sweep()                                                # a pass that works resets the count
+        self.assertEqual(self.invited(uid).get("fails"), 0)
+        self.c.fail_always = [(rf"GET /users/{uid}/audits", 500)]
+        self.sweep()
+        self.assertFalse([p for p in self.c.posts.values() if "is not being watched" in p["message"]])
+        self.sweep()
+        self.assertEqual(len([p for p in self.c.posts.values() if "is not being watched" in p["message"]]), 1)
+
     def test_a_failed_attempt_is_not_a_change(self):
         _, pw, uid = self.pressed()
         self.c.audits[uid] = [{"action": f"/api/v4/users/{uid}/password", "extra_info": "attempted", "user_id": uid,

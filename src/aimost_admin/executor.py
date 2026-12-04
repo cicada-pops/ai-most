@@ -937,10 +937,13 @@ class Admin:
     def _mark(self, uid: str, status: str) -> None:
         """The record's final status (``changed``, ``burned``, ``replaced``, ``gone``): the edge sets no more passwords
         for the account and the sweep skips it. A record that cannot be written is the next sweep's again."""
+        self._patch_record(uid, {"status": status, "status_at": self.clock()})
+
+    def _patch_record(self, uid: str, fields: dict) -> None:
         rec = self._record(uid)
         if not rec:
             return
-        rec["status"], rec["status_at"] = status, self.clock()
+        rec.update(fields)
         tmp = self._record_file(uid) + ".tmp"
         fd = os.open(tmp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -1657,14 +1660,16 @@ class Admin:
         return "Your invitations:\n" + "\n".join(out)
 
     def _changed(self, uid: str, rec: dict) -> bool:
-        """Did the person change the password? The person's own ``/api/v4/users/{id}/password`` line with ``completed``
-        after the account was made: the server hides ``last_password_update`` from an admin, and the edge's own
-        replacement leaves no line in the person's record (probed on Mattermost 12.1.0)."""
+        """Did the person change the password? The person's own ``/api/v4/users/{id}/password`` (or
+        ``/api/v4/users/me/password``) line with ``completed`` after the account was made: the server hides
+        ``last_password_update`` from an admin, and the edge's own replacement leaves no line in the person's record
+        (probed on Mattermost 12.1.0)."""
         since = rec.get("created_at") if type(rec.get("created_at")) is int else int(float(rec.get("at") or 0) * 1000) - 5000
-        want = f"/api/v4/users/{uid}/password"
+        # the line holds the path as the client sent it: the id, or ``me`` (probed on Mattermost 12.1.0)
+        want = (f"/api/v4/users/{uid}/password", "/api/v4/users/me/password")
         for page in range(20):
             lines = self.api("GET", f"/users/{uid}/audits?page={page}&per_page=200") or []
-            if any(isinstance(x, dict) and x.get("action") == want and x.get("extra_info") == "completed"
+            if any(isinstance(x, dict) and x.get("action") in want and x.get("extra_info") == "completed"
                    and (x.get("create_at") or 0) > since for x in lines):
                 return True
             if len(lines) < 200:
@@ -1689,7 +1694,7 @@ class Admin:
         for name in names:
             if not re.fullmatch(r"[a-z0-9]{26}\.json", name):
                 continue
-            uid = name[:-5]
+            uid, rec = name[:-5], None
             try:
                 rec = self._record(uid)
                 if not rec or rec.get("status"):
@@ -1706,20 +1711,46 @@ class Admin:
                     self._log(f"admin: user-invite sweep: @{rec.get('login')} is gone from the server — no longer watched")
                     continue
                 if changed:
-                    self._mark(uid, "changed")
-                    self.journal(action="user-invite", target=rec.get("request"), result="changed", **who)
+                    self._changed_now(uid, rec, who)
                     out["changed"] += 1
                 elif self.clock() - float(rec.get("at") or 0) >= ttl:
-                    self._burn(uid, rec, who, ttl)
-                    out["burned"] += 1
+                    out["burned" if self._burn(uid, rec, who, ttl) else "changed"] += 1
+                if rec.get("fails"):
+                    self._patch_record(uid, {"fails": 0})
             except Exception as e:
                 out["errors"] += 1
                 self._log(f"admin: user-invite sweep: {uid}: {type(e).__name__}")
+                self._watch_failed(uid, rec, e)
             finally:
                 self.action = None
         return out
 
-    def _burn(self, uid: str, rec: dict, who: dict, ttl: float) -> None:
+    def _changed_now(self, uid: str, rec: dict, who: dict) -> None:
+        self._mark(uid, "changed")
+        self.journal(action="user-invite", target=rec.get("request"), result="changed", **who)
+
+    def _watch_failed(self, uid: str, rec: Optional[dict], e: Exception) -> None:
+        """A pass that failed for an account is counted in its record; after ``EDGE_INVITE_WATCH_FAILS`` (6) in a row
+        the owner is told once, in the log channel, that the account is not being watched (a 403 or a 500 that does not
+        pass looks like nothing else). The account is still not burned: its state is unknown."""
+        try:
+            if not rec or rec.get("status"):
+                return
+            code_ = e.code if isinstance(e, urllib.error.HTTPError) else type(e).__name__
+            n = int(rec.get("fails") or 0) + 1
+            fields = {"fails": n, "fail_code": str(code_)}
+            if n >= max(1, self._env_int("EDGE_INVITE_WATCH_FAILS", 6)) and not rec.get("fail_told"):
+                fields["fail_told"] = True
+                self.log_post(f"admin: user-invite — the watch of @{rec.get('login')} ({rec.get('address') or 'address not kept'}, "
+                              f"request `{rec.get('request')}`) failed {n} passes in a row (the last answer: {code_}): "
+                              "its one-time password is not being watched or burned until the chat answers — an operator looks")
+            self._patch_record(uid, fields)
+        except Exception as x:
+            self._log(f"admin: user-invite sweep: {uid}: the failure could not be recorded ({type(x).__name__})")
+
+    def _burn(self, uid: str, rec: dict, who: dict, ttl: float) -> bool:
+        """Replace the password nobody changed → True; False when the person changed it after all: the audit record is
+        read again right before the ``PUT``, so only the one request between that read and the ``PUT`` is left open."""
         try:
             rule = (self.api("GET", "/config") or {}).get("PasswordSettings")
         except Exception:
@@ -1728,6 +1759,9 @@ class Admin:
             rule = rec.get("rule") if isinstance(rec.get("rule"), dict) else {"MinimumLength": 64}
         pw = make_password(rule)
         self.secrets.add(pw)
+        if self._changed(uid, rec):
+            self._changed_now(uid, rec, who)
+            return False
         self.api("PUT", f"/users/{uid}/password", {"new_password": pw})
         self._mark(uid, "burned")
         self.journal(action="user-invite", target=rec.get("request"), result="burned", **who)
@@ -1739,6 +1773,7 @@ class Admin:
         self.log_post(f"admin: user-invite — the one-time password of @{rec.get('login')} was not changed in "
                       f"{ttl / 3600:g} h and is burned — replaced by one nobody has; the account stays, an operator gives the "
                       f"person a new start (request `{rec.get('request')}`)")
+        return True
 
     def execute_rollback(self, plan):
         of, d = plan["of"], plan["data"]

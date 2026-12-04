@@ -30,9 +30,11 @@ The password MUST NOT appear in any post, journal line, edge log, error text or 
 The approver tells the person the password outside the chat and asks them to change it at the first sign-in, because the server has no way to force a change; the card and the answer to the press say both.
 The generated password SHALL be at least 12 characters and satisfy `PasswordSettings`, whose minimum length the chat host sets to 8 with no other rule.
 After `done` the edge SHALL keep the account in its state as having a temporary password (the login, the user id, the time) and SHALL watch it.
-The person's own change is the line `/api/v4/users/{id}/password` with `completed` in the account's audit record (`GET /users/{id}/audits`, read with the edge's own token) dated after the account's creation: when it is found, the journal gets `changed`.
+The person's own change is the line `/api/v4/users/{id}/password` (or `/api/v4/users/me/password`, the path as the client sent it) with `completed` in the account's audit record (`GET /users/{id}/audits`, read with the edge's own token) dated after the account's creation: when it is found, the journal gets `changed`.
 When `EDGE_INVITE_TTL_H` (default 24) passes without such a line, the edge SHALL replace the password with a random one nobody sees (`PUT /users/{id}/password`), record `burned`, and post one line in the log channel — the account stays, and an operator gives the person a new start.
 A server error while reading the record SHALL leave the account for the next pass: an account whose state is unknown is never burned.
+The audit record SHALL be read again right before the burn's `PUT`, and a `completed` line found then SHALL record `changed` and skip the burn.
+After `EDGE_INVITE_WATCH_FAILS` (default 6) passes in a row that failed for one account the edge SHALL post one line in the log channel naming the account (the login and the masked address) and the last answer, once per account, and SHALL still not burn it.
 The watch SHALL pass once when the edge starts, which also removes every hold past `EDGE_INVITE_HOLD_S`, and then every `EDGE_INVITE_SWEEP_S` seconds (default 600; a value that is not a finite number from 1 to 86400, `0` included, is the default with a line in the edge log, so the watch is never off); a pass or a pause that fails SHALL be a log line and SHALL NOT end the watch.
 
 #### Scenario: the approver takes the password once
@@ -49,6 +51,16 @@ Test: `tests/test_admin.py` (UserInvite.test_claim_is_for_the_approver_only) —
 - **WHEN** 24 hours pass and the account's audit record holds no `completed` line of the person's own password change after the account's creation
 - **THEN** the temporary password is replaced by a random one, the journal says `burned`, the log channel has one line; the account is still there
 Test: `tests/test_admin.py` (UserInvite.test_unchanged_password_is_burned, UserInvite.test_changed_password_is_recorded, UserInvite.test_a_server_error_never_burns_and_never_crashes) — NEW
+
+#### Scenario: the person changes the password through `me`
+- **WHEN** the person changes the password through `PUT /users/me/password`, or right after the pass's first read and before the burn
+- **THEN** the journal says `changed` and nothing is overwritten
+Test: `tests/test_admin.py` (UserInvite.test_a_change_through_users_me_is_recorded, UserInvite.test_a_line_about_another_account_is_not_a_change, UserInvite.test_a_change_between_the_read_and_the_burn_is_not_overwritten), `tests/test_admin_it.py` (UserInvite.test_probe_a_change_through_users_me, UserInvite.test_the_watch_on_a_real_server) — NEW
+
+#### Scenario: the watch cannot read an account
+- **WHEN** the audit read of one account answers 403 on six passes in a row
+- **THEN** one line in the log channel names the account and the answer; nothing is burned; later passes post nothing more
+Test: `tests/test_admin.py` (UserInvite.test_a_watch_that_keeps_failing_tells_the_owner_once, UserInvite.test_the_failure_count_is_for_consecutive_passes_and_the_threshold_is_a_setting) — NEW
 
 #### Scenario: the sweep is switched off or set to nonsense
 - **WHEN** `EDGE_INVITE_SWEEP_S` is `0`, `inf`, `nan` or text, and a hold is past its window
