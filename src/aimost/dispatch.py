@@ -697,7 +697,8 @@ def _one(box: inbox.Inbox, n: int, agents: Optional[list], entry: dict) -> None:
     agents = agents or []
     # A live role (agentSetting in the transcript) or background session without a label is "chat": its hook labels
     # it on the first event, but an idle one never runs the hook until woken.
-    if _mode(name) == "cli" and not (box.dir / f"{name}.mode").exists():
+    mode, mode_source = inbox.mode_of(name)   # once per pass: each call reads the registry
+    if mode == "cli" and not (box.dir / f"{name}.mode").exists():
         lv = live(agents, name)
         if lv:
             tp = transcript_of(str(lv[0].get("sessionId") or ""))
@@ -708,7 +709,8 @@ def _one(box: inbox.Inbox, n: int, agents: Optional[list], entry: dict) -> None:
             if lv[0].get("kind") == "background" or role_session:
                 inbox.set_mode(name, "chat", if_unset=True)
                 log(f"{name}: live role or background session without a mode label — chat")
-    if _mode(name) == "cli":
+                mode, mode_source = "chat", "label"
+    if mode == "cli":
         cl = box.dir / f"{name}.cli-log"
         try:
             fresh = time.time() - cl.stat().st_mtime < 3600
@@ -717,7 +719,7 @@ def _one(box: inbox.Inbox, n: int, agents: Optional[list], entry: dict) -> None:
         if not fresh:
             log(f"{name}: cli, {n} in the inbox — not waking")
             cl.touch()
-        _skip(box, "mode-cli", source=inbox.mode_of(name, read_only=True)[1])
+        _skip(box, "mode-cli", source=mode_source)
         return
     total = len(box._lines())
     w = _read(box.dir / f"{name}.woke")

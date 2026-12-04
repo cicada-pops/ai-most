@@ -1217,6 +1217,17 @@ class Trace(DispatchTest):
         (r,) = [r for r in self.recs("wake-skipped") if r["role"] == "plain"]
         self.assertEqual((r["role"], r["data"]["reason"], r["data"]["source"]), ("plain", "mode-cli", "default"))
 
+    def test_the_registry_is_read_a_bounded_number_of_times_per_pass(self):
+        from aimost import wake_registry
+        self.wake_list()
+        inbox.Inbox("plain").put("x")
+        real = wake_registry.load
+        n = []
+        with mock.patch.object(wake_registry, "load", lambda *a, **k: (n.append(1), real(*a, **k))[1]):
+            self.once()
+        self.assertLessEqual(len(n), 3, "the pass, and the mode of each role once (it was 3 + 1 per role)")
+        self.assertEqual(len(n), 1 + len({"steward", "plain"}))
+
     def test_a_read_inbox_forgets_the_batch(self):
         inbox.set_mode("steward", "cli")
         self.once()
