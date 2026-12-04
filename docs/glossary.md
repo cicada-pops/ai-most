@@ -24,6 +24,10 @@ Defined in: [`openspec/specs/commands/spec.md`](../openspec/specs/commands/spec.
 The person whose button press executes an admin request inside the window; the set of confirmers is server-side configuration, not a claim in the request.
 Defined in: [`openspec/specs/admin/spec.md`](../openspec/specs/admin/spec.md).
 
+### decision log
+The bridge's own structured record of what it decided about each chat post — routed or not and why, the inbox event written, the wake sent or skipped and why, the read — one JSON line per decision, bounded in size, redacted, and read by `aimost trace` and `aimost web`.
+Defined in: [`openspec/specs/delivery/spec.md`](../openspec/specs/delivery/spec.md).
+
 ### edge
 The ai-most HTTP endpoint that runs next to the Mattermost server (a container in its compose); it is the only thing the chat server can call — buttons, dialogs and slash commands arrive here, signed.
 Defined in: [`openspec/specs/edge/spec.md`](../openspec/specs/edge/spec.md).
