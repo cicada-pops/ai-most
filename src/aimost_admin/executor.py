@@ -18,6 +18,10 @@ The edge can form a request itself: ``command_request`` takes the caller from a 
 origin = the person the server vouched for, never a client-sent field); the confirmation flow is shared, and a
 command-formed ``bot-create`` announces itself to the owner by DM instead of the held-token claim.
 
+``user-invite`` makes a person (team member): only from a request the edge formed itself (its own post, the mark of a
+command), approved by a confirmer who is not the asker (the edge owner may approve their own). The account is made with a
+generated one-time password; the password is never in a post, the journal or the log. No rollback exists.
+
 Posts are deleted permanently: the copy goes into the journal before the first DELETE, attachments' files are not copied
 (said in the post), there is no rollback. Everything else rolls back for 24 h, once; never into a private channel.
 """
@@ -30,6 +34,7 @@ import json
 import os
 import re
 import secrets
+import string
 import time
 import unicodedata
 import urllib.error
@@ -51,13 +56,21 @@ SYSTEM_TYPES = ("system_join_channel", "system_leave_channel", "system_add_to_ch
                 "system_join_team", "system_leave_team", "system_add_to_team", "system_remove_from_team",
                 "system_header_change", "system_displayname_change", "system_purpose_change")
 ACTIONS = ("posts-delete", "system-messages-delete", "sidebar-category", "channel-member-add", "channel-member-remove",
-           "bot-create", "bot-enable", "bot-delete", "bot-rename", "bot-prefix-rename", "bot-prefix-claim")
+           "bot-create", "bot-enable", "bot-delete", "bot-rename", "bot-prefix-rename", "bot-prefix-claim", "user-invite")
 # a bot prefix is claimed by the same people who may order a bot — the gate of bot-create serves both
 BOT_PREFIX = re.compile(r"[a-z0-9][a-z0-9._-]{0,31}")
 RESERVED_PREFIXES = ("help", "status")   # words of the command itself, never tokens
 IRREVERSIBLE = ("posts-delete", "system-messages-delete")
 # the server's own words for a login that no bot may take, and its rule for a dot (the address is built from the login)
 RESERVED_LOGINS = ("all", "channel", "matterbot", "system")
+# `user-invite`: the account's rules and the words of its refusals (the server's own rules, probed on Mattermost 12.1.0)
+MAX_INVITE_CHANNELS = 10
+PASSWORD_MAX = 72                       # the server refuses a longer password; ``GET /config`` does not say so
+INVITE_ONLY = "a person is invited from `/user invite` in the chat"
+GUEST_REFUSED = ("guest accounts need a licensed server edition and are not offered on this server — "
+                 "`--role member`")
+IN_USE = ("that address or login is already in use — `channel-member-add` adds a person who is already in the chat; "
+          "a deactivated person is an operator's")
 ANY = "*"  # in EDGE_ADMIN_ORIGINS: any person; a bot is then created, enabled or retired only for the person who asks
 CLOSED_HINT = "a private channel: people are added to private channels by their members — ask a member of that channel"
 REQ, CONFIRM, RESULT = P("admin"), P("admin_confirm"), P("admin_result")
@@ -77,11 +90,17 @@ bot-prefix-claim        target {"token", "claimant", "claimant_id"} — reserve 
 bot-enable              target {"username"} — enable a disabled bot of the asker (or, for a person named in the list, of the edge owner); live tokens are revoked first
 bot-delete              target {"username"} — retire the asker's own bot (or, for a person named in the list, of the edge owner): live tokens are revoked first, then the bot is disabled — the server's delete; a rollback re-enables it without the tokens
 bot-rename              target {"username", "new_username"} — rename the asker's own enabled bot in place (or, for a person named in the list, of the edge owner), keeping the prefix of the old name; id, tokens, posts and channels stay; a rollback renames it back
-bot-prefix-rename       target {"owner", "prefix", "new_prefix"} — move every bot of the owner (the asker, or for a person named in the list the edge owner), enabled or disabled, from `<prefix>-<rest>` to `<new_prefix>-<rest>` at once; the batch is read from the server, a disabled bot stays disabled; a rollback renames them all back"""
+bot-prefix-rename       target {"owner", "prefix", "new_prefix"} — move every bot of the owner (the asker, or for a person named in the list the edge owner), enabled or disabled, from `<prefix>-<rest>` to `<new_prefix>-<rest>` at once; the batch is read from the server, a disabled bot stays disabled; a rollback renames them all back
+user-invite             target {"team", "login", "email", "role": "member", "channels": [public…≤10]} — create a person with a one-time password, add them to the team and the channels; only from the edge's own `/user invite` request, the asker is named in the list (not `*`) and does not press their own card; no rollback"""
 
 
 class Refused(Exception):
-    """A refusal: nothing is done, only a journal line."""
+    """A refusal: nothing is done, only a journal line. ``detail`` — the precise reason for the journal when the text
+    for the asker is deliberately less precise (a person who asks must not learn who has an account)."""
+
+    def __init__(self, msg="", detail: Optional[str] = None):
+        super().__init__(msg)
+        self.detail = detail
 
 
 OWNER_ONLY = ("bot-enable", "bot-delete", "bot-rename", "bot-prefix-rename")       # the owner's own bots only
@@ -110,6 +129,29 @@ def _line(v, what, n):
             or any(unicodedata.category(ch) == "Cf" for ch in v)):
         raise Refused(f"{what} — one line up to {n} characters")
     return v.strip()
+
+
+def _address(v) -> str:
+    """One address, lower-cased: one ``@``, no whitespace, control or invisible characters, at most 254 characters."""
+    if (not isinstance(v, str) or not 3 <= len(v) <= 254 or v.count("@") != 1
+            or re.search(r"[\s\x00-\x1f\x7f<>(),;:\"\[\]\\]", v)
+            or any(unicodedata.category(ch) in ("Cf", "Zs", "Zl", "Zp", "Cc") for ch in v)):
+        raise Refused("email — one address, like name@example.org")
+    local, _, domain = v.partition("@")
+    if not local or len(local) > 64 or not domain or domain.startswith(".") or domain.endswith(".") or ".." in domain:
+        raise Refused("email — one address, like name@example.org")
+    return v.lower()
+
+
+def make_password(rule: dict) -> str:
+    """A one-time password the server's ``PasswordSettings`` accept: 24 characters (up to 72 when the minimum asks for
+    more) with a lower-case letter, an upper-case letter, a digit and a symbol in it, so that no case, number or symbol
+    rule can refuse it. Url-safe letters and ``-_`` only: it is read out and typed by a person."""
+    n = min(max(24, int(rule.get("MinimumLength") or 0)), PASSWORD_MAX)
+    classes = (string.ascii_lowercase, string.ascii_uppercase, string.digits, "-_")
+    chars = [secrets.choice(c) for c in classes] + [secrets.choice("".join(classes)) for _ in range(n - len(classes))]
+    secrets.SystemRandom().shuffle(chars)
+    return "".join(chars)
 
 
 def parse_origins(value: str, owner: str) -> Dict[str, Tuple[str, ...]]:
@@ -141,6 +183,8 @@ def validate(req, origins: Optional[Dict[str, Tuple[str, ...]]] = None):
         raise Refused(f"action {code(a, 40)} is not in the list")
     if not isinstance(req.get("origin"), str) or not NAME.fullmatch(req["origin"]):
         raise Refused("origin — who asked first, a login")
+    if a == "user-invite" and origins is not None and req["origin"] not in origins.get(a, ()) and ANY in origins.get(a, ()):
+        raise Refused("user-invite does not accept the origin `*` (any person): name the people who may invite in EDGE_ADMIN_ORIGINS")
     if origins is not None and req["origin"] not in origins.get(a, ()) and ANY not in origins.get(a, ()):
         raise Refused(f"{a} is asked only by {', '.join(origins.get(a, ())) or 'nobody'}, not {code(req['origin'], 40)}")
     _line(req.get("why"), "why", MAX_WHY)
@@ -175,6 +219,20 @@ def validate(req, origins: Optional[Dict[str, Tuple[str, ...]]] = None):
                    "members_of": mof}
     if a in ("channel-member-add", "channel-member-remove"):
         return a, {"team": one("team"), "channel": one("channel"), "user": one("user")}
+    if a == "user-invite":
+        login = one("login")
+        if login in RESERVED_LOGINS:
+            raise Refused(f"the login {code(login, 64)} is reserved by the server ({', '.join(RESERVED_LOGINS)})")
+        role = t.get("role")
+        if role == "guest":
+            raise Refused(GUEST_REFUSED)
+        if role != "member":
+            raise Refused("role: `member` is the only role — `--role member`")
+        ch = t.get("channels", [])
+        if not isinstance(ch, list) or len(ch) > MAX_INVITE_CHANNELS:
+            raise Refused(f"channels: a list of at most {MAX_INVITE_CHANNELS} public channels")
+        ch = _names(ch, "channels", limit=MAX_INVITE_CHANNELS) if ch else []
+        return a, {"team": one("team"), "login": login, "email": _address(t.get("email")), "role": "member", "channels": ch}
     if a == "bot-create":
         u = one("username")
         d = t.get("description") or ""
@@ -220,6 +278,7 @@ _BOT = ("bot-create", "rollback:bot-create")
 _REN = ("bot-rename", "rollback:bot-rename")
 _PRE = ("bot-prefix-rename", "rollback:bot-prefix-rename")
 _ENA = ("bot-enable",)
+_INV = ("user-invite",)
 # method, path (no query), allowed query keys, which actions (None — any, including the edge's own posts outside an action)
 PATHS = [
     ("GET", r"/users/me", (), None), ("GET", rf"/users/{_I}", (), None), ("GET", r"/users/username/[a-z0-9._-]{1,64}", (), None),
@@ -228,20 +287,21 @@ PATHS = [
     ("GET", rf"/channels/{_I}/members", ("page", "per_page"), None), ("GET", rf"/channels/{_I}/members/{_I}", (), None),
     ("GET", rf"/posts/{_I}", (), None), ("GET", rf"/posts/{_I}/thread", (), None),
     ("POST", r"/posts", (), (None,)),
-    ("POST", rf"/channels/{_I}/members", (), _MEM), ("DELETE", rf"/channels/{_I}/members/{_I}", (), _MEM),
+    ("POST", rf"/channels/{_I}/members", (), _MEM + _INV), ("DELETE", rf"/channels/{_I}/members/{_I}", (), _MEM),
     ("DELETE", rf"/posts/{_I}", ("permanent",), IRREVERSIBLE),
     ("GET", rf"/users/{_I}/teams/{_I}/channels/categories", (), None),
     ("POST", rf"/users/{_I}/teams/{_I}/channels/categories", (), _CAT),
     ("PUT", rf"/users/{_I}/teams/{_I}/channels/categories/{_I}", (), _CAT),
     ("DELETE", rf"/users/{_I}/teams/{_I}/channels/categories/{_I}", (), _CAT),
-    ("POST", r"/users", (), _BOT), ("POST", rf"/users/{_I}/convert_to_bot", (), _BOT),
-    ("DELETE", rf"/users/{_I}", (), _BOT), ("GET", r"/config", (), _BOT + IRREVERSIBLE),
+    ("POST", r"/users", (), _BOT + _INV), ("POST", rf"/users/{_I}/convert_to_bot", (), _BOT),
+    ("GET", r"/users/email/[A-Za-z0-9._%+@-]{3,254}", (), _INV), ("PUT", rf"/users/{_I}/password", (), _INV),
+    ("DELETE", rf"/users/{_I}", (), _BOT), ("GET", r"/config", (), _BOT + IRREVERSIBLE + _INV),
     ("PUT", rf"/posts/{_I}/patch", (), None),
     ("GET", r"/bots", ("page", "per_page"), None),
     ("GET", r"/bots", ("page", "per_page", "include_deleted"), _PRE),      # the batch: disabled bots too
     ("GET", rf"/bots/{_I}", (), None), ("PUT", rf"/bots/{_I}", (), _BOT + _REN + _PRE), ("POST", rf"/bots/{_I}/assign/{_I}", (), _BOT),
     ("POST", rf"/bots/{_I}/disable", (), _BOT + ("rollback:bot-enable", "bot-delete")),
-    ("POST", rf"/teams/{_I}/members", (), _BOT),
+    ("POST", rf"/teams/{_I}/members", (), _BOT + _INV),
     ("GET", rf"/bots/{_I}", ("include_deleted",),
      _ENA + ("rollback:bot-enable", "bot-delete", "rollback:bot-delete") + _REN + _PRE),      # a holder's owner, a bot's state
     ("POST", rf"/bots/{_I}/enable", (), _ENA + ("rollback:bot-delete",)),
@@ -279,13 +339,22 @@ class Admin:
         self.batch: List[dict] = []                 # a prefix rename's pairs with ``done``, as far as the last execute() got
         self.batch_failed: Optional[dict] = None    # the pair that did not read back
         self.no_hold = False                        # a command-formed self-create: the person holds no bot to claim with
+        self._made: set = set()                     # ids of accounts this edge made (user-invite): its own to set a password for
+        self.created: Optional[dict] = None         # the account of the last user-invite execute(): user id, login
+        self.fresh_password: Optional[str] = None   # STUB (group 2 delivers it): in memory only, dropped when the press ends
 
     # Mattermost through the list
     def api(self, method: str, path: str, body=None):
         if not path_ok(method, path, self.action):
             raise Refused(f"request {method} {path.split('?')[0]} is outside the list" +
                           (" (permanent=true — only for deleting posts)" if "permanent" in path else ""))
+        if method == "PUT" and path.endswith("/password") and not self.own_account(path.split("/")[2]):
+            raise Refused("a password is set only for an account this edge created as temporary — not sent")
         return self.edge.api(method, path, body)
+
+    def own_account(self, uid: str) -> bool:
+        """An account this edge made through ``user-invite``: made in this run, or recorded in the state."""
+        return uid in self._made or os.path.exists(os.path.join(self.state, "invited", uid + ".json"))
 
     @staticmethod
     def api_error(e: urllib.error.HTTPError) -> str:
@@ -658,6 +727,8 @@ class Admin:
                          f"After a rollback the owner takes a new token with `/bot-token {t['username']}`."]
             return {"lines": lines, "resolved": [u["id"], own, sorted(toks)], "data": {"bot": u["id"], "owner": own,
                                                                                        "tokens": sorted(toks)}}
+        if action == "user-invite":
+            return self._plan_invite(t)
         if action == "bot-rename":
             return self._plan_rename(t, names)
         if action == "bot-prefix-rename":
@@ -679,6 +750,96 @@ class Admin:
                 lines.append("Their own prefix, confirmed once more.")
             return {"lines": lines, "resolved": [o["id"], t["token"]], "data": {"claimant": o["id"], "token": t["token"]}}
         raise Refused(f"action {code(action, 40)} is not in the list")
+
+    def _plan_invite(self, t: dict) -> dict:
+        """The dry run of a person: the password rule, the asker, the team, the public channels, and that neither the
+        address nor the login belongs to an account (active or deactivated) — all read with the edge's own rights."""
+        try:
+            rule = (self.api("GET", "/config") or {}).get("PasswordSettings")
+        except Exception:
+            rule = None
+        if not isinstance(rule, dict) or type(rule.get("MinimumLength")) is not int:
+            raise Refused("could not read PasswordSettings from the server: the password rule is unknown — nothing is invited")
+        if rule["MinimumLength"] > PASSWORD_MAX:
+            raise Refused(f"PasswordSettings.MinimumLength is {rule['MinimumLength']}: above the server's own "
+                          f"{PASSWORD_MAX}-character limit, no password can be made")
+        asker = self._user(self.origin)
+        if asker.get("is_bot"):
+            raise Refused(f"{self.origin} is a bot: a request comes from a person")
+        try:
+            tid = self._team(t["team"])
+        except urllib.error.HTTPError:
+            raise Refused(f"no team {code(t['team'], 64)}")
+        chans = [self._channel(tid, n) for n in t["channels"]]
+        if any(c.get("type") != "O" for c in chans):
+            raise Refused(CLOSED_HINT)
+        taken = []
+        for what, path in (("address", "/users/email/" + urllib.parse.quote(t["email"], safe="@")),
+                           ("login", f"/users/username/{t['login']}")):
+            try:
+                u = self.api("GET", path)
+            except urllib.error.HTTPError as e:
+                if e.code == 404:
+                    continue
+                raise Refused("the chat did not answer whether that address or login is free — try again")
+            taken.append(f"{what} in use ({'deactivated' if (u or {}).get('delete_at') else 'active'})")
+        if taken:
+            raise Refused(IN_USE, detail=" and ".join(taken))
+        cids = sorted(c["id"] for c in chans)
+        lines = [f"Create the person @{t['login']} ({code(t['email'], 254)}) in team {t['team']}",
+                 f"Role: {t['role']}",
+                 "Channels: " + (", ".join("~" + c["name"] for c in chans) or "—"),
+                 "The account is created at once with a one-time password, handed to the one who presses — shown "
+                 "once, to them only; they tell the person outside the chat and ask them to change it at the first "
+                 "sign-in (the server cannot force it).",
+                 "The asker does not press their own request (the edge owner may)."]
+        return {"lines": lines, "resolved": [tid, asker["id"], t["login"], t["email"], t["role"], cids],
+                "data": {"team": tid, "channels": cids, "asker": asker["id"], "rule": {
+                    k: rule.get(k) for k in ("MinimumLength", "Lowercase", "Uppercase", "Number", "Symbol")}}}
+
+    def _invite(self, plan: dict) -> Tuple[int, int]:
+        """Create the account, the team, the channels, read back → (done, total): 1 for the account in its team and 1
+        for every channel. A failure before the channels replaces the password at once and names the account."""
+        t, d = plan["target"], plan["data"]
+        self.created = self.fresh_password = None
+        pw = make_password(d["rule"])
+        u = self.api("POST", "/users", {"username": t["login"], "email": t["email"], "password": pw,
+                                        "disable_welcome_email": True})
+        uid = u["id"]
+        self._made.add(uid)
+        self.created = {"user_id": uid, "login": t["login"]}
+        try:
+            self._record_temporary(uid, t["login"])
+            self.api("POST", f"/teams/{d['team']}/members", {"team_id": d["team"], "user_id": uid})
+        except Exception as e:
+            why = self.api_error(e) if isinstance(e, urllib.error.HTTPError) else type(e).__name__
+            try:
+                self.api("PUT", f"/users/{uid}/password", {"new_password": make_password(d["rule"])})
+                gone = "its password is replaced and nobody has it"
+            except Exception:
+                gone = "its password could NOT be replaced — set one at once"
+            raise Refused(f"the team step failed ({why}): the account @{t['login']} ({uid}) exists in no team and no "
+                          f"channel, {gone}; an operator removes it")
+        self.fresh_password = pw
+        joined = 0
+        for cid in d["channels"]:
+            try:
+                self.api("POST", f"/channels/{cid}/members", {"user_id": uid})
+            except urllib.error.HTTPError as e:
+                self.first_error = self.first_error or self.api_error(e)
+                self.edge.log(f"admin: user-invite: channel {cid}: {self.api_error(e)}")
+            if not self.gone("GET", f"/channels/{cid}/members/{uid}"):
+                joined += 1
+        made = (self.api("GET", f"/users/{uid}") or {}).get("username") == t["login"]
+        return (1 if made else 0) + joined, 1 + len(d["channels"])
+
+    def _record_temporary(self, uid: str, login: str) -> None:
+        """The account this edge made and whose password is temporary: the login, the id, the time — never the
+        password. It is what lets the edge set a password for it later (and nobody else's)."""
+        os.makedirs(os.path.join(self.state, "invited"), exist_ok=True)
+        fd = os.open(os.path.join(self.state, "invited", uid + ".json"), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"user_id": uid, "login": login, "at": int(time.time()), "request": getattr(self, "request", None)}, f)
 
     def _owned_prefix(self, owner_login: str, old: str) -> Optional[str]:
         """The prefix ``<p>`` of an old bot name ``<p>-…``: the owner's login or a token the owner holds; the longest."""
@@ -1077,6 +1238,8 @@ class Admin:
             if made and plan["target"].get("owner") == self.origin and not self.no_hold:
                 self.hold(bid, plan["target"]["username"])
             return (1 if made else 0), 1
+        if action == "user-invite":
+            return self._invite(plan)
         if action == "bot-prefix-claim":
             # the claim itself is the journal line this execution writes: nothing is done at the chat server
             holder = self.prefix_holder(d["token"])
@@ -1259,6 +1422,8 @@ class Admin:
         first, *rest = plan["lines"]
         if action in IRREVERSIBLE:
             tail = "**irreversible**: what is deleted does not come back; the only trace is the copy in the admin journal"
+        elif action == "user-invite":
+            tail = "**no rollback exists**: the account stays until an operator removes it"
         elif rollback:
             tail = "this is a rollback: there is no rollback of it"
         else:
@@ -1320,7 +1485,7 @@ class Admin:
                     raise Refused("a request — only in the admin log channel")
             return self._ask(post, rollback, caller.get("username"))
         except Refused as e:
-            self.journal(action=(args[0] if args else None), requester=uid, result="refused", why=str(e))
+            self.journal(action=(args[0] if args else None), requester=uid, result="refused", why=e.detail or str(e))
             return f"admin: refused — {e}"
 
     def command_request(self, req: dict, by: str) -> Tuple[str, str]:
@@ -1329,18 +1494,25 @@ class Admin:
         and every later check (origins, plan, fingerprint, confirmers, window) is the same as for a relayed request.
         → (request post id, the dry run's answer text)."""
         self.secret()
-        action, target = validate(req, self.origins())
+        try:
+            action, target = validate(req, self.origins())
+        except Refused as e:
+            self.journal(action=req.get("action"), origin=req.get("origin"), requester=by, result="refused",
+                         why=e.detail or str(e))
+            raise
         self.action = None
         post = self.api("POST", "/posts", {"channel_id": self.log_channel(), "props": {REQ: dict(req, via="command")},
                                            "message": f"🛠 admin request: **{action}** — {code(req.get('why'))} "
                                                       f"(asks {code(req.get('origin'))}, ordered in the chat)"})
         pid = post.get("id") or ""
         self.journal(action=action, target=pid, origin=req.get("origin"), requester=by, result="ordered",
-                     bot=target.get("username"), **({"token": target["token"]} if action == "bot-prefix-claim" else {}))
+                     bot=target.get("username"), **({"token": target["token"]} if action == "bot-prefix-claim" else {}),
+                     **({"login": target["login"]} if action == "user-invite" else {}))
         try:
             return pid, self._ask(post, False, self._uname(self.edge.me(), {}))
         except Refused as e:
-            self.journal(action=req.get("action"), target=pid, origin=req.get("origin"), result="refused", why=str(e))
+            self.journal(action=req.get("action"), target=pid, origin=req.get("origin"), result="refused",
+                         why=e.detail or str(e))
             return pid, f"admin: refused — {e}"
 
     def _ask(self, post: dict, rollback: bool, caller_name: str) -> str:
@@ -1352,6 +1524,8 @@ class Admin:
         else:
             req = (post.get("props") or {}).get(REQ)
             action, target = validate(req, self.origins())
+            if action == "user-invite":
+                self.edge_formed(post)
             plan = self.plan(action, target, req["origin"])
         fp = self.fp(action, target, plan["resolved"])
         ctx = {"kind": "admin", "post": post["id"], "rb": rollback, "fp": fp, "at": int(time.time()),
@@ -1366,6 +1540,14 @@ class Admin:
                      fingerprint=fp, result="asked", confirm_post=p.get("id"),
                      **({"token": target["token"]} if action == "bot-prefix-claim" else {}))
         return f"{DRY_RUN_READY}, confirmation post {p.get('id')} waits for a press."
+
+    def edge_formed(self, post: dict) -> None:
+        """A person is created only from a request the edge itself wrote from a slash command: the post is the edge's
+        own, in the log channel, and carries the mark a command sets — a session, a bot or a client cannot be that."""
+        self.action = None
+        if (post.get("user_id") != self.api("GET", "/users/me")["id"] or post.get("channel_id") != self.log_channel()
+                or ((post.get("props") or {}).get(REQ) or {}).get("via") != "command"):
+            raise Refused(INVITE_ONLY)
 
     def announce_owner(self, plan: dict, target: dict) -> None:
         """A bot ordered with `/bot add` is announced to its owner by the edge itself: the person has no session and
@@ -1449,7 +1631,12 @@ class Admin:
         else:
             req = (post.get("props") or {}).get(REQ)
             action, target = validate(req, self.origins())
+            if action == "user-invite":
+                self.edge_formed(post)
             plan = self.plan(action, target, req["origin"])
+            if action == "user-invite" and plan["data"]["asker"] == user and req["origin"] != self.edge.owner_login:
+                raise NotOwner("the asker does not approve their own request — another confirmer presses it "
+                               "(only the edge owner may press their own)")
         if action in OWNER_ONLY and plan["data"]["owner"] != user:
             raise NotOwner("only its owner " + {"bot-enable": "enables", "bot-delete": "retires",
                                                 "bot-prefix-rename": "moves"}.get(action, "renames")
@@ -1512,6 +1699,7 @@ class Admin:
             if not hmac.compare_digest(fp, str(ctx.get("fp"))):
                 raise Refused("the fingerprint does not match — the targets changed, none is touched")
             self.request, self.held, self.held_note = ctx["post"], None, None
+            self.created = self.fresh_password = None
             try:
                 bk = self.backup_write(action, req, plan)
             except OSError as e:
@@ -1542,6 +1730,8 @@ class Admin:
                         self.undo_write(bk, undo)
                     except OSError as e:
                         self.edge.log(f"admin: rollback data not written ({type(e).__name__})")
+            made = self.created if action == "user-invite" else None
+            self.fresh_password = None       # STUB (group 2): the password is generated, never kept or shown by group 1
             result = "error" if err else ("done" if done == total else "partial")
             line = (f"❌ failure midway ({err}) — see the copy" if err else
                     f"✅ done {done} of {total}" if result == "done" else
@@ -1589,7 +1779,9 @@ class Admin:
             self.journal(action=action, target=ctx.get("post"), origin=req.get("origin"), dry=False, fingerprint=fp,
                          confirmed_by=by, backup=bk, result=result, done=done, total=total, error=err,
                          rollback_of=ctx["post"] if ctx.get("rb") else None,
-                         **({"token": target["token"]} if action == "bot-prefix-claim" else {}), **batch)
+                         **({"token": target["token"]} if action == "bot-prefix-claim" else {}), **batch,
+                         **({"user_id": made["user_id"], "login": made["login"], "role": target["role"],
+                             "channels": target["channels"]} if made else {}))
             self.log_post(f"admin: {action} — {line}, asked by {code(req.get('origin'), 40)}, pressed by @{by}, "
                           f"fingerprint `{fp[:16]}`")
             if action == "bot-create" and (req or {}).get("via") == "command" and result in ("done", "partial"):
@@ -1598,7 +1790,8 @@ class Admin:
                 self.announce_claim(plan, target)
             return {"update": {"message": msg, "props": props}}
         except Refused as e:
-            self.journal(action=None, target=ctx.get("post"), requester=body.get("user_id"), result="refused", why=str(e))
+            self.journal(action=None, target=ctx.get("post"), requester=body.get("user_id"), result="refused",
+                         why=e.detail or str(e))
             return {"ephemeral_text": f"admin: refused — {e}"}
 
 

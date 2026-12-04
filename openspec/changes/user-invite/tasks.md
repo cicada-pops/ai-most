@@ -10,12 +10,12 @@ Verify: `AIMOST_IT=1 python3 -m unittest tests.test_admin_it.UserInvite.test_pro
 
 ## 1. The executor action `user-invite` (red first)
 
-- [ ] Write the failing tests first: `tests/test_admin.py` (UserInvite: only the edge forms it, the asker does not approve themselves, member end to end, guest is refused clearly, channels are public and few, existing person refused the same way, a failed team step leaves no reach, the origin `*` refused, calls stay on the paths).
-- [ ] Add `user-invite` to `ACTIONS` and `ACTIONS_HELP`; `validate` takes `{"team", "login", "email", "role", "channels"}`, the login under `NAME` and not reserved, the address as one address, the role `member` and `guest` refused with its message, the origin `*` refused.
-- [ ] `plan`: the dry run reads `GET /config` (`PasswordSettings`), the address and the login, the channels; refusals as in the spec; the card lines; the fingerprint over address, login, role and channels.
-- [ ] The path list: the invitation's calls for `user-invite` only, `PUT /users/{id}/password` for an account the edge recorded.
-- [ ] `execute`: create, team, channels, read back; a failure before the channels replaces the password and names the account; `done` or `partial N of M`.
-- [ ] The press: the edge-authored post check, the asker's own press refused without spending the card, the owner exception.
+- [x] Write the failing tests first: `tests/test_admin.py` (UserInvite: only the edge forms it, the asker does not approve themselves, member end to end, guest is refused clearly, channels are public and few, existing person refused the same way, a failed team step leaves no reach, the origin `*` refused, calls stay on the paths).
+- [x] Add `user-invite` to `ACTIONS` and `ACTIONS_HELP`; `validate` takes `{"team", "login", "email", "role", "channels"}`, the login under `NAME` and not reserved, the address as one address, the role `member` and `guest` refused with its message, the origin `*` refused.
+- [x] `plan`: the dry run reads `GET /config` (`PasswordSettings`), the address and the login, the channels; refusals as in the spec; the card lines; the fingerprint over address, login, role and channels.
+- [x] The path list: the invitation's calls for `user-invite` only, `PUT /users/{id}/password` for an account the edge recorded.
+- [x] `execute`: create, team, channels, read back; a failure before the channels replaces the password and names the account; `done` or `partial N of M`.
+- [x] The press: the edge-authored post check, the asker's own press refused without spending the card, the owner exception.
 
 Verify: `AIMOST_IT=0 python3 -m unittest tests.test_admin -v` — the check must catch: a request from a session or a client reaching a card, the asker approving their own card, a guest accepted as a role, a taken address or login reaching `POST /users`, a password set for an account the edge did not make, and an invitation call outside its paths.
 

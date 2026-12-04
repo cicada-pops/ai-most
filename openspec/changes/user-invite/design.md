@@ -130,6 +130,7 @@ The stand was set to the chat host's settings in `tests/integration/compose.yaml
   `PasswordSettings` on the stand: minimum 8, no case, number or symbol rule.
   The server also refuses more than 72 characters (`model.user.is_valid.pwd_max_length.app_error`), which `GET /config` does not say; below 8 is `model.user.is_valid.pwd_min_length.app_error`.
   A 24-character url-safe password is accepted, so the generator's length is 12 to 72 and its alphabet is letters, digits, `-` and `_`.
+  With `Lowercase`, `Uppercase`, `Number` and `Symbol` all on and a minimum of 20, a password with one of each class including `-` or `_` is accepted, and `-` and `_` count as symbols (a password with none is refused with `model.user.is_valid.pwd_symbol.app_error`).
 - What the person's change does.
   A change by the person (`PUT /users/{id}/password` with `current_password`) ends every other session of the person and keeps the one that made it; the old password stops signing in.
   The person's own record (`last_password_update` at sign-in) holds the creation time before the change and a later time after it.

@@ -1184,6 +1184,8 @@ class Refusals(World):
         self.assertTrue(executor.path_ok("GET", "/bots?page=0&per_page=200", None), "the plain list stays open")
         self.assertFalse(executor.path_ok("POST", f"/bots/{'a' * 26}/enable", "bot-prefix-rename"), "never enabled")
         self.assertFalse(executor.path_ok("POST", f"/bots/{'a' * 26}/disable", "bot-prefix-rename"))
+        self.assertTrue(executor.path_ok("POST", "/users", "user-invite"), "an invitation makes an account")
+        self.assertFalse(executor.path_ok("PUT", f"/users/{'a' * 26}/password", "bot-create"), "no password path for another action")
 
     def test_origins_setting(self):
         o = executor.parse_origins("posts-delete=ann|steward;*=ann", "ann")
@@ -1591,6 +1593,268 @@ class ButtonPath(unittest.TestCase):
         self.assertEqual(run("").stdout.strip(), "/admin-press")
         self.assertEqual(run("/admin").stdout.strip(), "/admin")
         self.assertNotEqual(run("/../x").returncode, 0)
+
+
+class UserInvite(World):
+    """``user-invite`` (admin spec): a person is created only by a request the edge formed itself from a slash command,
+    approved by a confirmer who is not the asker; group 1 — the dry run, the press, the creation (the delivery of the
+    one-time password is group 2: here it is only generated and kept out of every post, journal line and log)."""
+
+    COMMON = "that address or login is already in use"
+
+    def setUp(self):
+        super().setUp()
+        c = self.c
+        self.carol = c.user("carol")
+        self.dave = c.user("dave")
+        self.c.members[self.pub] |= {self.carol}
+        self.make_edge(EDGE_ADMIN_CONFIRMERS=f"{self.ann},{self.carol}", EDGE_ADMIN_ORIGINS="user-invite=carol|dave|ann")
+
+    def target(self, **kw):
+        t = {"team": "t", "login": "newbie", "email": "Newbie@Example.Test", "role": "member", "channels": ["town"]}
+        t.update(kw)
+        return t
+
+    def invite(self, origin="carol", **kw):
+        """The command's way: the edge forms the request itself. → the answer text (a refusal as text too)."""
+        req = {"action": "user-invite", "origin": origin, "why": "/user invite: a colleague", "target": self.target(**kw)}
+        try:
+            return self.adm.command_request(req, origin)[1]
+        except executor.Refused as e:
+            return f"refused — {e}"
+
+    def cards(self):
+        return [p for p in self.c.posts.values() if (p["props"] or {}).get(P("admin_confirm"))]
+
+    def made(self, login="newbie"):
+        return next((u for u in self.c.users.values() if u["username"] == login), None)
+
+    def created_password(self):
+        return next(b["password"] for m, p, b in self.c.writes if (m, p) == ("POST", "/users"))
+
+    def refusals(self):
+        return [j for j in self.journal() if j.get("result") == "refused"]
+
+    def test_only_the_edge_forms_it(self):
+        # a session of the admin role posts the request itself and calls the command
+        out = self.ask("user-invite", self.target(), origin="carol")[1]
+        self.assertIn("refused — a person is invited from `/user invite` in the chat", out)
+        self.assertEqual(self.cards(), [], "no card, no buttons")
+        self.assertEqual(len(self.refusals()), 1)
+        # the same with the field a command sets: only the edge's own post counts
+        req = {"action": "user-invite", "origin": "carol", "why": "x", "target": self.target(), "via": "command"}
+        pid = self.c.post(self.log, self.req_bot, "request", props={P("admin"): req})
+        out = self.adm.command({"user_id": self.req_bot, "token": TOK}, [pid])
+        self.assertIn("a person is invited from `/user invite`", out)
+        self.assertEqual(self.cards(), [])
+        # a card the edge made, whose request post is then replaced by a session's: the press re-checks the author
+        self.invite()
+        post = next(p for p in self.c.posts.values() if (p["props"] or {}).get(P("admin")) and p["user_id"] == self.c.me)
+        post["user_id"] = self.req_bot
+        r = self.press(user=self.ann)
+        self.assertIn("refused", r["ephemeral_text"])
+        self.assertIsNone(self.made(), "nobody was created")
+        self.assertNotIn(("POST", "/users"), [(m, p) for m, p, _ in self.c.writes])
+        # the edge's own post without the mark a command sets is not a request it formed either
+        post["user_id"] = self.c.me
+        post["props"][P("admin")].pop("via")
+        r = self.press(user=self.ann, ctx=self.confirm_post()["props"]["attachments"][0]["actions"][0]["integration"]["context"])
+        self.assertIn("refused", r["ephemeral_text"])
+        self.assertIsNone(self.made())
+
+    def test_the_asker_does_not_approve_themselves(self):
+        self.invite("carol")
+        r = self.press(user=self.carol)
+        self.assertIn("refused", r["ephemeral_text"])
+        self.assertIn("another confirmer", r["ephemeral_text"])
+        self.assertIsNone(self.made(), "nothing is created by the asker's press")
+        used = self.tmp / "state" / "used"
+        self.assertFalse(used.exists() and list(used.iterdir()), "the card is not spent")
+        r = self.press(user=self.ann)                      # another confirmer's press executes the same card
+        self.assertIn("✅ done", r["update"]["message"])
+        self.assertTrue(self.made())
+
+    def test_the_edge_owner_may_approve_their_own(self):
+        self.invite("ann")
+        r = self.press(user=self.ann)
+        self.assertIn("✅ done", r["update"]["message"], "the operator who is both must still work alone")
+
+    def test_the_asker_may_decline_their_own(self):
+        self.invite("carol")
+        r = self.press(user=self.carol, answer="no")
+        self.assertIn("declined", r["update"]["message"])
+        self.assertIsNone(self.made())
+
+    def test_member_end_to_end(self):
+        out = self.invite("carol")
+        self.assertIn("dry run ready", out)
+        card = self.confirm_post()["message"]
+        for frag in ("`carol`", "newbie", "newbie@example.test", "member", "~town", "one-time password",
+                     "change it", "no rollback exists", "Can press"):
+            self.assertIn(frag, card)
+        self.assertNotIn("rollback — `/admin rollback", card)
+        r = self.press(user=self.ann)
+        self.assertIn("✅ done 2 of 2", r["update"]["message"])
+        u = self.made()
+        self.assertEqual((u["email"], u["is_bot"]), ("newbie@example.test", False), "lower-cased address, a person")
+        self.assertIn(u["id"], self.c.team_members[self.team])
+        self.assertIn(u["id"], self.c.members[self.pub])
+        j = self.journal()
+        self.assertEqual([x["result"] for x in j], ["ordered", "asked", "started", "done"])
+        self.assertEqual((j[0]["origin"], j[2]["confirmed_by"]), ("carol", "ann"))
+        done = j[3]
+        self.assertEqual((done["login"], done["role"], done["channels"], done["user_id"]),
+                         ("newbie", "member", ["town"], u["id"]))
+        # group 1 stops before delivery: the password exists, signs in, and is in no post, journal line or log
+        pw = self.created_password()
+        self.assertTrue(self.c.sign_in("newbie", pw))
+        every = json.dumps(list(self.c.posts.values())) + json.dumps(j) + "\n".join(self.lines)
+        self.assertNotIn(pw, every)
+        self.assertEqual([m for m, p, b in self.c.writes if p == "/users"], ["POST"])
+        self.assertFalse(any(b and b.get("disable_welcome_email") is not True for m, p, b in self.c.writes if p == "/users"),
+                         "no welcome mail")
+
+    def test_guest_is_refused_clearly(self):
+        out = self.invite(role="guest")
+        self.assertIn("guest accounts need a licensed server edition and are not offered", out)
+        self.assertIn("--role member", out)
+        self.assertIn("`member`", self.invite(role="admin"))
+        self.assertIn("member", self.invite(role=None))
+        self.assertEqual(self.cards(), [])
+        self.assertEqual([m for m, p, b in self.c.writes if p == "/users"], [])
+        self.assertEqual(len(self.refusals()), 3, "each refusal is a journal line")
+
+    def test_channels_are_public_and_few(self):
+        out = self.invite(channels=["secret"])
+        self.assertIn("ask a member of that channel", out)
+        t2 = self.c.team("other")
+        self.c.channel(t2, "elsewhere", "O", set())
+        self.assertIn("no channel ~elsewhere", self.invite(channels=["elsewhere"]), "a channel of another team")
+        self.assertIn("no channel ~nope", self.invite(channels=["nope"]))
+        many = [f"c{i}" for i in range(11)]
+        for n in many:
+            self.c.channel(self.team, n, "O", set())
+        self.assertIn("channels", self.invite(channels=many))
+        self.assertEqual(self.cards(), [])
+        self.assertIsNone(self.made())
+        # none is fine: a member needs no channel
+        self.assertIn("dry run ready", self.invite(channels=[]))
+        r = self.press(user=self.ann)
+        self.assertIn("✅ done 1 of 1", r["update"]["message"])
+
+    def test_existing_person_is_refused_the_same_way(self):
+        c = self.c
+        c("POST", "/users", {"username": "bob2", "email": "bob2@example.test", "password": "pw-bob2-1234"})
+        gone = c("POST", "/users", {"username": "old", "email": "old@example.test", "password": "pw-old-12345"})
+        gone["delete_at"] = 5
+        asked = [self.invite(email="BOB2@example.test"), self.invite(login="bob2"), self.invite(email="old@example.test"),
+                 self.invite(login="old")]
+        for out in asked:
+            self.assertIn(self.COMMON, out)
+        self.assertEqual(len({o.replace("admin: ", "") for o in asked}), 1, "one answer for every case")
+        self.assertNotIn("bob2@", " ".join(asked))
+        why = [j["why"] for j in self.refusals()]
+        self.assertEqual(len(why), 4)
+        self.assertIn("address in use", why[0])
+        self.assertIn("login in use", why[1])
+        self.assertEqual(self.cards(), [])
+        self.assertFalse(any(m == "POST" and p == "/users" for m, p, b in self.c.writes if b and b.get("username") == "newbie"))
+
+    def test_a_failed_team_step_leaves_no_reach(self):
+        self.invite()
+        self.c.fail_once = [rf"POST /teams/{self.team}/members"]
+        r = self.press(user=self.ann)
+        msg = r["update"]["message"]
+        u = self.made()
+        self.assertIsNotNone(u, "the account exists for an operator to remove")
+        self.assertIn("@newbie", msg)
+        self.assertIn("failure midway", msg, "the result is an error")
+        self.assertNotIn(u["id"], self.c.team_members.get(self.team, set()))
+        self.assertNotIn(u["id"], self.c.members[self.pub])
+        self.assertIsNone(self.c.sign_in("newbie", self.created_password()), "the password was replaced at once")
+        self.assertIn(("PUT", f"/users/{u['id']}/password"), [(m, p) for m, p, _ in self.c.writes])
+        self.assertEqual(self.journal()[-1]["result"], "error")
+
+    def test_a_failed_channel_is_partial(self):
+        for n in ("a1", "a2"):
+            self.c.channel(self.team, n, "O", set())
+        self.invite(channels=["a1", "a2"])
+        a1 = next(k for k, v in self.c.channels.items() if v["name"] == "a1")
+        self.c.fail_once = [rf"POST /channels/{a1}/members"]
+        r = self.press(user=self.ann)
+        self.assertIn("partial 2 of 3", r["update"]["message"])
+        u = self.made()
+        self.assertIn(u["id"], self.c.team_members[self.team])
+        self.assertTrue(self.c.sign_in("newbie", self.created_password()), "the password stands: it is handed out as usual")
+        self.assertEqual(self.journal()[-1]["result"], "partial")
+
+    def test_any_person_origin_is_refused(self):
+        self.make_edge(EDGE_ADMIN_ORIGINS="*=ann;user-invite=*")
+        out = self.invite("bob")
+        self.assertIn("does not accept the origin `*`", out)
+        self.assertEqual(self.cards(), [])
+        self.make_edge(EDGE_ADMIN_ORIGINS="user-invite=*|carol")
+        self.assertIn("dry run ready", self.invite("carol"), "named too: allowed as for the bot actions")
+        self.assertIn("does not accept the origin `*`", self.invite("bob"))
+
+    def test_the_password_rule_must_be_readable(self):
+        self.c.config_forbidden = True
+        out = self.invite()
+        self.assertIn("PasswordSettings", out)
+        self.assertEqual(self.cards(), [])
+
+    def test_calls_stay_on_the_invitation_paths(self):
+        self.invite()
+        self.press(user=self.ann)
+        for m, p in self.c.calls:
+            self.assertTrue(executor.path_ok(m, p, "user-invite") or executor.path_ok(m, p, None), f"{m} {p}")
+        writes = {(m, p.split("/")[1] if p != "/users" else "users") for m, p, _ in self.c.writes}
+        self.assertEqual(writes, {("POST", "posts"), ("POST", "users"), ("POST", "teams"), ("POST", "channels")},
+                         "create, team, channels and the edge's own posts — nothing else")
+        i = "a" * 26
+        for m, p in (("PUT", f"/users/{i}"), ("DELETE", f"/users/{i}"), ("PUT", f"/users/{i}/roles"),
+                     ("POST", f"/users/{i}/convert_to_bot"), ("PUT", f"/users/{i}/active"), ("PUT", f"/users/{i}/patch")):
+            self.assertFalse(executor.path_ok(m, p, "user-invite"), f"{m} {p}")
+        for act in ("user-invite", None):
+            self.assertEqual(executor.path_ok("POST", "/users", act), act == "user-invite")
+        for act in ("bot-create", "posts-delete", "channel-member-add", "bot-rename", None):
+            self.assertFalse(executor.path_ok("GET", "/users/email/x@example.test", act), act)
+            self.assertFalse(executor.path_ok("PUT", f"/users/{i}/password", act), act)
+        self.assertTrue(executor.path_ok("GET", "/users/email/x%2Bt@example.test", "user-invite"))
+        self.assertTrue(executor.path_ok("PUT", f"/users/{i}/password", "user-invite"))
+
+    def test_a_password_is_set_only_for_its_own_account(self):
+        old = self.c.user("oldtimer")
+        self.adm.action = "user-invite"
+        with self.assertRaises(executor.Refused):
+            self.adm.api("PUT", f"/users/{old}/password", {"new_password": "x" * 20})
+        self.assertEqual([w for w in self.c.writes if w[1].endswith("/password")], [], "refused before sending")
+        self.invite()
+        self.press(user=self.ann)
+        uid = self.made()["id"]
+        self.adm.action = "user-invite"
+        self.adm.api("PUT", f"/users/{uid}/password", {"new_password": "y" * 20})
+        self.assertEqual(self.c.passwords[uid], "y" * 20, "an account the edge made is its own")
+        with self.assertRaises(executor.Refused):
+            self.adm.api("PUT", f"/users/{old}/password", {"new_password": "x" * 20})
+
+    def test_form(self):
+        o = self.adm.origins()
+        base = {"action": "user-invite", "origin": "carol", "why": "w"}
+        for bad in (dict(login="All"), dict(login="system"), dict(login="a b"), dict(email="no-at"), dict(email="a@b@c"),
+                    dict(email="a b@c.d"), dict(email="a@c.d\u200b"), dict(email="a" * 250 + "@c.d"), dict(channels="town"),
+                    dict(channels=["Town!"]), dict(team="")):
+            with self.assertRaises(executor.Refused, msg=str(bad)):
+                executor.validate(dict(base, target=self.target(**bad)), o)
+        a, t = executor.validate(dict(base, target=self.target(channels=["town", "town"])), o)
+        self.assertEqual((a, t["email"], t["channels"], t["role"]), ("user-invite", "newbie@example.test", ["town"], "member"))
+        with self.assertRaises(executor.Refused):
+            executor.validate(dict(base, origin="bob", target=self.target()), o)     # not named for user-invite
+
+    def test_the_help_names_the_action(self):
+        self.assertIn("user-invite", executor.ACTIONS)
+        self.assertIn("user-invite", executor.ACTIONS_HELP)
+        self.assertIn("user-invite", executor.parse_origins("", "ann"))
 
 
 class FakeChatFacts(unittest.TestCase):
