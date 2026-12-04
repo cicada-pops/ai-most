@@ -2,8 +2,8 @@
 
 ## 0. Record the protocol the courier speaks (before any code)
 
-- [ ] Against a real `claude` of the installed version, capture the request bodies of one courier wake (`ToolSearch` turn, `SendMessage` turn, final turn, `count_tokens`) into `tests/fixtures/wakecourier/`, with the values of keys and headers removed.
-- [ ] Record in `design.md` D3 whether the harness offers `ToolSearch` or has `SendMessage` in the first tool list, which headers carry the credential, whether the owner's hooks and plugins run in the courier turn, and whether a logged-in subscription is ignored when the dummy key is set.
+- [x] Against a real `claude` of the installed version, capture the request bodies of one courier wake (`ToolSearch` turn, `SendMessage` turn, final turn, `count_tokens`) into `tests/fixtures/wakecourier/`, with the values of keys and headers removed.
+- [x] Record in `design.md` D3 whether the harness offers `ToolSearch` or has `SendMessage` in the first tool list, which headers carry the credential, whether the owner's hooks and plugins run in the courier turn, and whether a logged-in subscription is ignored when the dummy key is set.
 
 Verify: `AIMOST_LIVE_CLAUDE=1 python3 -m unittest tests.test_live_claude.Capture -v` — the check must catch: a fixture that still carries a credential, a captured turn that is not the three the script expects, and a recorded answer the harness does not give.
 

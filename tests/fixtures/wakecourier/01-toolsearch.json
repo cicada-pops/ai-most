@@ -1,0 +1,98 @@
+{
+ "note": "captured 04.12.2026 from claude 2.1.329 at a stand-in server; reduced to the fields the courier reads, credentials and owner text removed",
+ "path": "/v1/messages",
+ "query": "beta=true",
+ "headers": {
+  "Accept": "<redacted>",
+  "Accept-Encoding": "<redacted>",
+  "Connection": "<redacted>",
+  "Content-Length": "<redacted>",
+  "Content-Type": "<redacted>",
+  "Host": "<redacted>",
+  "User-Agent": "<redacted>",
+  "X-Claude-Code-Session-Id": "<redacted>",
+  "X-Stainless-Arch": "<redacted>",
+  "X-Stainless-Lang": "<redacted>",
+  "X-Stainless-OS": "<redacted>",
+  "X-Stainless-Package-Version": "<redacted>",
+  "X-Stainless-Retry-Count": "<redacted>",
+  "X-Stainless-Runtime": "<redacted>",
+  "X-Stainless-Runtime-Version": "<redacted>",
+  "X-Stainless-Timeout": "<redacted>",
+  "anthropic-beta": "<redacted>",
+  "anthropic-dangerous-direct-browser-access": "<redacted>",
+  "anthropic-version": "2023-06-01",
+  "x-api-key": "<dummy-key>",
+  "x-app": "<redacted>"
+ },
+ "body": {
+  "model": "stub-haiku",
+  "stream": true,
+  "tools": [
+   {
+    "name": "Agent"
+   },
+   {
+    "name": "Bash"
+   },
+   {
+    "name": "Edit"
+   },
+   {
+    "name": "ListAgents"
+   },
+   {
+    "name": "Read"
+   },
+   {
+    "name": "ReportFindings"
+   },
+   {
+    "name": "ScheduleWakeup"
+   },
+   {
+    "name": "Skill"
+   },
+   {
+    "name": "ToolSearch"
+   },
+   {
+    "name": "Workflow"
+   },
+   {
+    "name": "DeferredToolPlaceholder"
+   },
+   {
+    "name": "Write"
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "<system-reminder>…</system-reminder>"
+     },
+     {
+      "type": "text",
+      "text": "<system-reminder>…</system-reminder>"
+     },
+     {
+      "type": "text",
+      "text": "AIMOST_WAKE {\"id\":\"w1\",\"to\":\"no-such-session-wcimpl\",\"text\":\"aimost dispatch → no-such-session-wcimpl: 1 new in inbox — /inbox\"}"
+     }
+    ]
+   },
+   {
+    "role": "system",
+    "content": [
+     {
+      "type": "text",
+      "text": "<hook context, redacted>"
+     }
+    ]
+   }
+  ]
+ }
+}
