@@ -2,8 +2,8 @@
 
 ## 1. The check (red first)
 
-- [ ] Write the failing tests first: `tests/test_questions.py` (OptionLength: 200 characters refused with the message, 25 passes, exactly 40 passes, 41 refused, Cyrillic and emoji counted as characters, a leading number or label passes, the message names the option number and the limit, a `.json` spec is checked too, several options over the limit are counted), `tests/test_post.py` (Asks: a long option on the command line exits 4 and posts nothing; a `--plain` text post is untouched; the sink path refuses a long option).
-- [ ] Add `OPTION_MAX = 40` beside `TITLE_MAX` in `src/aimost/questions.py` and the check in `check`, after the options-count check, as `AskError` code 4 with the message of `design.md` D3; the option is trimmed before it is counted and an option that is not a string is read as `str(option)`.
+- [x] Write the failing tests first: `tests/test_questions.py` (OptionLength: 200 characters refused with the message, 25 passes, exactly 40 passes, 41 refused, Cyrillic and emoji counted as characters, a leading number or label passes, the message names the option number and the limit, a `.json` spec is checked too, several options over the limit are counted), `tests/test_post.py` (Asks: a long option on the command line exits 4 and posts nothing; a `--plain` text post is untouched; the sink path refuses a long option).
+- [x] Add `OPTION_MAX = 40` beside `TITLE_MAX` in `src/aimost/questions.py` and the check in `check`, after the options-count check, as `AskError` code 4 with the message of `design.md` D3; the option is trimmed before it is counted and an option that is not a string is read as `str(option)`.
 
 Verify: `AIMOST_IT=0 python3 -m unittest tests.test_questions tests.test_post -v` — the check must catch: an option of 200 characters reaching a post, a limit counted in bytes (a Cyrillic label of 30 letters refused), an off-by-one at 40 or 41, a `.json` spec that skips the check, and a message that does not say the details belong in the post text.
 

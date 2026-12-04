@@ -44,6 +44,78 @@ class Spec(IsolatedTest):
         q.from_args(["x" * 300, "a", "b"])
 
 
+class OptionLength(IsolatedTest):
+    """A button is a short label (spec: questions, "A button is a short label…")."""
+
+    def refused(self, *opts, **kw):
+        with self.assertRaises(q.AskError) as e:
+            q.from_args(["Deploy now?", *opts])
+        self.assertEqual(e.exception.code, 4)
+        return str(e.exception)
+
+    def test_a_long_option_is_refused_with_the_message(self):
+        long = "Yes (Recommended): I will do A, then B, because " + "x" * 152
+        self.assertEqual(len(long), 200)
+        m = self.refused(long, "No")
+        self.assertIn("option 1", m)
+        self.assertIn("200 characters", m)
+        self.assertIn("at most 40", m)
+        self.assertIn("post text above the buttons", m)
+        self.assertIn("--rec 1", m)
+
+    def test_a_short_option_passes(self):
+        s = q.from_args(["Deploy now?", "x" * 25, "No"])
+        self.assertEqual(s["parts"][0]["options"][0], "x" * 25)
+
+    def test_the_limit_is_inclusive(self):
+        q.from_args(["Q?", "x" * 40, "b"])
+        self.refused("x" * 41, "b")
+        self.refused("a", "x" * 41)
+
+    def test_the_ends_are_trimmed_before_counting(self):
+        q.from_args(["Q?", "  " + "x" * 40 + "  ", "b"])
+
+    def test_characters_not_bytes(self):
+        q.from_args(["Q?", "д" * 40, "b"])
+        q.from_args(["Q?", "\U0001F600" * 40, "b"])
+        self.refused("д" * 41, "b")
+        self.refused("a", "д" * 30 + "я" * 11)
+
+    def test_a_non_string_option_is_read_as_text(self):
+        q.check({"parts": [{"title": "Q?", "options": [1, 2]}]})
+        with self.assertRaises(q.AskError):
+            q.check({"parts": [{"title": "Q?", "options": [10 ** 60, 2]}]})
+
+    def test_numbers_and_numbered_labels_pass(self):
+        s = q.from_args(["Q?", "1", "2", "3", "--rec", "1"])
+        self.assertEqual((s["parts"][0]["options"], s["parts"][0]["rec"]), (["1", "2", "3"], 1))
+        q.from_args(["Q?", "1. Deploy now (Recommended)", "2. Wait"])
+
+    def test_a_json_spec_is_checked(self):
+        f = self.tmp / "q.json"
+        f.write_text(json.dumps({"context": "c", "parts": [{"title": "t", "options": ["x" * 200, "y"]}]}))
+        with self.assertRaises(q.AskError) as e:
+            q.from_args([str(f)])
+        self.assertEqual(e.exception.code, 4)
+        with self.assertRaises(q.AskError):
+            q.check({"parts": [{"title": "t", "options": ["x" * 200, "y"]}]})
+
+    def test_the_message_names_the_option_and_the_limit(self):
+        m = self.refused("Yes", "Yes (Recommended): I will do A, then B, because of C and D", "No")
+        self.assertIn("option 2", m)
+        self.assertIn("(\"Yes (Recommended): I will do A, then B, …\")", m)
+        self.assertIn("at most 40", m)
+        self.assertNotIn("more", m.splitlines()[0])
+
+    def test_several_options_over_the_limit_are_counted(self):
+        m = self.refused("a" * 50, "b", "c" * 60, "d" * 70)
+        self.assertIn("option 1", m)
+        self.assertIn("and 2 more", m)
+
+    def test_a_huge_option_cannot_flood_the_message(self):
+        self.assertLess(len(self.refused("x" * 3000, "b")), 1000)
+
+
 class Render(unittest.TestCase):
     spec = {"context": "Release 2", "parts": [{"title": "Deploy?", "text": "why", "options": ["yes", "no"], "rec": 1},
                                               {"title": "Notify?", "text": "", "options": ["a", "b"]}]}

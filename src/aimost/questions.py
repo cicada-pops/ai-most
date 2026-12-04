@@ -22,6 +22,7 @@ from .textcheck import mentioned
 from .names import P
 
 TITLE_MAX = 300
+OPTION_MAX = 40   # a button label, in characters after trimming; no override (design D2)
 CUSTOM = "✍️ own answer"
 DISCUSS = "💬 discuss in DM"
 
@@ -77,6 +78,25 @@ def from_args(rest: List[str]) -> dict:
     return check(norm_rec(spec))
 
 
+def _check_options(options: list, item: int = 0) -> None:
+    """A button is a short label: the details of an option stand in the post text above (spec: questions)."""
+    over = [(n, str(o).strip()) for n, o in enumerate(options, 1) if len(str(o).strip()) > OPTION_MAX]
+    if not over:
+        return
+    n, text = over[0]
+    shown = text[:OPTION_MAX] + "…"
+    more = f" and {len(over) - 1} more" if len(over) > 1 else ""
+    raise AskError(
+        f"--ask: option {n}{f' of item {item}' if item else ''} is {len(text)} characters (\"{shown}\"){more}; "
+        f"a button label is at most {OPTION_MAX}.\n"
+        "The details of each option belong in the post text above the buttons, and the button carries a short label "
+        "or the option's number.\n"
+        "Good shape: the post text lists the options as a numbered list (\"1. <what and why> (Recommended)\", "
+        "\"2. …\"), the buttons are \"1\", \"2\", \"3\", and --rec 1 marks the recommended one.\n"
+        "In a .json spec the list goes into \"context\"; on the command line, post the list as a separate post in the "
+        "thread first.", 4)
+
+
 def check(spec: dict) -> dict:
     parts = spec.get("parts")
     if not isinstance(parts, list) or not parts:
@@ -84,6 +104,7 @@ def check(spec: dict) -> dict:
     for k, part in enumerate(parts, 1):
         if len(part.get("options") or []) < 2:
             raise AskError(f"--ask: item {k} needs at least two options")
+        _check_options(part["options"], k if len(parts) > 1 else 0)
         t = part.get("title") or ""
         if not t.strip():
             raise AskError(f"--ask: item {k} has no question (title)")
