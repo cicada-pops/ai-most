@@ -120,6 +120,7 @@ The password never reaches a line, and the held password file is not the journal
 
 `/user invite` under a new trigger `user`: Mattermost's own commands do not include it as far as known, and the operator registers it once (`aimost commands register`), which needs the slash command's token on the edge as for the others (Q12).
 Flags are `--email`, `--role`, `--channel` (repeatable); the positional is the login; `status` and `claim <request post id>` are the other subcommands.
+The words `status`, `claim` and `help` are the command's own: `/user invite status --email …` is answered with a message that such a login cannot be invited from the chat, not with the list of requests.
 The team is the team of the channel where the command was typed, as for `/bot add`.
 
 ## Probe of 04.12 (the disposable Mattermost 12.1.0: sign-up, mail and email verification off, no licence)
@@ -145,6 +146,8 @@ The stand was set to the chat host's settings in `tests/integration/compose.yaml
   `update_at` moves on a change but also on other things (a second sign-in moved it), so it is not a signal.
   `GET /users/{id}/audits` as an admin lists the person's own actions, and a change by the person leaves `attempted` and `completed` lines for `/api/v4/users/{id}/password` there.
   A change through `PUT /users/me/password` leaves the same two lines with the path `/api/v4/users/me/password`, in the person's own record.
+- The login.
+  The server accepts 1 to 64 characters of `a-z0-9._-` as a login with no rule on a leading digit, a leading or trailing dot or dash or a doubled dot (`GET /users/username/<login>` answers 404 for each, `POST /users` 201), refuses 65 characters and the reserved words (`all`, `channel`, `matterbot`, `system`) with 400, and accepts `status`, `claim` and `help`; the invitation's rule is the same, so the words of the command are the only logins the command cannot carry (D13).
 - What the edge's replacement does.
   `PUT /users/{id}/password` by the admin takes no current password, ends all the person's sessions, kills the old password and leaves no line in the person's audit record (the line is the admin's own).
 

@@ -902,6 +902,26 @@ class UserInvite(IsolatedTest):
         self.assertEqual(lines, [("/api/v4/users/me/password", "attempted"), ("/api/v4/users/me/password", "completed")])
         self.assertEqual(self.sign_in(name, pw + "A")[0], 200)
 
+    def test_probe_the_login_rule(self):
+        """The login rule of the server against the invitation's (review of #109, M8): 1 to 64 of a-z0-9._- with no
+        rule on a leading digit or on dots and dashes; ``GET /users/username/<login>`` answers 404 for every login
+        the rule lets through and 400 only for a reserved word or an invalid one."""
+        from aimost_admin.executor import NAME, RESERVED_LOGINS
+        for login in ("1abc", "9", "a.b", "a..b", "ab.", "ab-", "a_b", "x" * 58, "status", "claim", "help"):
+            self.assertTrue(NAME.fullmatch(login), login)
+            fresh = self.sfx + login                         # a login of the same shape nobody has (the stand is reused)
+            code, body = self.call(self.edge, "GET", f"/users/username/{fresh}")
+            self.assertEqual((code, body["id"]), (404, "app.user.get_by_username.app_error"), fresh)
+            code, body, *_ = self.make(name=fresh, email=f"m{self.sfx}{len(self.made)}@example.test")
+            self.assertEqual(code, 200, f"the server accepts {fresh}: {body}")
+        for login in RESERVED_LOGINS:
+            code, body = self.call(self.edge, "GET", f"/users/username/{login}")
+            self.assertEqual((code, body["id"]), (400, "api.context.invalid_body_param.app_error"), login)
+            self.assertEqual(self.make(name=login)[0], 400, login)
+        self.assertEqual(len(self.sfx + "x" * 58), 64)
+        self.assertEqual(self.make(name="x" * 65)[0], 400, "65 characters are refused by the server and by NAME")
+        self.assertFalse(NAME.fullmatch("x" * 65))
+
     def test_the_watch_on_a_real_server(self):
         """The sweep over the real server: a person who changed the password is recorded as `changed` and never burned;
         a person who did not is `burned` after the term (the clock is injected) and the old password stops signing in."""

@@ -577,7 +577,7 @@ USER_INVITE_HELP = ("`/user invite <login> --email <address> --role member --cha
                     "sees; every flag but `--channel` is needed, `--channel` is a public channel (at most 10) · "
                     "`/user invite status` — your requests and their state · "
                     "`/user invite claim <request post id>` — the confirmer who pressed takes the one-time password "
-                    "again, once")
+                    "again, once · `status`, `claim` and `help` are words of the command, not a login")
 USER_INVITE_USAGE = ("Usage: `/user invite <login> --email <address> --role member --channel <channel> [--channel …]` "
                      "· `/user invite status` · `/user invite claim <request post id>`")
 _INVITE_FLAGS = ("--email", "--role", "--channel")
@@ -608,8 +608,14 @@ def _invite_parse(args: List[str]):
     return args[0].lstrip("@").lower(), {"email": got["--email"], "role": got["--role"], "channels": channels}
 
 
+INVITE_WORDS = ("status", "claim", "help")
+
+
 def user_invite(call: Call) -> str:
     edge, args = call.edge, call.args
+    if args and args[0] in INVITE_WORDS and any(a.startswith("--") for a in args[1:]):
+        return ("`status`, `claim` or `help` are words of this command, not a login to invite — the first word after "
+                "`/user invite` is the login only when it is none of them; an operator makes such an account by hand.")
     if not args or args[0] == "help":
         return USER_INVITE_HELP
     from .connections import _split

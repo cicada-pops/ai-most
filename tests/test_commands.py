@@ -656,6 +656,20 @@ class UserInvite(test_admin.World):
         self.assertEqual(status.count("refused"), 4, status)
         self.assertIn("guest accounts", status)
 
+    def test_the_words_of_the_command_are_not_logins(self):
+        """Review of #109 (M8): ``/user invite status --email … --role member`` answered the list of requests, as if
+        the person had been asked for. The server accepts those logins, the command cannot carry them: say so."""
+        for word in ("status", "claim", "help"):
+            out = self.say(self.carol, self.cmd(login=word))
+            self.assertIn("words of this command", out, word)
+            self.assertIn("`status`, `claim` or `help`", out)
+            self.assertNotIn("Nothing recorded", out)
+            self.assertNotIn("Your invitations", out)
+        self.nothing_recorded()
+        self.assertEqual([j for j in self.journal() if j.get("result") == "refused"], [], "a usage answer, not an order")
+        self.assertIn("Nothing recorded", self.say(self.carol, "invite status"), "the subcommand itself still works")
+        self.assertIn("not a login", self.say(self.carol, "invite help"), "and the help says so")
+
     def test_the_origin_any_is_not_a_way_in(self):
         self.env["EDGE_ADMIN_ORIGINS"] = "user-invite=*"
         self.make_edge()
