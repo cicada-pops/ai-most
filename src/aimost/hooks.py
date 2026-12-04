@@ -297,7 +297,10 @@ def ask_guard(inp: dict) -> Result:
     return deny(inp, (
         f"🗨 aimost ask-guard: session «{name}» has a bot in chat — this blocking question is asked in Mattermost, not in "
         "the terminal.\nAsk with buttons and end the turn — the answer arrives in the inbox as an `answer` event:\n  "
-        f"{cmd} --ask \"@{who} {q or '<question>'}\" \"<option (recommended)>\" \"<option>\"…\nNo thread — `--channel "
+        f"{cmd} --ask \"@{who} {q or '<question>'}\" \"1\" \"2\" \"3\" --rec 1\nA button is a short label (at most 40 "
+        "characters): put what each option means in the post text above the buttons, as a numbered list "
+        "(\"1. <what and why> (Recommended)\", \"2. …\"), and let the buttons be the numbers; post that list first in the "
+        "thread, or in the \"context\" of a .json spec.\nNo thread — `--channel "
         "<role channel> --new-thread`, or the DM (no --channel/--thread). Several questions — `--ask <spec.json>`." + why))
 
 

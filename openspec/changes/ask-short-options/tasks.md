@@ -9,9 +9,9 @@ Verify: `AIMOST_IT=0 python3 -m unittest tests.test_questions tests.test_post -v
 
 ## 2. The callers and the hint
 
-- [ ] Write the failing test first: `tests/test_hooks.py` (the ask-guard hint shows the numbered list and number buttons and no longer shows `"<option (recommended)>"`).
-- [ ] Rewrite the hint in `src/aimost/hooks.py` and the usage in the module help of `src/aimost/cli_post.py`.
-- [ ] Run the questions the bridge makes itself: the existing tests of `prefixsuggest` and `link` stay green with no change.
+- [x] Write the failing test first: `tests/test_hooks.py` (the ask-guard hint shows the numbered list and number buttons and no longer shows `"<option (recommended)>"`).
+- [x] Rewrite the hint in `src/aimost/hooks.py` and the usage in the module help of `src/aimost/cli_post.py`.
+- [x] Run the questions the bridge makes itself: the existing tests of `prefixsuggest` and `link` stay green with no change.
 
 Verify: `AIMOST_IT=0 python3 -m unittest tests.test_hooks tests.test_questions tests.test_link -v` — the check must catch: a hint that still teaches a long option, and an internal question refused by the new limit.
 
