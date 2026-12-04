@@ -211,6 +211,7 @@ def _message(t: Turn, model: str) -> dict:
 
 _stats = {"refused_key": 0}
 _key = ""
+observer = None   # a callable (body, turn) — the live check watches the real harness through it; never set in service
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -275,6 +276,11 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send(200, b'{"input_tokens": 1}')
         t = decide(body)
         record(t)
+        if observer is not None:
+            try:
+                observer(body, t)
+            except Exception:
+                pass
         model = str(body.get("model") or STUB_MODEL)[:100]
         if body.get("stream") is True:
             out = "".join(f"event: {n_}\ndata: {json.dumps(d)}\n\n" for n_, d in _events(t, model)).encode()
@@ -380,6 +386,12 @@ def _shutdown_for_test() -> None:
         _server.shutdown()
         if _thread is not None:
             _thread.join(5)
+
+
+def launch_argv(claude: str, wake_id: str, to: str, text: str) -> List[str]:
+    """The courier's ``claude -p``: its own settings only, the bypass mode the model messenger had, the wake line."""
+    return [claude, "-p", "--settings", str(settings_path()), "--model", STUB_MODEL, "--permission-mode",
+            "bypassPermissions", prompt_line(wake_id, to, text)]
 
 
 def launch_env(base: Mapping[str, str]) -> Dict[str, str]:

@@ -53,7 +53,31 @@ def with_result(body: dict, result: str) -> dict:
     return b
 
 
-class Script(IsolatedTest):
+class Wire(IsolatedTest):
+    """A running courier over a real loopback socket."""
+
+    def setUp(self):
+        super().setUp()
+        self.port = wakecourier.start()
+        self.addCleanup(wakecourier.stop)
+        self.key = wakecourier.key()
+
+    def req(self, method="POST", path="/v1/messages", body=None, headers=None, raw=None, host=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        h = {"x-api-key": self.key, "content-type": "application/json"}
+        if headers is not None:
+            h = headers
+        if host:
+            h["Host"] = host
+        data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
+        conn.request(method, path, body=data, headers=h)
+        r = conn.getresponse()
+        out = (r.status, dict(r.getheaders()), r.read())
+        conn.close()
+        return out
+
+
+class Script(Wire):
     """The turn is a pure function of the request body."""
 
     def test_a_tool_list_without_sendmessage_gets_the_toolsearch_turn(self):
@@ -184,34 +208,6 @@ class Script(IsolatedTest):
         self.assertTrue(line.startswith("AIMOST_WAKE {"))
         b = {"messages": [{"role": "user", "content": line}], "tools": [{"name": "SendMessage"}]}
         self.assertEqual(wakecourier.decide(b).input, {"to": "peer", "message": f"{PREFIX} peer: 3 new in inbox — /inbox"})
-
-
-class Wire(IsolatedTest):
-    """A running courier over a real loopback socket."""
-
-    def setUp(self):
-        super().setUp()
-        self.port = wakecourier.start()
-        self.addCleanup(wakecourier.stop)
-        self.key = wakecourier.key()
-
-    def req(self, method="POST", path="/v1/messages", body=None, headers=None, raw=None, host=None):
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
-        h = {"x-api-key": self.key, "content-type": "application/json"}
-        if headers is not None:
-            h = headers
-        if host:
-            h["Host"] = host
-        data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
-        conn.request(method, path, body=data, headers=h)
-        r = conn.getresponse()
-        out = (r.status, dict(r.getheaders()), r.read())
-        conn.close()
-        return out
-
-
-class Script2(Wire):
-    """The two answer shapes and ``count_tokens``."""
 
     def sse(self, raw: bytes):
         events = []

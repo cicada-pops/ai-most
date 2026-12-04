@@ -10,8 +10,15 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
+import sys
+import tempfile
 import unittest
 from pathlib import Path
+
+SRC = str(Path(__file__).resolve().parent.parent / "src")
+if SRC not in sys.path:
+    sys.path.insert(0, SRC)
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "wakecourier"
 TURNS = ("01-toolsearch", "02-sendmessage", "03-final")
@@ -42,6 +49,12 @@ def tool_names(req: dict) -> list:
 def tool_uses(req: dict) -> list:
     return [b["name"] for m in req["body"]["messages"] if m["role"] == "assistant" and isinstance(m["content"], list)
             for b in m["content"] if b.get("type") == "tool_use"]
+
+
+def facts(body: dict) -> tuple:
+    """What a turn's request means to the script: the loader offered, the tool offered, the tools used so far."""
+    names = [t["name"] for t in body["tools"]]
+    return ("ToolSearch" in names, "SendMessage" in names, tuple(tool_uses({"body": body})))
 
 
 class Capture(unittest.TestCase):
@@ -81,6 +94,62 @@ class Capture(unittest.TestCase):
         """The harness injects a hook's context as a message with the role ``system``: the script must tolerate it."""
         roles = [m["role"] for m in fixture("03-final")["body"]["messages"]]
         self.assertIn("system", roles)
+
+
+@unittest.skipUnless(LIVE, "set AIMOST_LIVE_CLAUDE=1 to run the real claude at the courier")
+class Live(unittest.TestCase):
+    """The real ``claude -p`` at the courier. It never addresses a real session by itself."""
+
+    def setUp(self):
+        from aimost import wakecourier
+        self.wc = wakecourier
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self._old = os.environ.get("AIMOST_STATE_DIR")
+        os.environ["AIMOST_STATE_DIR"] = str(Path(self._tmp.name) / "state")
+        self.addCleanup(self._restore)
+        self.seen = []
+        wakecourier.observer = lambda body, turn: self.seen.append((body, turn))
+        self.addCleanup(wakecourier.stop)
+        self.addCleanup(setattr, wakecourier, "observer", None)
+        wakecourier.start()
+
+    def _restore(self):
+        if self._old is None:
+            os.environ.pop("AIMOST_STATE_DIR", None)
+        else:
+            os.environ["AIMOST_STATE_DIR"] = self._old
+
+    def wake(self, to: str) -> str:
+        """Run the real harness at the courier as the dispatcher does; the verdict the courier reached."""
+        wid = self.wc.new_wake_id()
+        cwd = Path(self._tmp.name) / "wake"
+        cwd.mkdir(exist_ok=True)
+        argv = self.wc.launch_argv(os.environ.get("AIMOST_CLAUDE_BIN") or "claude", wid, to,
+                                   f"aimost dispatch → {to}: 1 new in inbox — /inbox")
+        subprocess.run(argv, cwd=str(cwd), env=self.wc.launch_env(os.environ), stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90)
+        v = self.wc.take(wid)
+        self.assertIsNotNone(v, "the harness never reached the courier or never ended its turn")
+        self.assertEqual(self.wc.stats()["refused_key"], 0, "the courier saw a credential other than its dummy key")
+        return v[0]
+
+    def test_a_missing_target(self):
+        self.assertEqual(self.wake("no-such-session-aimost-live"), "target")
+
+    def test_the_harness_still_gives_the_recorded_turns(self):
+        """The recorded answer is one the harness gives today: the same three requests, in the same order."""
+        self.wake("no-such-session-aimost-live")
+        want = [facts(fixture(n)["body"]) for n in TURNS]
+        got = [facts(b) for b, t in self.seen if t.verdict is not None or t.tool is not None]
+        self.assertEqual(got, want)
+        self.assertEqual([t.tool or t.verdict for _, t in self.seen],
+                         ["ToolSearch", "SendMessage", "target"])
+
+    @unittest.skipUnless(os.environ.get("AIMOST_LIVE_CLAUDE_PEER"),
+                         "set AIMOST_LIVE_CLAUDE_PEER=<a live idle session> to deliver one real wake to it")
+    def test_wake_a_real_peer(self):
+        self.assertEqual(self.wake(os.environ["AIMOST_LIVE_CLAUDE_PEER"]), "ok")
 
 
 if __name__ == "__main__":

@@ -19,3 +19,5 @@ An idea becomes a change only through its own proposal; rejected ideas are not k
 - 2026-12-04 — `user-invite` by email (the second way): it needs SMTP on the chat host (a server, a sender, the secret in the vault, an outbound port, SPF and DKIM) and `EnableEmailInvitations`, both off today; it waits for the owner's decision to set up mail, and would reuse the card, limits, masking and journal.
   The invitation link is not offered (the maintainer, 04.12: it is a key).
 - 2026-12-04 — `user-invite` guest role: needs a licensed host (guest accounts are a paid feature, off on the chat host); then the guest is demoted before it joins the team and needs at least one channel.
+- 2026-12-04 — wake courier version guard: the installed `claude --version` is read once per dispatcher start and after a courier failure, so a harness updated under a running dispatcher keeps the old recorded version until a start or a failure; an hourly re-read would name the change sooner.
+- 2026-12-04 — wake courier: `count_tokens` is answered, but `claude` 2.1.329 never calls it in a wake, so no recorded request covers it; record one when a harness version sends it.

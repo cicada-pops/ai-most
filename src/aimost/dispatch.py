@@ -864,9 +864,8 @@ def _courier_wake(box: inbox.Inbox, n: int, name: str) -> str:
     _version_change()
     try:
         wakecourier.start()
-        argv = [claude_bin(), "-p", "--settings", str(wakecourier.settings_path()), "--model", wakecourier.STUB_MODEL,
-                "--permission-mode", "bypassPermissions",
-                wakecourier.prompt_line(wid, name, f"{turn_origin.WAKE_PREFIX} {name}: {n} new in inbox — /inbox")]
+        argv = wakecourier.launch_argv(claude_bin(), wid, name,
+                                       f"{turn_origin.WAKE_PREFIX} {name}: {n} new in inbox — /inbox")
         rc = wake_run(name, argv, cwd=_wake_dir(), timeout=wake_timeout(), env=wakecourier.launch_env(os.environ))
         v = wakecourier.take(wid)
     except OSError as e:

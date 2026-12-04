@@ -34,8 +34,8 @@ Verify: `AIMOST_IT=0 python3 -m unittest tests.test_dispatch.WakeAlert tests.tes
 
 ## 4. Live check, docs and the spec gates
 
-- [ ] `tests/test_live_claude.py` (Live.test_wake_a_real_peer, Live.test_a_missing_target): skipped unless `AIMOST_LIVE_CLAUDE=1`; starts the courier, runs the real `claude -p` at it, asserts the verdicts and that the stub saw no credential other than the dummy key.
-- [ ] The lines in `docs/backlog.md` for anything set aside; the glossary entry for the courier when the spec is applied.
-- [ ] Spec gates green after the delta is applied.
+- [x] `tests/test_live_claude.py` (Live.test_wake_a_real_peer, Live.test_a_missing_target): skipped unless `AIMOST_LIVE_CLAUDE=1`; starts the courier, runs the real `claude -p` at it, asserts the verdicts and that the stub saw no credential other than the dummy key.
+- [x] The lines in `docs/backlog.md` for anything set aside; the glossary entry for the courier when the spec is applied.
+- [x] Spec gates green after the delta is applied.
 
 Verify: `AIMOST_LIVE_CLAUDE=1 python3 -m unittest tests.test_live_claude -v` and `AIMOST_IT=0 python3 -m unittest tests.test_glossary tests.test_openspec_shape tests.test_prose_lines -v` — the check must catch: a live wake that does not reach a real idle peer, a courier that answers when the harness offers another credential, and a requirement without its `Test:` line.
