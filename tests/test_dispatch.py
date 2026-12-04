@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import time
 import unittest
 from pathlib import Path
@@ -15,7 +16,7 @@ from unittest import mock
 
 from fakes import SessionTest
 
-from aimost import adapters, dispatch, inbox, paths
+from aimost import adapters, dispatch, inbox, paths, turn_origin, wakecourier
 from aimost.adapters import codex as codex_adapter
 
 
@@ -25,6 +26,8 @@ class DispatchTest(SessionTest):
         self.fake_claude()
         os.environ["AIMOST_WAKE_MIN_S"] = "0"
         os.environ["AIMOST_WAKE_NO_SCOPE"] = "1"
+        os.environ["AIMOST_WAKE_COURIER"] = "model"   # the idle tests of the model messenger; ``Courier`` unsets it
+        self.addCleanup(wakecourier.stop)
         paths.config_dir().mkdir(parents=True)
         self.wake_list("steward")
         self.sid = self.session("steward", sid="SID-1")
@@ -58,6 +61,73 @@ class DispatchTest(SessionTest):
             return (self.tmp / "posted").read_text()
         except FileNotFoundError:
             return ""
+
+
+SEP = "\x1f"
+
+HARNESS = r"""#!%(py)s
+# a fake ``claude``: ``agents --json`` and ``--version`` from files; a ``-p`` launch at the courier's settings plays the
+# harness (a streaming conversation with the base URL in the settings, the mode in ./mode); any other ``-p`` is a model
+# messenger (exit code from ./model_rc). Every launch is logged to ./calls, its credential-bearing environment to ./env.
+import http.client, json, os, sys, time
+d = os.path.dirname(os.path.abspath(__file__))
+a = sys.argv[1:]
+def f(n, default=""):
+    try:
+        return open(d + "/" + n).read().strip()
+    except OSError:
+        return default
+if a[:1] == ["agents"]:
+    sys.stdout.write(f("agents.json", "[]")); sys.exit(0)
+if a[:1] == ["--version"]:
+    print(f("version", "2.1.329 (Claude Code)")); sys.exit(0)
+open(d + "/calls", "a").write(" ".join(a) + " @" + os.getcwd() + "\n")
+if "-p" not in a:
+    sys.exit(0)
+seen = {k: v for k, v in os.environ.items() if k.startswith(("ANTHROPIC_", "CLAUDE_CODE_OAUTH", "AIMOST_ROLE"))}
+open(d + "/env", "a").write(json.dumps(seen) + "\n")
+st = a[a.index("--settings") + 1] if "--settings" in a else ""
+if not st.endswith("courier-settings.json"):
+    sys.exit(int(f("model_rc", "0")))
+mode = f("mode", "ok")
+if mode == "down":
+    sys.exit(1)
+if mode == "hang":
+    time.sleep(30)
+env = json.load(open(st))["env"]
+host, port = env["ANTHROPIC_BASE_URL"][len("http://"):].split(":")
+tools = [{"name": "Bash"}] + ([] if mode == "noloader" else [{"name": "ToolSearch"}])
+msgs = [{"role": "user", "content": [{"type": "text", "text": a[-1]}]}]
+for _ in range(6):
+    c = http.client.HTTPConnection(host, int(port), timeout=20)
+    c.request("POST", "/v1/messages?beta=true", json.dumps({"model": a[a.index("--model") + 1], "stream": True,
+              "messages": msgs, "tools": tools}), {"x-api-key": env["ANTHROPIC_API_KEY"], "content-type": "application/json"})
+    r = c.getresponse()
+    raw = r.read().decode()
+    if r.status != 200:
+        print("HTTP", r.status); sys.exit(0)
+    block, text, frag = None, "", ""
+    for chunk in raw.strip().split("\n\n"):
+        data = json.loads(chunk.split("\n")[1][6:])
+        if data["type"] == "content_block_start":
+            block = data["content_block"]
+        elif data["type"] == "content_block_delta":
+            text += data["delta"].get("text", "")
+            frag += data["delta"].get("partial_json", "")
+    if block["type"] == "text":
+        print(text); sys.exit(0)
+    inp = json.loads(frag)
+    msgs.append({"role": "assistant", "content": [{"type": "tool_use", "id": block["id"], "name": block["name"], "input": inp}]})
+    if block["name"] == "ToolSearch":
+        tools.append({"name": "SendMessage"})
+        res = [{"type": "tool_reference", "tool_name": "SendMessage"}]
+    else:
+        open(d + "/delivered", "a").write(json.dumps(inp, ensure_ascii=False) + "\n")
+        body = {"ok": {"success": True, "message": "sent " + "x" * 2000},
+                "target": {"success": False, "message": "No agent named '%%s' is reachable." %% inp["to"]}}.get(mode)
+        res = [{"type": "text", "text": json.dumps(body) if body else "permission denied"}]
+    msgs.append({"role": "user", "content": [{"type": "tool_result", "tool_use_id": block["id"], "content": res}]})
+"""
 
 
 class WakeAlert(DispatchTest):
@@ -94,6 +164,148 @@ class WakeAlert(DispatchTest):
         self.assertEqual(self.posted().count("in a row"), 1, "a fresh streak below the threshold after a reset")
         self.once(**env)
         self.assertEqual(self.posted().count("in a row"), 2, "a new full streak alerts again")
+
+
+class Courier(DispatchTest):
+    """The idle wake goes through the courier, not a model (delivery: "The idle wake is sent through a local courier")."""
+
+    def setUp(self):
+        super().setUp()
+        os.environ.pop("AIMOST_WAKE_COURIER")
+        exe = self.tmp / "claude" / "claude"
+        exe.write_text(HARNESS % {"py": sys.executable})
+        exe.chmod(0o755)
+        self.set_agents([{"name": "steward", "sessionId": "SID-1", "status": "idle"}])
+
+    def mode(self, m):
+        (self.tmp / "claude" / "mode").write_text(m)
+
+    def file(self, n):
+        try:
+            return (self.tmp / "claude" / n).read_text()
+        except FileNotFoundError:
+            return ""
+
+    def streaks(self):
+        try:
+            return json.loads((paths.inbox_dir() / "wake-failures.json").read_text())
+        except OSError:
+            return {}
+
+    def streak(self, kind):
+        return (self.streaks().get("steward" + SEP + kind) or {}).get("streak", 0)
+
+    def p_calls(self):
+        """How many ``claude -p`` launches were made (``-p`` alone: ``--permission-mode`` contains it)."""
+        return sum(1 for x in self.calls().splitlines() if x.startswith("-p "))
+
+    def wake_n(self, times=1, **env):
+        """``times`` passes, each with a new inbox line (a launched wake is not repeated without one)."""
+        for _ in range(times):
+            self.box.put("more", via="chan9")
+            self.once(**env)
+
+    def test_an_idle_wake_goes_through_the_courier(self):
+        self.once()
+        delivered = [json.loads(x) for x in self.file("delivered").splitlines()]
+        self.assertEqual(delivered, [{"to": "steward", "message": f"{turn_origin.WAKE_PREFIX} steward: 1 new in inbox — /inbox"}])
+        self.assertIn("wake steward (1) — message", self.dlog())
+        self.assertEqual(self.n("--model haiku"), 0, "no model messenger")
+        self.assertNotIn("Load tools via ToolSearch", self.calls(), "no prompt for a model")
+        self.assertEqual(self.streaks(), {})
+        self.once(AIMOST_WAKE_VERIFY_S="0")
+        self.assertIn("NOT read within", self.dlog(), "the wake is verified by the cursor as before")
+
+    def test_the_model_messenger_by_choice(self):
+        self.once(AIMOST_WAKE_COURIER="model")
+        self.assertEqual(self.n("-p --model haiku"), 1)
+        self.assertIn("named 'steward'", self.calls())
+        self.assertFalse(wakecourier.alive(), "the courier is not started")
+        self.assertFalse(wakecourier.settings_path().exists())
+        self.assertEqual(self.file("delivered"), "")
+
+    def test_the_courier_launch_carries_no_credential_and_no_role_settings(self):
+        settings = self.tmp / "settings"
+        settings.write_text('#!/bin/sh\necho "$2" >> %s/resolver\necho \'{"env":{"X":"1"}}\'\n' % self.tmp)
+        settings.chmod(0o755)
+        self.once(ANTHROPIC_API_KEY="real-key", CLAUDE_CODE_OAUTH_TOKEN="real-oauth",
+                  AIMOST_WAKE_ARGS="--settings /home/go/go.json", AIMOST_WAKE_SETTINGS=f"{settings} settings")
+        calls = self.calls()
+        self.assertIn(f"--settings {wakecourier.settings_path()}", calls)
+        self.assertEqual(calls.count("--settings"), 1)
+        self.assertNotIn("go.json", calls)
+        self.assertNotIn('"X"', calls)
+        self.assertFalse((self.tmp / "resolver").exists(), "the role's settings resolver is behind the model path")
+        env = self.file("env")
+        self.assertEqual(env.strip(), "{}", "no ANTHROPIC_*, no OAuth token, no role")
+        self.assertNotIn("real-", env + calls)
+        self.assertIn("--permission-mode bypassPermissions", calls)
+        self.assertTrue(self.file("delivered"), "the wake itself was delivered")
+
+    def test_the_courier_runs_in_the_private_wake_directory_in_one_call(self):
+        self.once()
+        self.assertEqual(self.p_calls(), 1)
+        self.assertIn(f"@{paths.state_dir() / 'wake'}\n", self.calls())
+
+    def test_a_courier_fault_falls_back_to_the_model(self):
+        for m in ("garbage", "noloader", "down"):
+            self.mode(m)
+            self.wake_n()
+        self.assertEqual(self.streak("courier"), 3)
+        self.assertEqual(self.n("-p --model haiku"), 3, "the model messenger woke the session in the same pass")
+        self.assertEqual(self.streak("-p"), 0)
+        self.assertEqual(self.dlog().count("woken by the model messenger"), 3)
+        self.assertRegex(self.dlog(), r"wake steward \(3\) — message")
+
+    def test_a_courier_fault_streak_alerts_while_the_fallback_succeeds(self):
+        self.mode("garbage")
+        self.wake_n(4)
+        self.assertEqual(self.posted(), "")
+        self.wake_n(1)
+        self.assertRegex(self.dlog(), r"ALERT wake steward: 5 failures in a row \(courier\)")
+        self.assertEqual(self.posted().count("(courier)"), 1)
+        self.wake_n(1)
+        self.assertEqual(self.posted().count("(courier)"), 1, "inside the cooldown")
+        self.assertEqual(self.n("-p --model haiku"), 6, "every wake was still delivered")
+
+    def test_a_courier_that_times_out_is_a_fault(self):
+        self.mode("hang")
+        t = time.time()
+        self.once(AIMOST_WAKE_TIMEOUT_S="1")
+        self.assertLess(time.time() - t, 20)
+        self.assertEqual((self.streak("courier"), self.n("-p --model haiku")), (1, 1))
+
+    def test_a_model_fallback_that_fails_too_is_the_wakes_failure(self):
+        self.mode("garbage")
+        (self.tmp / "claude" / "model_rc").write_text("1")
+        self.once()
+        self.assertEqual((self.streak("courier"), self.streak("-p")), (1, 1))
+        self.assertIn("claude -p failed, retry on the next pass", self.dlog())
+        self.once()
+        self.assertEqual(self.n("-p --model haiku"), 2, "retried on the next pass")
+
+    def test_a_missing_target_is_not_retried_through_the_model(self):
+        self.mode("target")
+        self.once()
+        self.assertEqual(self.n("--model haiku"), 0)
+        self.assertEqual(self.p_calls(), 1)
+        self.assertEqual((self.streak("-p"), self.streak("courier")), (1, 0))
+        self.assertRegex(self.dlog(), r"wake steward \(1\) — claude -p failed.*No agent named 'steward' is reachable")
+        self.once()
+        self.assertEqual(self.p_calls(), 2, "retried on the next pass, as a failed wake is")
+
+    def test_a_courier_success_resets_the_streaks_of_both_kinds(self):
+        (paths.private_dir(paths.inbox_dir()) / "wake-failures.json").write_text(json.dumps({
+            "steward" + SEP + "courier": {"streak": 3, "alerted": 0}, "steward" + SEP + "-p": {"streak": 2, "alerted": 0}}))
+        self.once()
+        self.assertEqual(self.streaks(), {})
+
+    def test_the_courier_is_started_once_and_serves_every_wake(self):
+        self.once()
+        port = wakecourier.address()[1]
+        self.wake_n(1)
+        self.assertEqual(wakecourier.address()[1], port)
+        self.assertEqual(len(self.file("delivered").splitlines()), 2)
 
 
 class Wake(DispatchTest):
@@ -252,9 +464,6 @@ class Wake(DispatchTest):
         self.once()
         self.assertEqual(self.posted(), "")
         self.assertIn("nobody to wake — it is not in the wake list", self.dlog())
-
-
-SEP = "\x1f"
 
 
 class Policy(DispatchTest):

@@ -7,9 +7,13 @@ closed launch is a harness adapter's (``adapters``: the command that resumes the
 the bridge's Claude Code support — the live-session list (``claude agents --json``), the ``claude -p`` message nudge, the
 busy-path transcript reads and the ``crossSessionInbound`` hint — and the policy around any launch:
 
-    live and idle (``claude agents --json``: status idle) → an inter-session message "N new in inbox — /inbox", sent by a
-        short ``claude -p`` on a cheap model with SendMessage — the standard path, independent of the terminal; the
-        messenger carries ``$AIMOST_WAKE_ARGS`` and the role's ``--settings`` too, so it runs where the role runs;
+    live and idle (``claude agents --json``: status idle) → an inter-session message "N new in inbox — /inbox", sent by
+        a ``claude -p`` whose model is the courier (``wakecourier``: a loopback server that plays the one scripted turn,
+        no tokens, no provider) — the standard path, independent of the terminal. A target that refuses is the wake's
+        failure; a fault of the courier itself (the harness changed its protocol) is a failure of kind ``courier`` and
+        the same pass goes on with the model messenger — a short ``claude -p`` on a cheap model, which carries
+        ``$AIMOST_WAKE_ARGS`` and the role's ``--settings`` so it runs where the role runs; ``AIMOST_WAKE_COURIER=model``
+        makes it the only path;
     live and busy → nothing (the hook delivers), unless the turn has ended (the transcript's last meaningful record is
         the end of a turn) or the transcript has been silent for AIMOST_BUSY_QUIET_S (120 s): "busy" is then background
         work after the turn, and the session is woken as idle;
@@ -56,7 +60,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
-from . import activity, adapters, connections, inbox, paths, turn_origin
+from . import activity, adapters, connections, inbox, paths, turn_origin, wakecourier
 
 MODEL_RE = re.compile(r"^[a-z0-9][a-z0-9.-]*$")
 
@@ -662,35 +666,8 @@ def _one(box: inbox.Inbox, n: int, agents: Optional[list], entry: dict) -> None:
             log(f"{name}: busy, but the transcript has been silent for {age} s — waking by message")
     if st == "busy":
         return
-    settings = ""
-    if os.environ.get("AIMOST_WAKE_SETTINGS"):
-        try:
-            r = subprocess.run(shlex.split(os.environ["AIMOST_WAKE_SETTINGS"]) + [name], capture_output=True,
-                               text=True, timeout=10)
-            settings = r.stdout.strip() if r.returncode == 0 else ""
-        except (OSError, subprocess.TimeoutExpired):
-            settings = ""
     if st == "idle":
-        model = os.environ.get("AIMOST_WAKE_MODEL", "haiku")
-        prompt = (f"Load tools via ToolSearch 'select:SendMessage,ListAgents'. Send exactly one SendMessage to the local "
-                  f"session named '{name}' with text: '{turn_origin.WAKE_PREFIX} {name}: {n} new in inbox — /inbox'. "
-                  "Reply only 'done' or the error.")
-        # the messenger must live where the role's sessions live — on another provider it wakes the subscription, not the role
-        argv = [claude_bin(), "-p"] + shlex.split(os.environ.get("AIMOST_WAKE_ARGS", "")) + \
-            ["--model", model, "--permission-mode", "bypassPermissions"]
-        if settings:
-            argv += ["--settings", settings]
-        argv.append(prompt)
-        rc = wake_run(name, argv, cwd=paths.private_dir(paths.state_dir() / "wake").as_posix(), timeout=120)
-        if rc != 0:
-            log(f"wake {name} ({n}) — claude -p failed, retry on the next pass")
-            wake_failed(name, "-p", box, n)
-            _write(woke, prev, now)
-            return
-        wake_ok(name, "-p")
-        log(f"wake {name} ({n}) — message")
-        _write(woke, total, now)
-        armed(box, "message")
+        _wake_idle(box, n, name, prev, total, now, woke)
         return
     # nobody alive: launch through the entry's adapter as `relaunch` allows, or tell the owner
     if not registered:
@@ -710,7 +687,7 @@ def _one(box: inbox.Inbox, n: int, agents: Optional[list], entry: dict) -> None:
                adapters.hint_of(mod, name))
         _write(woke, total, now, "orphan")
         return
-    plan = adapters.attempt(box, entry, n, adapters.owner_flags(settings), mod=mod)
+    plan = adapters.attempt(box, entry, n, adapters.owner_flags(_role_settings(name)), mod=mod)
     if plan.kind == "failed":   # logged and fed to the streak by `attempt`; retried on the next pass
         _write(woke, prev, now)
         return
@@ -742,6 +719,93 @@ def _one(box: inbox.Inbox, n: int, agents: Optional[list], entry: dict) -> None:
         log(f"wake {name} — {aname} launch failed to start, retry on the next pass")
         wake_failed(name, adapters.KIND, box, n)
         _write(woke, prev, now)
+
+
+def _role_settings(name: str) -> str:
+    """The ``--settings`` file the owner's resolver (``AIMOST_WAKE_SETTINGS``) names for a role, or empty — for the launches
+    that talk to a provider (the model messenger and the closed-session ones), never for the courier."""
+    if not os.environ.get("AIMOST_WAKE_SETTINGS"):
+        return ""
+    try:
+        r = subprocess.run(shlex.split(os.environ["AIMOST_WAKE_SETTINGS"]) + [name], capture_output=True,
+                           text=True, timeout=10)
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def _wake_idle(box: inbox.Inbox, n: int, name: str, prev: int, total: int, now: int, woke: Path) -> None:
+    """The message to a live idle session: by the courier, and by the model messenger only when the owner chose it
+    (``AIMOST_WAKE_COURIER=model``) or the courier itself is at fault (the harness changed what it sends or expects)."""
+    if os.environ.get("AIMOST_WAKE_COURIER") != "model":
+        res = _courier_wake(box, n, name)
+        if res == "ok":
+            wake_ok(name, "-p")
+            wake_ok(name, "courier")
+            log(f"wake {name} ({n}) — message")
+            _write(woke, total, now)
+            armed(box, "message")
+            return
+        if res != "fault":   # the target refused: a model would meet the same refusal and spend tokens
+            log(f"wake {name} ({n}) — claude -p failed ({res}), retry on the next pass")
+            wake_failed(name, "-p", box, n)
+            _write(woke, prev, now)
+            return
+        log(f"wake {name} ({n}) — the courier is at fault, woken by the model messenger instead")
+    model = os.environ.get("AIMOST_WAKE_MODEL", "haiku")
+    prompt = (f"Load tools via ToolSearch 'select:SendMessage,ListAgents'. Send exactly one SendMessage to the local "
+              f"session named '{name}' with text: '{turn_origin.WAKE_PREFIX} {name}: {n} new in inbox — /inbox'. "
+              "Reply only 'done' or the error.")
+    # the messenger must live where the role's sessions live — on another provider it wakes the subscription, not the role
+    argv = [claude_bin(), "-p"] + shlex.split(os.environ.get("AIMOST_WAKE_ARGS", "")) + \
+        ["--model", model, "--permission-mode", "bypassPermissions"]
+    settings = _role_settings(name)
+    if settings:
+        argv += ["--settings", settings]
+    argv.append(prompt)
+    rc = wake_run(name, argv, cwd=_wake_dir(), timeout=120)
+    if rc != 0:
+        log(f"wake {name} ({n}) — claude -p failed, retry on the next pass")
+        wake_failed(name, "-p", box, n)
+        _write(woke, prev, now)
+        return
+    wake_ok(name, "-p")
+    log(f"wake {name} ({n}) — message")
+    _write(woke, total, now)
+    armed(box, "message")
+
+
+def _wake_dir() -> str:
+    return paths.private_dir(paths.state_dir() / "wake").as_posix()
+
+
+def _courier_wake(box: inbox.Inbox, n: int, name: str) -> str:
+    """One wake through the courier: ``ok``; the tool result of a refusal (the target is at fault — a missing session);
+    or ``fault`` (the courier is — no verdict, a protocol verdict, a launch that never reached it), already counted as
+    a failure of kind ``courier``. The outcome is the courier's verdict, never the exit code of ``claude -p``."""
+    wid = wakecourier.new_wake_id()
+    try:
+        wakecourier.start()
+        argv = [claude_bin(), "-p", "--settings", str(wakecourier.settings_path()), "--model", wakecourier.STUB_MODEL,
+                "--permission-mode", "bypassPermissions",
+                wakecourier.prompt_line(wid, name, f"{turn_origin.WAKE_PREFIX} {name}: {n} new in inbox — /inbox")]
+        rc = wake_run(name, argv, cwd=_wake_dir(), timeout=wake_timeout(), env=wakecourier.launch_env(os.environ))
+        v = wakecourier.take(wid)
+    except OSError as e:
+        rc, v = 127, None
+        why = f"the courier did not start ({e})"
+    else:
+        why = ""
+    if v is not None and v[0] == "ok":
+        return "ok"
+    if v is not None and v[0] == "target":
+        return v[1] or "no detail"
+    if not why:
+        why = f"protocol: {v[1]}" if v is not None else \
+            (f"claude -p timed out after {wake_timeout():g} s" if rc == 124 else f"no verdict, claude -p exit {rc}")
+    log(f"wake {name} — courier fault: {why}")
+    wake_failed(name, "courier", box, n)
+    return "fault"
 
 
 def _adapter_live(box: inbox.Inbox, n: int, mod, aname: str, prev: int, now: int) -> str:

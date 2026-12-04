@@ -17,10 +17,10 @@ Verify: `AIMOST_IT=0 python3 -m unittest tests.test_wakecourier -v` — the chec
 
 ## 2. The dispatcher uses it (red first)
 
-- [ ] Write the failing tests first: `tests/test_dispatch.py` (Courier: a wake through a fake `claude` that speaks to the stub, no prompt reaches a provider, `AIMOST_WAKE_COURIER=model` keeps the old argv, the provider flags are absent from the courier launch and present on the model one).
-- [ ] The idle branch: start the courier lazily, mint a wake id, build the courier argv (`-p`, its own `--settings`, `--permission-mode bypassPermissions`, the prompt line `AIMOST_WAKE {json}`) and its environment (the dispatcher's, without any `ANTHROPIC_*`, `CLAUDE_CODE_OAUTH_TOKEN` and cloud-provider switches), run it through `wake_run`, read the verdict.
-- [ ] Classify: `ok` is the wake; a refused target is the wake's failure (kind `-p`, no fallback); no verdict, a protocol verdict or a launch that never reached the courier is a courier fault, kind `courier`, then the model messenger runs in the same pass.
-- [ ] Move the resolution of `AIMOST_WAKE_SETTINGS` and `AIMOST_WAKE_ARGS` behind the model path.
+- [x] Write the failing tests first: `tests/test_dispatch.py` (Courier: a wake through a fake `claude` that speaks to the stub, no prompt reaches a provider, `AIMOST_WAKE_COURIER=model` keeps the old argv, the provider flags are absent from the courier launch and present on the model one).
+- [x] The idle branch: start the courier lazily, mint a wake id, build the courier argv (`-p`, its own `--settings`, `--permission-mode bypassPermissions`, the prompt line `AIMOST_WAKE {json}`) and its environment (the dispatcher's, without any `ANTHROPIC_*`, `CLAUDE_CODE_OAUTH_TOKEN` and cloud-provider switches), run it through `wake_run`, read the verdict.
+- [x] Classify: `ok` is the wake; a refused target is the wake's failure (kind `-p`, no fallback); no verdict, a protocol verdict or a launch that never reached the courier is a courier fault, kind `courier`, then the model messenger runs in the same pass.
+- [x] Move the resolution of `AIMOST_WAKE_SETTINGS` and `AIMOST_WAKE_ARGS` behind the model path.
 
 Verify: `AIMOST_IT=0 python3 -m unittest tests.test_dispatch -v` — the check must catch: a wake prompt or a credential reaching a fake provider, a refused target retried through the model, a courier fault that wakes nobody, a courier launch that carries the role's `--settings`, and a courier success counted as a model one.
 
