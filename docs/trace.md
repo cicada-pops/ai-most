@@ -1,0 +1,72 @@
+# Why was it not delivered or woken
+
+The bridge keeps a [decision log](glossary.md#decision-log): one line for every decision it takes about a post, with the reason.
+`aimost trace` reads it, together with the role's inbox files, and ends with one sentence that answers the question.
+The log is on by default, lives in `~/.local/state/aimost/trace/`, holds at most about 6 MiB, and carries no message text beyond an 80-character preview with secrets and addresses removed.
+
+## The three commands
+
+```
+aimost trace <post-id>
+```
+
+The story of one post, role by role, ending with the sentence `=> not woken: …` or `=> not delivered: …`.
+Take the id from the post's link in the chat.
+
+```
+aimost trace <role> --since 2h
+```
+
+The role's present state first (mode and where it comes from, unread count, last event, last wake), then every decision about it in the period.
+Without `--since` the period is the last 24 hours.
+
+```
+aimost trace <thread-id>
+```
+
+Every post of the thread and what became of each.
+
+An argument that is both a role name and an id in the log is refused until `--as role` or `--as id` says which.
+`--json` prints the matching records unchanged, `--conn <name>` keeps one connection, `--limit <N>` the newest N lines.
+The command exits 0 when it found something, 1 when it found nothing (it says whether the log is off, empty or has no such id), 2 on a usage error.
+It writes nothing and asks no chat server.
+
+## What the closing sentence says
+
+| Sentence | Meaning |
+| ---- | ---- |
+| `delivered and read` | A session acknowledged the event; the record names who read it. |
+| `read (from the cursor)` | The inbox cursor is past the event, but no record of the read exists. |
+| `read (the cursor is past it, no record)` | The post is older than the log. |
+| `held until the hours open` | The role's working hours were closed; the event waits for the opening. |
+| `not delivered: <code>` | The post never reached an inbox; the code below says why. |
+| `not woken: <reason>` | The event is in the inbox and the dispatcher did not wake the session. |
+| `woken at <time>, not read` | A wake was sent and the cursor did not move within the check window. |
+| `woken at <time>, waiting for the check` | A wake was sent and the check has not run yet. |
+| `waiting for the next dispatcher pass` | The event is a few seconds old. |
+
+For a role in mode `cli` the `not woken` sentence names the mode's source and the command that changes it, `aimost inbox mode <role> chat`.
+
+## Reason codes
+
+| Code | Written by | Meaning |
+| ---- | ---- | ---- |
+| `routed` | the bridge | The post reached a role's inbox; the rule that matched is `mention`, `dm`, `thread`, `channel`, `representative`, `thread (follow)`, `peer` or `relay`. |
+| `not-routed` | the bridge | The post named a reachable role, or stood where an agent was expected, and did not arrive; the rule is `no-rule`, `muted`, `edge-paused`, `loop-guard` or `unknown-addressee`. |
+| `excluded-role` | the bridge | Once per start: a role with a token is named in `EXCLUDE`, so its posts are never read. |
+| `held` | the bridge | The post came outside the role's `HOURS`; the record names the schedule. |
+| `event-written` | the inbox | The event is in the inbox at the recorded line number. |
+| `released` | the inbox | Held events were handed to the session once the hours opened. |
+| `read` | the inbox | A session acknowledged the line range; the record names the reader (`hook`, `cli` or `service`). |
+| `peer-deferred` | a hook | A peer's post was kept out of the owner's turn; it waits for a turn of its own. |
+
+Posts nobody could have expected to reach a role (talk between people, a bot's post that does not mention the role) leave no record.
+The dispatcher's records (`wake-sent`, `wake-skipped`, `wake-verdict`) are not written yet; until they are, a wake decision is in `dispatch.log`.
+
+## Settings
+
+`AIMOST_TRACE=0` turns the log off.
+`AIMOST_TRACE_MAX_BYTES` bounds the current file (2 MiB by default; the two rotated files keep as much each).
+`AIMOST_TRACE_PREVIEW` sets the preview length (80 by default, `0` for none).
+`AIMOST_TRACE_DIR` moves the directory.
+A failure to write the log never stops a delivery; the first failure of an hour is named on the writer's error stream.
