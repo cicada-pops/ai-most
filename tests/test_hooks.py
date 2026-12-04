@@ -663,6 +663,14 @@ class AskGuard(HookTest):
         self.assertTrue(self.denied(r))
         self.assertIn('aimost post --via it --thread <task thread> --to owner1 --ask \\"@owner1 Ship at 17:45?\\"', r.stdout)
 
+    def test_the_hint_shows_the_numbered_list_and_number_buttons(self):
+        out = json.loads(self.ask(self.sid).stdout)["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertNotIn("<option (recommended)>", out)
+        self.assertIn('"1" "2" "3"', out)
+        self.assertIn("--rec 1", out)
+        self.assertIn("1. <what and why> (Recommended)", out)
+        self.assertIn("at most 40", out)
+
     def test_passes(self):
         self.assertEqual(self.ask(self.session("nobot")).stdout, "", "admitted, no bot")
         self.assertEqual(self.ask(self.session("other")).stdout, "", "not admitted")

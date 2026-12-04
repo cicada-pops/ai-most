@@ -3,6 +3,8 @@
   aimost post [--via <conn>] [--channel <name>|dm|dm:<login>] [--thread <root_id>|--new-thread] [--file <path>]…
              [--attach] [--invite] [--plain] ["<text>"]
   aimost post [--via …] [--channel …|--thread …] --ask "<question>" "<option>"… [--rec N]
+      an option is a button label, at most 40 characters: the meaning of each stands in the post text above (a numbered
+      list), the buttons are "1" "2" "3" and --rec N marks one
   aimost post [--via …] [--channel …|--thread …] --ask <spec>.json
       [--to <login>[,<login>…]] [--ttl <hours>] [--blocking] — flags may come before or after --ask
       [--sink <key> [--ref <id>]] — the owner's answer goes to a plugin's answer sink (``aimost plugins``), with the

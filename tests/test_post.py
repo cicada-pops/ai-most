@@ -92,6 +92,7 @@ class Offline(IsolatedTest):
     def test_usage_errors_before_network(self):
         for args, code in ((["--blocking", "x"], 2), (["--ttl", "0", "--ask", "Q?", "a", "b"], 2),
                            (["--ask", "Q?", "a"], 2), (["--ask", "x" * 301, "a", "b"], 4), (["x"], 2),
+                           (["--ask", "Q?", "x" * 200, "b"], 4),
                            (["--sink", "plan", "x"], 2), (["--ref", "Q-1", "--ask", "Q?", "a", "b"], 2)):
             r = self.aimost("post", *args, env={"AIMOST_ROLE": "nobody" if args != ["x"] else ""})
             self.assertEqual(r.returncode, code, (args, r.stderr))
@@ -294,6 +295,19 @@ class Asks(World):
 
     def test_long_question_refused(self):
         self.refused(4, "--ask", "x" * 301, "a", "b")
+
+    def test_a_long_option_posts_nothing(self):
+        err = self.refused(4, "--ask", "Deploy now?", "Yes (Recommended): I will do A, then B, because " + "x" * 150, "No")
+        self.assertIn("at most 40", err)
+        self.assertEqual(self.ok("--open-asks").count("ask-"), 0)
+
+    def test_a_plain_post_has_no_option_rule(self):
+        self.ok("--plain", "log: " + "x" * 200)
+
+    def test_the_sink_path_refuses_a_long_option(self):
+        with self.assertRaises(questions.AskError) as e:
+            post.Poster("deployer").ask({"parts": [{"title": "Approve?", "options": ["x" * 200, "no"]}]}, sink="tracker")
+        self.assertEqual(e.exception.code, 4)
 
     def test_cancel_open_asks(self):
         out1 = self.ok("--ask", "Drop the flag?", "yes", "no", "--ttl", "2")
