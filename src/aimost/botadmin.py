@@ -355,7 +355,7 @@ def _atomic_text(p: Path, text: str) -> None:
         raise
 
 
-INBOX_EXT = ("jsonl", "cursor", "mode", "mute", "follow", "held")
+INBOX_EXT = ("jsonl", "cursor", "mode", "mute", "follow", "held", "released")
 MARK_EXT = ("chat", "peer", "owner-words", "owner-at")
 UNITS = ("aimost-link.service", "aimost-dispatch.service")
 
@@ -598,7 +598,7 @@ def _plan_items(conn: Connection, role: str, ol: str = "", nl: str = "") -> List
     out = [("token file", files["token file"].exists()), ("connection file entries", rewritten is not None),
            ("wake registry entry", wake is not None)]
     out += [(l, files[l].exists()) for l in ("inbox log", "inbox .cursor", "inbox .mode", "inbox .mute", "inbox .follow",
-                                             "inbox .held")]
+                                             "inbox .held", "inbox .released")]
     out += [("inbox lock", (ib / f"{role}.lock").exists()), ("inbox mode cache", (ib / ".modes" / role).exists()),
             ("wake-failures.json keys", _rekey_present(ib / "wake-failures.json", _wf_key(role, role + "\0")))]
     out += [(l, files[l].exists()) for l in ("mark .chat", "mark .peer", "mark .owner-words", "mark .owner-at",

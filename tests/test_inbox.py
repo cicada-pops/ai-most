@@ -396,6 +396,16 @@ class Trace(IsolatedTest):
         codes = [r["code"] for r in self.recs() if r.get("lines") == [2, 4]]
         self.assertEqual(codes, ["released", "read"], "released goes before the read of the same lines")
 
+    def test_a_released_range_beyond_the_inbox_is_stale(self):
+        box = inbox.Inbox("alpha")
+        box.put("held one", role="person", held=True)
+        (box.dir / "alpha.released").write_text("1 9\n")      # left by a role of the same name that had more lines
+        box.trace_released(1, 1, "inbox")
+        (rel,) = self.recs("released")
+        self.assertEqual(rel["lines"], [1, 1])
+        box.trace_released(1, 1, "dispatch")
+        self.assertEqual(len(self.recs("released")), 1, "a range already told is still not told twice")
+
     def test_a_dead_log_changes_nothing(self):
         paths.state_dir().mkdir(parents=True)
         (paths.state_dir() / "trace").write_text("a file where the directory should be")

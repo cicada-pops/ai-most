@@ -10,6 +10,7 @@ session. Storage, all under ``paths.inbox_dir()`` (mode 0700, the trust boundary
     <role>.mute     thread ids that do not wake the role (a mention still does)
     <role>.follow   foreign thread ids the role gets in full
     <role>.held     line numbers of held events the cursor passed while the hours were closed (bot-hours spec)
+    <role>.released the last range of held lines told as released in the decision log (told once)
 
 An event: ``{"at", "from", "kind", "text"}`` plus optional ``thread``, ``channel``, ``via`` (connection), ``role``
 (sender role: owner / peer / person), ``post`` (chat post id), ``held`` (put outside the hours by a non-owner — waits
@@ -248,6 +249,8 @@ class Inbox:
                 old = [int(x) for x in f.read_text().split()]
             except (OSError, ValueError):
                 old = []
+            if len(old) == 2 and old[1] > len(self._lines()):
+                old = []                      # a range beyond the inbox is a former role's: start over
             if len(old) == 2 and old[0] <= lo and hi <= old[1]:
                 return
             f.write_text(f"{lo} {hi}\n")
