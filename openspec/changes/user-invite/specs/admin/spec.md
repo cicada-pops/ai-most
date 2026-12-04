@@ -33,6 +33,7 @@ After `done` the edge SHALL keep the account in its state as having a temporary 
 The person's own change is the line `/api/v4/users/{id}/password` with `completed` in the account's audit record (`GET /users/{id}/audits`, read with the edge's own token) dated after the account's creation: when it is found, the journal gets `changed`.
 When `EDGE_INVITE_TTL_H` (default 24) passes without such a line, the edge SHALL replace the password with a random one nobody sees (`PUT /users/{id}/password`), record `burned`, and post one line in the log channel — the account stays, and an operator gives the person a new start.
 A server error while reading the record SHALL leave the account for the next pass: an account whose state is unknown is never burned.
+The watch SHALL pass once when the edge starts, which also removes every hold past `EDGE_INVITE_HOLD_S`, and then every `EDGE_INVITE_SWEEP_S` seconds (default 600; a value that is not a finite number from 1 to 86400, `0` included, is the default with a line in the edge log, so the watch is never off); a pass or a pause that fails SHALL be a log line and SHALL NOT end the watch.
 
 #### Scenario: the approver takes the password once
 - **WHEN** a confirmer presses ✅ and later calls `/user invite claim <request post id>` within 15 minutes, twice
@@ -48,6 +49,11 @@ Test: `tests/test_admin.py` (UserInvite.test_claim_is_for_the_approver_only) —
 - **WHEN** 24 hours pass and the account's audit record holds no `completed` line of the person's own password change after the account's creation
 - **THEN** the temporary password is replaced by a random one, the journal says `burned`, the log channel has one line; the account is still there
 Test: `tests/test_admin.py` (UserInvite.test_unchanged_password_is_burned, UserInvite.test_changed_password_is_recorded, UserInvite.test_a_server_error_never_burns_and_never_crashes) — NEW
+
+#### Scenario: the sweep is switched off or set to nonsense
+- **WHEN** `EDGE_INVITE_SWEEP_S` is `0`, `inf`, `nan` or text, and a hold is past its window
+- **THEN** the edge log says the default 600 is used, the first pass at the start removes the hold, and the watch goes on
+Test: `tests/test_admin.py` (UserInvite.test_a_sweep_that_is_switched_off_still_removes_a_held_password, UserInvite.test_the_sweep_interval_is_validated, UserInvite.test_a_failing_sleep_does_not_end_the_loop) — NEW
 
 ### Requirement: The first version creates members only
 A `member` SHALL be a team member, with no channel required, created by `POST /users` and added by `POST /teams/{id}/members`.

@@ -2105,6 +2105,54 @@ class UserInvite(World):
         aimost_admin.register(reg)
         reg.edge_worker.assert_called_once_with(executor.sweep_loop)
 
+    def test_a_sweep_that_is_switched_off_still_removes_a_held_password(self):
+        """Review of #109 (M3): ``EDGE_INVITE_SWEEP_S=0`` was suggested as "never", and then the plain password stayed
+        on disk past its window unless somebody claimed it; the watch is never off and a start of the edge passes once."""
+        self.env["EDGE_INVITE_SWEEP_S"] = "0"
+        self.env["EDGE_INVITE_HOLD_S"] = "0.001"
+        self.make_edge()
+        self.invite()
+        self.press(user=self.ann)
+        self.assertTrue(self.hold_file().exists())
+        time.sleep(0.05)
+        slept = []
+        executor.sweep_loop(self.e, sleep=slept.append, rounds=2)
+        self.assertFalse(self.hold_file().exists(), "the hold is removed by the first pass of the loop")
+        self.assertEqual(slept, [600.0, 600.0], "0 is the default, not 'never'")
+        self.assertTrue(any("EDGE_INVITE_SWEEP_S" in x and "600" in x for x in self.lines), "and the edge log says so")
+
+    def test_the_sweep_interval_is_validated(self):
+        """Review of #109 (M4): ``inf`` or ``nan`` ended the thread silently; a value outside 1..86400 seconds is the
+        default with a log line, and a failing pass or sleep does not end the loop."""
+        for raw, want, logged in (("", 600.0, False), ("30", 30.0, False), ("1", 1.0, False), ("86400", 86400.0, False),
+                                  ("0", 600.0, True), ("-5", 600.0, True), ("0.5", 600.0, True), ("86401", 600.0, True),
+                                  ("inf", 600.0, True), ("-inf", 600.0, True), ("nan", 600.0, True), ("soon", 600.0, True)):
+            self.env["EDGE_INVITE_SWEEP_S"] = raw
+            self.make_edge()
+            before = len(self.lines)
+            slept = []
+            executor.sweep_loop(self.e, sleep=slept.append, rounds=1)
+            self.assertEqual(slept, [want], raw)
+            self.assertEqual(any("EDGE_INVITE_SWEEP_S" in x for x in self.lines[before:]), logged, raw)
+        self.env["EDGE_INVITE_SWEEP_S"] = "inf"
+        self.make_edge()
+        try:
+            executor.sweep_loop(self.e, sleep=lambda s: None, rounds=1)
+        except Exception as e:                                  # pragma: no cover - the review's probe
+            self.fail(f"the worker thread dies: {type(e).__name__}: {e}")
+
+    def test_a_failing_sleep_does_not_end_the_loop(self):
+        calls = []
+
+        def sleep(s):
+            calls.append(s)
+            raise OverflowError("too large")
+        with mock.patch.object(executor.time, "sleep") as real:
+            executor.sweep_loop(self.e, sleep=sleep, rounds=2)
+        self.assertEqual(len(calls), 2, "both rounds ran")
+        self.assertEqual(real.call_count, 2, "a pause is still taken, no busy loop")
+        self.assertTrue(any("sleep: OverflowError" in x for x in self.lines))
+
     def test_only_an_account_the_edge_made_is_burned(self):
         old = self.c.user("oldtimer")
         self.c.passwords[old] = "old-timer-pass-1"

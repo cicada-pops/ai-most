@@ -45,6 +45,7 @@ Why not a post, a direct message or the log channel: any of them is stored by th
 
 The server has no API to force a password change at the first sign-in (the operator's check of 04.12), so the person is asked in words: the card and the answer to the press tell the approver to say so, and the edge watches as the safety net.
 It keeps the created account in its state as having a temporary password, and a sweep (`EDGE_INVITE_SWEEP_S`, default 600) looks for the person's own change.
+The sweep passes once when the edge starts (it removes the holds past their window too) and is never off: a value that is not a finite number from 1 to 86400 seconds, `0` included, is the default with a line in the edge log.
 The signal is the person's audit record, `GET /users/{id}/audits` read with the edge's own token: the person's own `/api/v4/users/{id}/password` line with `completed`, dated after the account's creation, means "changed" and the journal says `changed`; the edge's own `PUT /users/{id}/password` leaves no line there (the probe of 04.12, below).
 The server hides `last_password_update` of another person from every admin token, so that field cannot be the signal.
 When `EDGE_INVITE_TTL_H` (24) passes without such a line, the edge sets a random password nobody sees (`PUT /users/{id}/password`) and records `burned`; the account stays, the person asks an operator, and a password that lives forever in someone's notes does not exist.

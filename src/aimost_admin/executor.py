@@ -2260,14 +2260,33 @@ def sweep(edge, clock=None) -> Dict[str, int]:
     return a.sweep_once()
 
 
-def sweep_loop(edge, sleep=time.sleep, rounds: Optional[int] = None) -> None:
-    """The worker of the edge: a pass every ``EDGE_INVITE_SWEEP_S`` (600; 0 — off). A pass that fails is a log line."""
+SWEEP_DEFAULT_S, SWEEP_MIN_S, SWEEP_MAX_S = 600.0, 1.0, 86400.0
+
+
+def sweep_interval(edge) -> float:
+    """``EDGE_INVITE_SWEEP_S``: a finite number of seconds from 1 to 86400; blank is the default, and so is anything
+    else (0, a negative, ``inf``, ``nan``, text, over a day) with a line in the edge log — the watch is never off."""
+    raw = str(edge.env.get("EDGE_INVITE_SWEEP_S", "") or "").strip()
+    if not raw:
+        return SWEEP_DEFAULT_S
     try:
-        every = float(edge.env.get("EDGE_INVITE_SWEEP_S", "") or 600)
+        v = float(raw)
     except ValueError:
-        every = 600.0
-    if every <= 0:
-        return
+        v = float("nan")
+    if v == v and SWEEP_MIN_S <= v <= SWEEP_MAX_S:
+        return v
+    edge.log(f"admin: user-invite sweep: EDGE_INVITE_SWEEP_S={code(raw, 20)} is not 1 to 86400 seconds — "
+             f"{SWEEP_DEFAULT_S:g} is used")
+    return SWEEP_DEFAULT_S
+
+
+def sweep_loop(edge, sleep=time.sleep, rounds: Optional[int] = None) -> None:
+    """The worker of the edge: a pass at the start (it removes holds past their window and burns what is due), then
+    one every ``EDGE_INVITE_SWEEP_S`` (600). A pass that fails is a log line; nothing in the loop ends the thread."""
+    try:
+        every = sweep_interval(edge)
+    except Exception:
+        every = SWEEP_DEFAULT_S
     n = 0
     while rounds is None or n < rounds:
         n += 1
@@ -2275,7 +2294,11 @@ def sweep_loop(edge, sleep=time.sleep, rounds: Optional[int] = None) -> None:
             sweep(edge)
         except Exception as e:
             edge.log(f"admin: user-invite sweep: {type(e).__name__}")
-        sleep(every)
+        try:
+            sleep(every)
+        except Exception as e:
+            edge.log(f"admin: user-invite sweep: sleep: {type(e).__name__}")
+            time.sleep(SWEEP_DEFAULT_S)
 
 
 def startup_check(edge):
