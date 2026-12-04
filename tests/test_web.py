@@ -233,6 +233,9 @@ class Events(Served):
         import html
         flat = html.unescape(re.sub(r"<[^>]+>", "", page))
         for line in out.strip().splitlines():
+            if "(no change)" in line:     # the trace's own row carries the clock of the moment it is asked
+                self.assertIn("(no change)", flat)
+                continue
             self.assertIn(line.strip(), flat, "the page shows what the command prints")
         last = out.strip().splitlines()[-1]
         self.assertTrue(last.startswith("=> not woken:"))

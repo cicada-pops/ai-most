@@ -54,6 +54,6 @@ Verify: `AIMOST_IT=0 python3 -m unittest tests.test_web -v` — the check must c
 
 ## 6. Live check
 
-- [ ] On a disposable bridge (the fake chat of `tests/fakechat.py` and a temporary state directory — never a live container): deliver a post to a `cli` role, run `aimost trace <role>` and read the one-line why; start `aimost web`, open the three pages with `curl`, and compare with `aimost trace`.
+- [x] On a disposable bridge (the fake chat of `tests/fakechat.py` and a temporary state directory — never a live container): deliver a post to a `cli` role, run `aimost trace <role>` and read the one-line why; start `aimost web`, open the three pages with `curl`, and compare with `aimost trace`.
 
 Verify: `AIMOST_IT=0 python3 -m unittest tests.test_trace_cli tests.test_web -v` — the check must catch: the web timeline and `aimost trace` disagreeing about one story.
