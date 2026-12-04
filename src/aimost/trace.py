@@ -32,6 +32,7 @@ DEFAULT_MAX_BYTES = 2 * 1024 * 1024
 DEFAULT_PREVIEW = 80
 WHY_MAX = 500
 DATA_STR_MAX = 500
+CUT_MARGIN = 256   # text kept past a cut while redacting: a secret that straddles the cut is still seen whole
 FILES = ("decisions.jsonl.2", "decisions.jsonl.1", "decisions.jsonl")
 FAIL_EVERY_S = 3600
 
@@ -52,15 +53,17 @@ def _int_env(name: str, default: int) -> int:
 
 
 # ── redaction ──────────────────────────────────────────────────────────────────────────────────────────────────────────
-_PEM = re.compile(r"-----BEGIN [A-Z0-9 ]+-----.*?-----END [A-Z0-9 ]+-----", re.S)
-_URL_CRED = re.compile(r"(\b[A-Za-z][A-Za-z0-9+.-]*://)[^\s/@:]+(?::[^\s/@]*)?@")
-_BEARER = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]+", re.I)
+_PEM = re.compile(r"-----BEGIN [A-Z0-9 ]{1,40}-----.{0,8000}?-----END [A-Z0-9 ]{1,40}-----", re.S)
+_URL_CRED = re.compile(r"(\b[A-Za-z][A-Za-z0-9+.-]{0,30}://)[^\s/@:]{1,200}(?::[^\s/]{0,200})?@")
+_BEARER = re.compile(r"\bBearer\s{1,20}[A-Za-z0-9._~+/=-]{1,4000}", re.I)
 _SHAPES = re.compile(
     r"\bgh[pousr]_[A-Za-z0-9]{20,}|\bglpat-[A-Za-z0-9_-]{10,}|\bxox[a-z]-[A-Za-z0-9-]{8,}|\bsk-[A-Za-z0-9_-]{16,}"
-    r"|\bAKIA[0-9A-Z]{16}\b|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
-_KV = re.compile(r"\b([\w.-]*(?:token|secret|password|passwd|api[_-]?key|apikey|authorization)[\w.-]*)(\s*[:=]\s*)"
-                 r"(\"[^\"\n]*\"|'[^'\n]*'|[^\s,;&\"']+)", re.I)
-_EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+    r"|\bAKIA[0-9A-Z]{16}\b|\beyJ[A-Za-z0-9_-]{1,2000}\.[A-Za-z0-9_-]{1,2000}\.[A-Za-z0-9_-]{1,2000}")
+# every quantifier is bounded: the redactor runs on every inbound post, and a long flat text must cost next to nothing
+_KV = re.compile(r"\b([\w.-]{0,40}(?:token|secret|password|passwd|api[_-]?key|apikey|authorization)[\w.-]{0,40})([\"']?\s{0,8}[:=]\s{0,8})"
+                 r"((?:(?:Basic|Bearer|Digest|Token|Negotiate|NTLM)\s{1,8})?\"[^\"\n]{0,500}\"|'[^'\n]{0,500}'"
+                 r"|(?:(?:Basic|Bearer|Digest|Token|Negotiate|NTLM)\s{1,8})?[^\s,;&\"']{1,500})", re.I)
+_EMAIL = re.compile(r"[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,255}\.[A-Za-z]{2,}")
 _LONG = re.compile(r"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{32,}(?![A-Za-z0-9+/_-])")
 _SECRET_KEY = re.compile(r"secret|token|passw|key|pass", re.I)
 _secrets_for: Optional[str] = None
@@ -104,9 +107,21 @@ def _load_secrets() -> List[str]:
     return _secrets
 
 
+_PATH_WORD = re.compile(r"[a-z]{2,20}(?:-[a-z]{2,20})*|v?\d{1,6}|")
+
+
+def _keyish(s: str) -> bool:
+    return bool(re.search(r"\d", s) and re.search(r"[A-Za-z]", s))
+
+
 def _long_key(m: "re.Match[str]") -> str:
     s = m.group(0)
-    return "<key>" if re.search(r"\d", s) and re.search(r"[A-Za-z]", s) else s
+    if "/" in s:
+        # a link path (``team/pl/<post id>``) is words and at most one id; a base64 key has several odd segments
+        segs = s.split("/")
+        if sum(1 for g in segs if not _PATH_WORD.fullmatch(g)) <= 1:
+            return "/".join("<key>" if len(g) >= 32 and _keyish(g) else g for g in segs)
+    return "<key>" if _keyish(s) else s
 
 
 def redact(text: str) -> str:
@@ -133,14 +148,14 @@ def _text(v: object) -> str:
 
 
 def _clean(v: object, limit: int) -> str:
-    return redact(_text(v)[:20000])[:limit]
+    return redact(_text(v)[:limit + CUT_MARGIN])[:limit]
 
 
 def _preview(v: object) -> str:
     n = _int_env("AIMOST_TRACE_PREVIEW", DEFAULT_PREVIEW)
     if n <= 0:
         return ""
-    return redact(" ".join(_text(v)[:4000].split()))[:n]
+    return redact(" ".join(_text(v)[:4000].split())[:n + CUT_MARGIN])[:n]
 
 
 def _data(d: object) -> Dict[str, object]:

@@ -155,6 +155,57 @@ class Redact(IsolatedTest):
         self.assertNotIn(key, trace.redact(f"key {key}"))
         self.assertEqual(trace.redact("a" * 40), "a" * 40, "no digit — a word, not a key")
 
+    def test_authorization_basic_and_scheme_values(self):
+        for text, secret in (("Authorization: Basic dXNlcjpwYXNzd29yZA==", "dXNlcjpw"),
+                             ("curl -H 'Authorization: Basic dXNlcjpwYXNz' x", "dXNlcjpw"),
+                             ("authorization: token ghp_" + "a" * 28, "ghp_aaaa")):
+            self.assertNotIn(secret, trace.redact(text), text)
+
+    def test_json_form_of_a_secret(self):
+        out = trace.redact('{"password":"hunter2","user":"bob"}')
+        self.assertNotIn("hunter2", out)
+        self.assertIn('"user"', out)
+        self.assertNotIn("hunter3", trace.redact("{'api_key': 'hunter3'}"))
+
+    def test_url_credentials_with_an_at_in_the_password(self):
+        out = trace.redact("https://user:pa@ss@host/x")
+        self.assertEqual(out, "https://<credentials>@host/x")
+
+    def test_a_link_with_a_post_id_is_kept(self):
+        pid = "7ge1w4xk9fnqijc8mzd5ro3tya"
+        for link in (f"https://chat.example.org/team/pl/{pid}", f"/team/pl/{pid}", f"/api/v4/posts/{pid}/thread"):
+            self.assertIn(pid, trace.redact(f"see {link} now"), link)
+        key = "A1b2C3d4" * 5
+        self.assertNotIn(key, trace.redact(f"https://h/x/{key}"))
+
+    def test_every_pattern_is_linear_on_adversarial_input(self):
+        pats = [trace._PEM, trace._URL_CRED, trace._BEARER, trace._SHAPES, trace._KV, trace._EMAIL, trace._LONG]
+        pieces = ["a.", "a-", "a", ".", "a@", "token", "token=", "a:", "eyJ-", "eyJ.", "Bearer ", "://", "a://", "-----BEGIN A-----",
+                  "a" * 31 + ".", "ghp_", "x@", "a=b&", " ", "\n", "a/", "1a"]
+        for piece in pieces:
+            text = piece * (20000 // len(piece))
+            for pat in pats:
+                t = time.perf_counter()
+                pat.sub("", text)
+                dt = time.perf_counter() - t
+                self.assertLess(dt, 0.25, f"{pat.pattern[:30]!r} on {piece!r}: {dt:.2f}s")
+        t = time.perf_counter()
+        trace.redact("a." * 10000)
+        self.assertLess(time.perf_counter() - t, 0.5)
+
+    def test_a_long_flat_text_costs_next_to_nothing_in_the_record(self):
+        t = time.perf_counter()
+        trace.record("routed", src="link", preview="a." * 8000, why="a." * 8000, data={"k": "a." * 8000})
+        self.assertLess(time.perf_counter() - t, 0.1)
+        self.assertEqual(len(last()["preview"]), 80)
+
+    def test_a_secret_across_the_preview_cut_is_still_masked(self):
+        tok = "ghp_" + "a1B2c3D4e5" * 4
+        for pad in range(60, 80):
+            trace.record("routed", src="link", preview="x" * pad + " " + tok)
+            self.assertNotIn("ghp_a", last()["preview"])
+            self.assertNotIn("a1B2c3D4", last()["preview"])
+
     def test_the_bridges_own_secrets_wherever_they_appear(self):
         cd = self.tmp / "config"
         (cd / "bots" / "work").mkdir(parents=True)
