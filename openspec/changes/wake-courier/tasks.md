@@ -26,9 +26,9 @@ Verify: `AIMOST_IT=0 python3 -m unittest tests.test_dispatch -v` — the check m
 
 ## 3. The alert reaches the owner, and the version guard (red first)
 
-- [ ] Write the failing tests first: `tests/test_dispatch.py` (WakeAlert: the role's bot cannot speak, so the relay DM carries the alert once; a courier-fault streak alerts while the fallback succeeds; a version change is logged once and named in the next failed wake's line and DM).
-- [ ] `wake_failed`: the DM through `_dm_owner` when the role's post cannot go out; the alert text names the kind and, after a version change, the version.
-- [ ] The version record next to the wake state: read once per dispatcher start and after a failure, written when a courier wake succeeds.
+- [x] Write the failing tests first: `tests/test_dispatch.py` (WakeAlert: the role's bot cannot speak, so the relay DM carries the alert once; a courier-fault streak alerts while the fallback succeeds; a version change is logged once and named in the next failed wake's line and DM).
+- [x] `wake_failed`: the DM through `_dm_owner` when the role's post cannot go out; the alert text names the kind and, after a version change, the version.
+- [x] The version record next to the wake state: read once per dispatcher start and after a failure, written when a courier wake succeeds.
 
 Verify: `AIMOST_IT=0 python3 -m unittest tests.test_dispatch.WakeAlert tests.test_dispatch.Courier -v` — the check must catch: an alert that stays only in `dispatch.log`, a second alert inside the cooldown, a version change logged on every pass, and a failure after a change that does not name it.
 

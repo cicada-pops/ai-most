@@ -473,8 +473,10 @@ def wake_ok(name: str, kind: str) -> None:
         _save_streaks(st)
 
 
-def wake_failed(name: str, kind: str, box: inbox.Inbox, n: int) -> None:
-    """One failure is ordinary and stays in the log; a streak of the same kind is a defect — one DM per streak."""
+def wake_failed(name: str, kind: str, box: inbox.Inbox, n: int, note: str = "") -> None:
+    """One failure is ordinary and stays in the log; a streak of the same kind is a defect — one DM per streak: from the
+    role's bot, or, when it cannot speak (no connection named, the post failed), the relay DM of the registry alerts.
+    ``note`` is added to the alert text (a harness version change that likely caused it)."""
     key = f"{name}{kind}"
     st = _streaks()
     rec = st.setdefault(key, {"streak": 0, "alerted": 0})
@@ -483,17 +485,44 @@ def wake_failed(name: str, kind: str, box: inbox.Inbox, n: int) -> None:
     if rec["streak"] >= int(_env_f("AIMOST_WAKE_ALERT_N", 5)) and now - rec.get("alerted", 0) >= _env_f(
             "AIMOST_WAKE_ALERT_COOLDOWN_S", 3600):
         rec["alerted"] = now
-        log(f"ALERT wake {name}: {rec['streak']} failures in a row ({kind}) — events are not delivered")
-        via = _last_via(box)
-        if via:
-            text = (f"🔁 {name}: the dispatcher's wake ({kind}) has failed {rec['streak']} in a row — unread events "
-                    "are not delivered. Check the harness, the wake registry and the wake environment; details in dispatch.log.")
-            try:
-                subprocess.run(post_argv() + ["--via", via, "--channel", "dm", "--plain", text],
-                               capture_output=True, timeout=30, env=dict(os.environ, AIMOST_ROLE=name))
-            except (OSError, subprocess.TimeoutExpired):
-                log(f"wake {name}: the streak DM to the owner did not go out")
+        log(f"ALERT wake {name}: {rec['streak']} failures in a row ({kind}) — events are not delivered"
+            if kind != "courier" else
+            f"ALERT wake {name}: {rec['streak']} failures in a row ({kind}) — the courier is at fault"
+            + (f", {note}" if note else "") + "; the model messenger wakes it meanwhile")
+        _alert_owner(name, box, _alert_text(name, kind, rec["streak"], note))
     _save_streaks(st)
+
+
+def _alert_text(name: str, kind: str, streak: int, note: str) -> str:
+    if kind == "courier":
+        text = (f"🔁 {name}: the wake courier ({kind}) has failed {streak} in a row — the harness has probably changed what "
+                "it sends or expects; the model messenger delivers the wakes meanwhile and costs tokens. "
+                "`AIMOST_WAKE_COURIER=model` makes it the only path until the courier is fixed; details in dispatch.log.")
+    else:
+        text = (f"🔁 {name}: the dispatcher's wake ({kind}) has failed {streak} in a row — unread events "
+                "are not delivered. Check the harness, the wake registry and the wake environment; details in dispatch.log.")
+    return text + (f" {note[:1].upper()}{note[1:]}." if note else "")
+
+
+def _alert_owner(name: str, box: inbox.Inbox, text: str) -> None:
+    """The role's bot first (it needs a connection named by the role's last event); when it cannot speak or its post
+    failed, the relay DM — an alert is never left only in the log."""
+    sent = False
+    via = _last_via(box)
+    if via:
+        try:
+            r = subprocess.run(post_argv() + ["--via", via, "--channel", "dm", "--plain", text],
+                               capture_output=True, timeout=30, env=dict(os.environ, AIMOST_ROLE=name))
+            sent = r.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            sent = False
+    if not sent:
+        try:
+            sent = _dm_owner(text)
+        except Exception:
+            sent = False
+    if not sent:
+        log(f"wake {name}: the alert did not go out (the role's bot cannot speak and no relay bot answered)")
 
 
 def _save_streaks(st: dict) -> None:
@@ -775,6 +804,54 @@ def _wake_idle(box: inbox.Inbox, n: int, name: str, prev: int, total: int, now: 
     armed(box, "message")
 
 
+_ver: dict = {"read": False, "current": None}
+
+
+def _forget_version() -> None:
+    """A dispatcher start, for the version guard: the installed version is read again at the next courier wake."""
+    _ver.update(read=False, current=None)
+
+
+def _courier_file() -> Path:
+    return paths.private_dir(paths.state_dir() / "wake") / "courier.json"
+
+
+def _claude_version() -> Optional[str]:
+    """``claude --version``, bounded; None when it did not answer (never fatal)."""
+    try:
+        r = subprocess.run([claude_bin(), "--version"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    out = r.stdout.strip()
+    return " ".join(out.split())[:80] if r.returncode == 0 and out else None
+
+
+def _version_change(force: bool = False) -> Optional[Tuple[str, str]]:
+    """(the version the courier was verified under, the installed one) when they differ — logged once for that change
+    (remembered in the record, so a restart does not repeat it); None when equal, unrecorded or unreadable. The
+    installed version is read once per dispatcher start, and again on ``force`` (after a courier failure)."""
+    if force or not _ver["read"]:
+        _ver["read"] = True
+        _ver["current"] = _claude_version()
+    cur = _ver["current"]
+    rec = _read_json(_courier_file())
+    old = rec.get("version")
+    if not cur or not isinstance(old, str) or cur == old:
+        return None
+    if rec.get("noticed") != cur:
+        log(f"claude changed from {old} to {cur}; the courier is unverified")
+        rec["noticed"] = cur
+        _write_json(_courier_file(), rec)
+    return old, cur
+
+
+def _record_version() -> None:
+    """A courier wake succeeded under the installed version: that is the version it is verified against."""
+    cur = _ver["current"]
+    if cur and _read_json(_courier_file()).get("version") != cur:
+        _write_json(_courier_file(), {"version": cur, "verified": int(time.time())})
+
+
 def _wake_dir() -> str:
     return paths.private_dir(paths.state_dir() / "wake").as_posix()
 
@@ -784,6 +861,7 @@ def _courier_wake(box: inbox.Inbox, n: int, name: str) -> str:
     or ``fault`` (the courier is — no verdict, a protocol verdict, a launch that never reached it), already counted as
     a failure of kind ``courier``. The outcome is the courier's verdict, never the exit code of ``claude -p``."""
     wid = wakecourier.new_wake_id()
+    _version_change()
     try:
         wakecourier.start()
         argv = [claude_bin(), "-p", "--settings", str(wakecourier.settings_path()), "--model", wakecourier.STUB_MODEL,
@@ -797,14 +875,17 @@ def _courier_wake(box: inbox.Inbox, n: int, name: str) -> str:
     else:
         why = ""
     if v is not None and v[0] == "ok":
+        _record_version()
         return "ok"
     if v is not None and v[0] == "target":
         return v[1] or "no detail"
     if not why:
         why = f"protocol: {v[1]}" if v is not None else \
             (f"claude -p timed out after {wake_timeout():g} s" if rc == 124 else f"no verdict, claude -p exit {rc}")
-    log(f"wake {name} — courier fault: {why}")
-    wake_failed(name, "courier", box, n)
+    chg = _version_change(force=True)
+    note = f"after the claude change {chg[0]} → {chg[1]}" if chg else ""
+    log(f"wake {name} — courier fault: {why}" + (f" ({note})" if note else ""))
+    wake_failed(name, "courier", box, n, note=note)
     return "fault"
 
 

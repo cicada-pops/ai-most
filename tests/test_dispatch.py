@@ -28,6 +28,7 @@ class DispatchTest(SessionTest):
         os.environ["AIMOST_WAKE_NO_SCOPE"] = "1"
         os.environ["AIMOST_WAKE_COURIER"] = "model"   # the idle tests of the model messenger; ``Courier`` unsets it
         self.addCleanup(wakecourier.stop)
+        dispatch._forget_version()
         paths.config_dir().mkdir(parents=True)
         self.wake_list("steward")
         self.sid = self.session("steward", sid="SID-1")
@@ -80,6 +81,9 @@ def f(n, default=""):
 if a[:1] == ["agents"]:
     sys.stdout.write(f("agents.json", "[]")); sys.exit(0)
 if a[:1] == ["--version"]:
+    open(d + "/vcalls", "a").write("v\n")
+    if f("version") == "fail":
+        sys.exit(1)
     print(f("version", "2.1.329 (Claude Code)")); sys.exit(0)
 open(d + "/calls", "a").write(" ".join(a) + " @" + os.getcwd() + "\n")
 if "-p" not in a:
@@ -164,6 +168,46 @@ class WakeAlert(DispatchTest):
         self.assertEqual(self.posted().count("in a row"), 1, "a fresh streak below the threshold after a reset")
         self.once(**env)
         self.assertEqual(self.posted().count("in a row"), 2, "a new full streak alerts again")
+
+    def streak_to_the_threshold(self, via="chan9"):
+        self.claude_fails()
+        self.box.put("two", via=via) if via else None
+        self.set_agents([{"name": "steward", "sessionId": "SID-1", "status": "idle"}])
+        for _ in range(5):
+            self.once()
+
+    def test_the_relay_carries_an_alert_the_roles_bot_cannot(self):
+        """The role's last event names no connection: the alert used to stay only in dispatch.log."""
+        with mock.patch.object(dispatch, "_dm_owner", return_value=True) as dm:
+            self.streak_to_the_threshold(via=None)
+            self.assertEqual(dm.call_count, 1)
+            self.assertIn("in a row", dm.call_args[0][0])
+            self.assertIn("steward", dm.call_args[0][0])
+            self.assertIn("ALERT wake steward", self.dlog())
+            self.assertEqual(self.posted(), "", "the role's bot had nobody to post to")
+            self.once()
+            self.assertEqual(dm.call_count, 1, "the next failure inside the cooldown adds none")
+
+    def test_the_relay_carries_the_alert_when_the_roles_post_failed(self):
+        (self.tmp / "post").write_text('#!/bin/sh\nexit 1\n')
+        with mock.patch.object(dispatch, "_dm_owner", return_value=True) as dm:
+            self.streak_to_the_threshold()
+            self.assertEqual(dm.call_count, 1)
+
+    def test_the_roles_bot_alone_when_it_can_speak(self):
+        with mock.patch.object(dispatch, "_dm_owner", return_value=True) as dm:
+            self.streak_to_the_threshold()
+            self.assertEqual(self.posted().count("in a row"), 1)
+            self.assertEqual(dm.call_count, 0, "one message, not two")
+
+    def test_an_alert_that_goes_out_nowhere_is_logged_once_and_never_raises(self):
+        (self.tmp / "post").write_text('#!/bin/sh\nexit 1\n')
+        with mock.patch.object(dispatch, "_dm_owner", return_value=False) as dm:
+            self.streak_to_the_threshold()
+            self.once()
+            self.assertEqual(dm.call_count, 1)
+            self.assertEqual(self.dlog().count("the alert did not go out"), 1)
+            self.assertIn("ALERT wake steward", self.dlog())
 
 
 class Courier(DispatchTest):
@@ -306,6 +350,65 @@ class Courier(DispatchTest):
         self.wake_n(1)
         self.assertEqual(wakecourier.address()[1], port)
         self.assertEqual(len(self.file("delivered").splitlines()), 2)
+
+    def courier_ok_then_update(self, new="2.1.400 (Claude Code)"):
+        self.once()   # a success under the version the fake reports: it is recorded
+        (self.tmp / "claude" / "version").write_text(new)
+        dispatch._forget_version()   # a dispatcher start (the version is read once per start)
+
+    def test_a_version_is_recorded_at_the_first_courier_success_and_read_once(self):
+        self.once()
+        rec = json.loads((paths.state_dir() / "wake" / "courier.json").read_text())
+        self.assertEqual(rec["version"], "2.1.329 (Claude Code)")
+        self.assertIn("verified", rec)
+        self.wake_n(2)
+        self.assertEqual(self.file("vcalls").count("v"), 1, "read once per dispatcher start, not per wake")
+
+    def test_a_version_change_is_logged_once_and_named(self):
+        self.courier_ok_then_update()
+        self.mode("garbage")
+        self.wake_n()
+        log = self.dlog()
+        self.assertEqual(log.count("claude changed from 2.1.329 (Claude Code) to 2.1.400 (Claude Code)"), 1)
+        self.assertRegex(log, r"courier fault: .*after the claude change 2\.1\.329 \(Claude Code\) → 2\.1\.400")
+        self.wake_n()
+        self.assertEqual(self.dlog().count("claude changed from"), 1, "not again while the version stays")
+        self.assertEqual(self.dlog().count("after the claude change"), 2, "every fault after it names it")
+
+    def test_a_version_change_alone_does_not_switch_the_path(self):
+        self.courier_ok_then_update()
+        self.wake_n()
+        self.assertEqual(self.n("--model haiku"), 0)
+        self.assertEqual(len(self.file("delivered").splitlines()), 2)
+        rec = json.loads((paths.state_dir() / "wake" / "courier.json").read_text())
+        self.assertEqual(rec["version"], "2.1.400 (Claude Code)", "a success under the new version verifies it")
+
+    def test_the_alert_after_a_change_names_the_versions(self):
+        self.courier_ok_then_update()
+        self.mode("garbage")
+        self.wake_n(5)
+        self.assertRegex(self.posted(), r"\(courier\).*2\.1\.329 \(Claude Code\) → 2\.1\.400 \(Claude Code\)")
+
+    def test_a_change_logged_before_a_restart_is_not_logged_again(self):
+        self.courier_ok_then_update()
+        self.mode("garbage")
+        self.wake_n()
+        dispatch._forget_version()   # the dispatcher restarts, the version is still the new one
+        self.wake_n()
+        self.assertEqual(self.dlog().count("claude changed from"), 1)
+
+    def test_a_version_that_cannot_be_read_is_silent(self):
+        self.courier_ok_then_update(new="fail")
+        self.mode("garbage")
+        self.wake_n()
+        self.assertNotIn("claude changed", self.dlog())
+        self.assertNotIn("after the claude change", self.dlog())
+        self.assertEqual(self.streak("courier"), 1)
+
+    def test_a_fault_with_no_record_yet_names_nothing(self):
+        self.mode("garbage")
+        self.wake_n()
+        self.assertNotIn("claude changed", self.dlog())
 
 
 class Wake(DispatchTest):
