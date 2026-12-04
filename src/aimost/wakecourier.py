@@ -220,8 +220,27 @@ observer = None   # a callable (body, turn) — the live check watches the real 
 
 
 class _Handler(BaseHTTPRequestHandler):
-    timeout = READ_TIMEOUT
+    timeout = READ_TIMEOUT        # per read: a stalled client
+    total_timeout = READ_TIMEOUT  # per connection: a client that dribbles bytes never trips the per-read one
     server_version = "wake-courier"
+
+    def setup(self) -> None:
+        super().setup()
+        # the whole request (header and body) must arrive within the total: the timer closes the socket under a reader
+        self._deadline = threading.Timer(self.total_timeout, self._expire, (self.request,))
+        self._deadline.daemon = True
+        self._deadline.start()
+
+    @staticmethod
+    def _expire(sock) -> None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def finish(self) -> None:
+        self._deadline.cancel()
+        super().finish()
 
     def log_message(self, *a) -> None:   # no line of the access log: a header value must never reach any log
         pass

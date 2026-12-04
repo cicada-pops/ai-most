@@ -385,6 +385,37 @@ class Server(Wire):
             self.assertIn(b" 408 ", self.raw(self.head("Content-Length: 100\r\n", b"{}"), wait=5))
             self.assertLess(time.time() - t, 3)
 
+    def test_a_client_that_dribbles_bytes_is_cut_off_by_the_total_deadline_not_the_per_read_one(self):
+        """One byte every 0.3 s never trips the per-read timeout (1 s); the connection still ends within the total."""
+        with mock.patch.object(wakecourier._Handler, "timeout", 1.0), \
+                mock.patch.object(wakecourier._Handler, "total_timeout", 1.0, create=True):
+            s = socket.create_connection(("127.0.0.1", self.port))
+            s.settimeout(0.3)
+            t = time.time()
+            closed = False
+            try:
+                for ch in b"POST /v1/messages HTTP/1.1\r\nHost: x\r\n" * 3:
+                    try:
+                        s.sendall(bytes([ch]))
+                    except OSError:
+                        closed = True
+                        break
+                    try:
+                        if s.recv(1) == b"":
+                            closed = True
+                            break
+                    except socket.timeout:
+                        pass
+                    except OSError:
+                        closed = True
+                        break
+                    if time.time() - t > 4:
+                        break
+            finally:
+                s.close()
+            self.assertTrue(closed, "the connection outlived the total deadline")
+            self.assertLess(time.time() - t, 3)
+
     def test_a_second_host_or_key_header_is_refused_not_checked_by_its_first_value_only(self):
         H = f"127.0.0.1:{self.port}"
         two_hosts = (f"POST /v1/messages HTTP/1.1\r\nHost: {H}\r\nHost: evil.example\r\nx-api-key: {self.key}\r\n"
