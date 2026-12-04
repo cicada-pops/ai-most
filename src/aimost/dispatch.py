@@ -60,7 +60,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
-from . import activity, adapters, connections, inbox, paths, turn_origin, wakecourier
+from . import activity, adapters, connections, inbox, paths, trace, turn_origin, wakecourier
 
 MODEL_RE = re.compile(r"^[a-z0-9][a-z0-9.-]*$")
 
@@ -371,6 +371,61 @@ def _read(p: Path) -> List[str]:
         return []
 
 
+# ── the decision log (``trace``): every helper swallows everything, none is on the path of a wake ────────────────────────
+_wake_memo: Dict[str, tuple] = {}      # role → (code, first, last) of the batch already told; one skip per unread batch
+_released_memo: Dict[str, tuple] = {}
+
+
+def _range(box: inbox.Inbox) -> Optional[List[int]]:
+    """The unread lines of the role: the line after the cursor to the last one."""
+    last = len(box._lines())
+    return [box.cursor() + 1, last] if last > box.cursor() else None
+
+
+def _skip(box: inbox.Inbox, reason: str, **data: object) -> None:
+    """A wake the dispatcher did not make, with the reason — once per role and unread batch (the memo is by reason and
+    range, so a five-second pass over the same batch writes nothing)."""
+    try:
+        rng = _range(box)
+        key = (reason, tuple(rng or ()), data.get("source"))
+        if _wake_memo.get(box.name) == key:
+            return
+        _wake_memo[box.name] = key
+        trace.record("wake-skipped", src="dispatch", role=box.name, lines=rng, data=dict(data, reason=reason))
+    except Exception:
+        pass
+
+
+def _sent(box: inbox.Inbox, kind: str, adapter: str, rc: Optional[int] = 0, result: Optional[str] = None) -> None:
+    """A wake the dispatcher made: its kind, the adapter and how the call ended (never the command line). Held events that
+    the opening of the hours hands over are named first (``released``), once per range."""
+    try:
+        _wake_memo.pop(box.name, None)
+        res = result or ("ok" if rc == 0 else "timeout" if rc == 124 else "failed")
+        held = [i for i, e in box._visible() if e.get("held")] if box.hours_open() else []
+        if held:
+            rng = (min(held), max(held))
+            if _released_memo.get(box.name) != rng:
+                _released_memo[box.name] = rng
+                trace.record("released", src="dispatch", role=box.name, lines=list(rng),
+                             why="the working hours opened: held events go to the session")
+        trace.record("wake-sent", src="dispatch", role=box.name, lines=_range(box),
+                     data={"kind": kind, "adapter": adapter, "result": res})
+    except Exception:
+        pass
+
+
+def _verdict(box: inbox.Inbox, mode: str, seconds: int, read: bool) -> None:
+    try:
+        kind = "launch" if mode.startswith("adapter:") else mode
+        d: Dict[str, object] = {"result": "read" if read else "not-read", "seconds": seconds, "kind": kind}
+        if not read and mode == "message":
+            d["hint"] = "crossSessionInbound"
+        trace.record("wake-verdict", src="dispatch", role=box.name, data=d)
+    except Exception:
+        pass
+
+
 def _write(p: Path, *fields) -> None:
     p.write_text(" ".join(str(x) for x in fields) + "\n")
 
@@ -396,6 +451,7 @@ def verify(box: inbox.Inbox, final: bool = False) -> None:
     shown = "adapter" if fed else mode
     if box.cursor() > cur0:
         log(f"wake {box.name} — read within {age} s ({shown})")
+        _verdict(box, mode, age, True)
         vf.unlink(missing_ok=True)
         if fed:
             _feed_streak(box, mode[len("adapter:"):], True)
@@ -406,6 +462,7 @@ def verify(box: inbox.Inbox, final: bool = False) -> None:
                 "accept them (crossSessionInbound) or match the sender's permission mode"
                 if mode == "message" else "")
         log(f"wake {box.name} — NOT read within {age} s ({shown}): the wake did not land{hint}")
+        _verdict(box, mode, age, False)
         vf.unlink(missing_ok=True)
         if fed:
             _feed_streak(box, mode[len("adapter:"):], False)
@@ -429,9 +486,10 @@ def post_argv() -> List[str]:
     return shlex.split(b) if b else [sys.executable, "-m", "aimost", "post"]
 
 
-def orphan(box: inbox.Inbox, n: int, why: str, hint: Optional[str] = None) -> None:
+def orphan(box: inbox.Inbox, n: int, why: str, hint: Optional[str] = None, reason: str = "nobody") -> None:
     """Events wait and nobody can be woken — tell the owner in a DM from the role's bot (no bot or connection — log only)."""
     log(f"wake {box.name} ({n}): nobody to wake — {why}")
+    _skip(box, reason)
     via = _last_via(box)
     if not via:
         return
@@ -601,7 +659,11 @@ def _pass_once() -> None:
             continue
         verify(box)
         n = box.count()
-        if n <= 0 or name in served or name in unknown:   # a served role reads its own inbox; an unknown-field entry was told
+        if n <= 0:
+            _wake_memo.pop(name, None)
+            continue
+        if name in served or name in unknown:   # a served role reads its own inbox; an unknown-field entry was told
+            _skip(box, "served" if name in served else "unknown-fields")
             continue
         try:
             _one(box, n, agents, wl.get(name) or {"listed": False, "model": None, "cmd": None,
@@ -660,6 +722,7 @@ def _one(box: inbox.Inbox, n: int, agents: Optional[list], entry: dict) -> None:
         if not fresh:
             log(f"{name}: cli, {n} in the inbox — not waking")
             cl.touch()
+        _skip(box, "mode-cli", source=inbox.mode_of(name, read_only=True)[1])
         return
     total = len(box._lines())
     w = _read(box.dir / f"{name}.woke")
@@ -690,6 +753,8 @@ def _one(box: inbox.Inbox, n: int, agents: Optional[list], entry: dict) -> None:
     else:
         st = _adapter_live(box, n, mod, aname, prev, now)
     if st == "silent":
+        if own_list:   # a third-party query told its own silence (and its failure) in `_adapter_live`
+            _skip(box, "silent")
         return   # Claude roles (and any harness whose liveness query is silent) wait for the next pass
     # an adapter that does not load cannot say whether it has liveness: only an explicit `off` is still honoured for it
     broken_off = registered and cmd is None and mod is None and entry.get("relaunch") == "off"
@@ -701,6 +766,7 @@ def _one(box: inbox.Inbox, n: int, agents: Optional[list], entry: dict) -> None:
                 and (wmode != "resume" or now - last >= _env_f("AIMOST_RESUME_RETRY_S", 900))):
             return
     if st == "waiting" and cmd is None:
+        _skip(box, "waiting")
         return
     if cmd is not None:
         env = dict(os.environ, AIMOST_WAKE_ROLE=name, AIMOST_WAKE_COUNT=str(n), AIMOST_WAKE_PROMPT=wake_prompt(name, n))
@@ -708,11 +774,13 @@ def _one(box: inbox.Inbox, n: int, agents: Optional[list], entry: dict) -> None:
         if rc == 0:
             log(f"wake {name} ({n}) — own command")
             wake_ok(name, "cmd")
+            _sent(box, "cmd", "cmd", 0)
             _write(woke, total, now)
             armed(box, "cmd")
         else:
             log(f"wake {name} — own command failed (code {rc}), retry on the next pass")
             wake_failed(name, "cmd", box, n)
+            _sent(box, "cmd", "cmd", rc)
             _write(woke, prev, now)
         return
     if registered and not own_list and st != "none":
@@ -728,6 +796,7 @@ def _one(box: inbox.Inbox, n: int, agents: Optional[list], entry: dict) -> None:
             st = "idle"
             log(f"{name}: busy, but the transcript has been silent for {age} s — waking by message")
     if st == "busy":
+        _skip(box, "busy")
         return
     if st == "idle":
         _wake_idle(box, n, name, prev, total, now, woke)
@@ -743,15 +812,17 @@ def _one(box: inbox.Inbox, n: int, agents: Optional[list], entry: dict) -> None:
         if relaunch == "off":   # the owner chose this silence: no DM, no hint asked, the log says so once an hour
             if _hourly(box.dir / f"{name}.relaunch-log"):
                 log(f"{name}: closed, {n} in the inbox — relaunch is off for it, leaving it alone")
+            _skip(box, "relaunch-off")
             return
         # warn: nothing launched, the owner told once per batch of new events (never by a timer)
         orphan(box, n, "its session is closed and the registry does not let the dispatcher resume it "
                        "(`relaunch` is not `on` for the entry; `aimost wake add " + name + " --relaunch on` lets it)",
-               adapters.hint_of(mod, name))
+               adapters.hint_of(mod, name), reason="relaunch-warn")
         _write(woke, total, now, "orphan")
         return
     plan = adapters.attempt(box, entry, n, adapters.owner_flags(_role_settings(name)), mod=mod)
     if plan.kind == "failed":   # logged and fed to the streak by `attempt`; retried on the next pass
+        _skip(box, "adapter-error")
         _write(woke, prev, now)
         return
     if plan.kind == "nobody":
@@ -769,11 +840,13 @@ def _one(box: inbox.Inbox, n: int, agents: Optional[list], entry: dict) -> None:
         else:
             log(f"wake {name} — resume ({aname}) failed")
             wake_failed(name, "resume", box, n)
+        _sent(box, "resume", aname, rc)
         _write(woke, total, now, "resume")
         armed(box, "resume")
         return
     # fire-and-forget: started, not awaited — the cursor verdict (`verify`) is the whole proof
     rc = wake_detached(name, plan.argv, plan.cwd)
+    _sent(box, "launch", aname, rc)
     if rc in (0, 124):   # 124: the hand-off did not answer and the unit may be queued — never launched twice
         log(f"wake {name} ({n}) — {aname} launched detached" + (" (the hand-off did not answer in time)" if rc else ""))
         _write(woke, total, now, "launch")
@@ -805,6 +878,7 @@ def _wake_idle(box: inbox.Inbox, n: int, name: str, prev: int, total: int, now: 
         if res == "ok":
             wake_ok(name, "-p")
             wake_ok(name, "courier")
+            _sent(box, "message", "claude", 0)
             log(f"wake {name} ({n}) — message")
             _write(woke, total, now)
             armed(box, "message")
@@ -812,6 +886,7 @@ def _wake_idle(box: inbox.Inbox, n: int, name: str, prev: int, total: int, now: 
         if res != "fault":   # the target refused: a model would meet the same refusal and spend tokens
             log(f"wake {name} ({n}) — claude -p failed ({res}), retry on the next pass")
             wake_failed(name, "-p", box, n)
+            _sent(box, "message", "claude", result="failed")
             _write(woke, prev, now)
             return
         log(f"wake {name} ({n}) — the courier is at fault, woken by the model messenger instead")
@@ -830,9 +905,11 @@ def _wake_idle(box: inbox.Inbox, n: int, name: str, prev: int, total: int, now: 
     if rc != 0:
         log(f"wake {name} ({n}) — claude -p failed, retry on the next pass")
         wake_failed(name, "-p", box, n)
+        _sent(box, "message", "claude", rc)
         _write(woke, prev, now)
         return
     wake_ok(name, "-p")
+    _sent(box, "message", "claude", 0)
     log(f"wake {name} ({n}) — message")
     _write(woke, total, now)
     armed(box, "message")
@@ -934,12 +1011,14 @@ def _adapter_live(box: inbox.Inbox, n: int, mod, aname: str, prev: int, now: int
         why = str(e) if isinstance(e, adapters.AdapterError) else \
             f"live() raised {type(e).__name__}: {' '.join(str(e).split())[:200]}"
         log(f"wake {name} — adapter {aname!r} {why}, the role is not woken")
+        _skip(box, "adapter-error")
         wake_failed(name, adapters.KIND, box, n)
         _write(box.dir / f"{name}.woke", prev, now)   # the wake floor spaces the repeats
         return "silent"
     if st not in ("none", "idle", "busy", "waiting"):
         if _hourly(box.dir / f"{name}.live-log"):
             log(f"wake {name} — adapter {aname!r} live() did not answer, the role is left alone")
+        _skip(box, "silent")
         return "silent"
     return st
 
