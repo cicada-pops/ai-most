@@ -16,7 +16,7 @@ Test: `tests/test_link.py` (Trace.test_routed_to_a_cli_role), `tests/test_dispat
 #### Scenario: a post nobody was meant to get
 - **WHEN** two people talk in a thread of a channel no role owns, and one post mentions a name that is not in the chat
 - **THEN** the talk leaves no record, and the mistyped name leaves a `not-routed` record with `unknown-addressee`
-Test: `tests/test_link.py` (Trace.test_people_talk_leaves_nothing, Trace.test_unknown_addressee)
+Test: `tests/test_link.py` (Trace.test_people_talk_leaves_nothing, Trace.test_unrouted_owner_post_no_rule_and_unknown_addressee)
 
 #### Scenario: a thread guarded against a loop
 - **WHEN** the loop guard stops the seventh agent post in a row of a thread
