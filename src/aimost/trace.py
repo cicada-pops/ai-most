@@ -123,11 +123,18 @@ def _wordy(g: str) -> bool:
     return all(len(p) <= 16 for p in re.split(r"[-_]", g))
 
 
+_PATH_PART = re.compile(r"[a-z]{1,20}|[A-Z][a-z]{0,19}|[A-Z]{1,12}|[a-z]{1,12}\d{1,4}[a-z]{0,3}|\d{1,6}|")
+
+
+def _ordinary_path(s: str) -> bool:
+    return len(s) <= 200 and all(_PATH_PART.fullmatch(p) for p in re.split(r"[/_-]", s))
+
+
 def _long_key(m: "re.Match[str]") -> str:
     s = m.group(0)
     if "/" in s and _EXT.match(m.string, m.end()):
-        # a file path (``docs/plans/<name>.md``): readable, but a segment that is a long run of random characters is not
-        return "/".join("<key>" if len(g) >= 32 and _keyish(g) and not _wordy(g) else g for g in s.split("/"))
+        # a file path (``docs/plans/<name>.md``) stays readable only if every part of it is an ordinary word; when in doubt, mask
+        return s if _ordinary_path(s) else "<key>"
     if "/" in s:
         # a link path (``team/pl/<post id>``) is words and at most one id; a base64 key has several odd segments
         segs = s.split("/")

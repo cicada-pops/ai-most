@@ -241,6 +241,16 @@ class Redact(IsolatedTest):
         key = "A1b2C3d4" * 5
         self.assertNotIn(key, trace.redact(f"docs/plans/{key}/x.md"))
 
+    def test_a_path_is_readable_only_if_every_segment_is_ordinary(self):
+        for p in ("src/aimost/trace.py", "/usr/lib/python3/x.py", "docs/plans/message-trace-impl-design-2026-12-04.md"):
+            self.assertEqual(trace.redact(f"see {p} now"), f"see {p} now", p)
+        for secret, text in (("wJalrXUtnFEMI", "aws wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY.next"),
+                             ("aB3dE5gH7jK9mN1p", "k/aB3dE5gH7jK9mN1p-qR3sT5vW7xY9zA1b.txt"),
+                             ("K7MDENG", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY.next")):
+            out = trace.redact(text)
+            self.assertNotIn(secret, out, text)
+            self.assertNotIn("bPxRfi", out, text)
+
     def test_the_bridges_own_secrets_wherever_they_appear(self):
         cd = self.tmp / "config"
         (cd / "bots" / "work").mkdir(parents=True)
