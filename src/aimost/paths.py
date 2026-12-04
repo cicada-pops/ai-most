@@ -22,6 +22,11 @@ def inbox_dir() -> Path:
     return Path(os.environ.get("AIMOST_INBOX_DIR") or state_dir() / "inbox")
 
 
+def trace_dir() -> Path:
+    """The decision log (``decisions.jsonl`` and its rotated files); created by its writer, mode 0700."""
+    return Path(os.environ.get("AIMOST_TRACE_DIR") or state_dir() / "trace")
+
+
 def marks_dir() -> Path:
     """Turn marks read by the guard hooks: <role>.chat, <role>.peer, <role>.owner-words."""
     return Path(os.environ.get("AIMOST_MARKS_DIR") or state_dir() / "marks")

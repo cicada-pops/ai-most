@@ -2,12 +2,12 @@
 
 ## 1. The record, the writer, redaction and rotation (red first)
 
-- [ ] Write the failing tests first: `tests/test_trace.py` (Record, Redact, Rotation, Writer failure, Concurrent writers).
-- [ ] Add `src/aimost/trace.py`: `record(code, **fields)` builds one record of schema version 1 (`design.md`, D3), redacts every string field, caps the line at 4000 bytes, and appends it with one `os.write` on a descriptor opened `O_APPEND | O_CREAT` mode 0600 under `paths.trace_dir()` (a new function: `$AIMOST_TRACE_DIR`, else `state_dir()/trace`, mode 0700); it catches every `Exception` and returns, naming the first failure of an hour on stderr.
-- [ ] Add the redactor (`design.md`, D6): emails, credential-shaped words, `key=value` secrets, the bridge's own loaded tokens and connection secrets, URLs with credentials, PEM blocks; the preview is whitespace-collapsed and cut at 80 characters after redaction.
-- [ ] Rotate by size at write time (`design.md`, D5): `decisions.jsonl` → `.1` → `.2`, under a non-blocking lock; a writer that cannot take the lock writes and goes on.
-- [ ] Add the reader: files oldest first, a torn or non-JSON line skipped, filters by role, post id, thread id and time.
-- [ ] `AIMOST_TRACE=0` turns the writers into no-ops; `AIMOST_TRACE_MAX_BYTES` and `AIMOST_TRACE_PREVIEW` retune the size and the preview.
+- [x] Write the failing tests first: `tests/test_trace.py` (Record, Redact, Rotation, Writer failure, Concurrent writers).
+- [x] Add `src/aimost/trace.py`: `record(code, **fields)` builds one record of schema version 1 (`design.md`, D3), redacts every string field, caps the line at 4000 bytes, and appends it with one `os.write` on a descriptor opened `O_APPEND | O_CREAT` mode 0600 under `paths.trace_dir()` (a new function: `$AIMOST_TRACE_DIR`, else `state_dir()/trace`, mode 0700); it catches every `Exception` and returns, naming the first failure of an hour on stderr.
+- [x] Add the redactor (`design.md`, D6): emails, credential-shaped words, `key=value` secrets, the bridge's own loaded tokens and connection secrets, URLs with credentials, PEM blocks; the preview is whitespace-collapsed and cut at 80 characters after redaction.
+- [x] Rotate by size at write time (`design.md`, D5): `decisions.jsonl` → `.1` → `.2`, under a non-blocking lock; a writer that cannot take the lock writes and goes on.
+- [x] Add the reader: files oldest first, a torn or non-JSON line skipped, filters by role, post id, thread id and time.
+- [x] `AIMOST_TRACE=0` turns the writers into no-ops; `AIMOST_TRACE_MAX_BYTES` and `AIMOST_TRACE_PREVIEW` retune the size and the preview.
 
 Verify: `AIMOST_IT=0 python3 -m unittest tests.test_trace -v` — the check must catch: a record carrying a token, an email address or a message body longer than the preview; a writer that raises into its caller on a read-only directory, a full disk or a directory that is a file; two processes appending at once losing or splicing a line; a rotation that drops the newest records or leaves a file above the cap; a reader that stops at a torn line.
 
