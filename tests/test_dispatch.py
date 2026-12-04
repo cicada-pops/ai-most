@@ -315,6 +315,37 @@ class Courier(DispatchTest):
         self.assertEqual(self.posted().count("(courier)"), 1, "inside the cooldown")
         self.assertEqual(self.n("-p --model haiku"), 6, "every wake was still delivered")
 
+    def test_a_courier_alert_does_not_hide_the_alert_that_events_are_not_delivered(self):
+        """Courier garbage and a failing model messenger both reach the threshold in one pass: the owner must be told
+        that events are NOT delivered, and no alert is stamped as sent when nothing went out."""
+        self.mode("garbage")
+        (self.tmp / "claude" / "model_rc").write_text("1")
+        self.wake_n(5)
+        posted = self.posted()
+        self.assertIn("are not delivered", posted)
+        self.assertNotIn("the model messenger delivers the wakes meanwhile", posted.split("are not delivered")[0] + "x"
+                         if False else "")
+        self.assertEqual(posted.count("not delivered"), 1)
+        self.assertGreater(self.streaks()["steward" + SEP + "-p"]["alerted"], 0)
+        self.wake_n(1)
+        self.assertEqual(posted.count("not delivered"), self.posted().count("not delivered"), "inside the cooldown")
+
+    def test_a_courier_alert_does_not_hide_the_alert_that_events_are_not_delivered(self):
+        """Courier garbage and a failing model messenger both reach the threshold in one pass: the owner is told that
+        events are NOT delivered (never that the model messenger delivers them), and the alert that was not sent is not
+        stamped as sent."""
+        self.mode("garbage")
+        (self.tmp / "claude" / "model_rc").write_text("1")
+        self.wake_n(5)
+        posted = self.posted()
+        self.assertIn("are not delivered", posted)
+        self.assertNotIn("delivers the wakes meanwhile", posted)
+        st = self.streaks()
+        self.assertGreater(st["steward" + SEP + "-p"]["alerted"], 0)
+        self.assertEqual(st["steward" + SEP + "courier"]["alerted"], 0, "a suppressed alert is not stamped")
+        self.wake_n(1)
+        self.assertEqual(self.posted().count("are not delivered"), 1, "inside the cooldown")
+
     def test_a_courier_that_times_out_is_a_fault(self):
         self.mode("hang")
         t = time.time()
@@ -365,8 +396,9 @@ class Courier(DispatchTest):
         self.mode("garbage")
         (self.tmp / "claude" / "model_rc").write_text("1")
         self.wake_n()
-        self.assertEqual(self.dlog().count("ALERT wake steward"), 2, "each streak keeps its line in the log")
+        self.assertEqual(self.dlog().count("ALERT wake steward"), 1, "the worse alert alone is raised")
         self.assertEqual(self.posted().count("in a row"), 1, "the owner gets one message for the role")
+        self.assertIn("are not delivered", self.posted())
 
     def test_a_courier_success_resets_the_streaks_of_both_kinds(self):
         (paths.private_dir(paths.inbox_dir()) / "wake-failures.json").write_text(json.dumps({

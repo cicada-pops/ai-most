@@ -467,7 +467,8 @@ def _streaks() -> dict:
         return {}
 
 
-_alerted_in_pass: set = set()   # the roles the owner was already told about in this pass
+_alerted_in_pass: set = set()   # the roles the owner was already told, in this pass, that events are not delivered
+_pending_courier: dict = {}     # name -> (box, kind, streak, note): a courier alert waits for the end of the pass
 
 
 def wake_ok(name: str, kind: str) -> None:
@@ -487,18 +488,34 @@ def wake_failed(name: str, kind: str, box: inbox.Inbox, n: int, note: str = "") 
     now = time.time()
     if rec["streak"] >= int(_env_f("AIMOST_WAKE_ALERT_N", 5)) and now - rec.get("alerted", 0) >= _env_f(
             "AIMOST_WAKE_ALERT_COOLDOWN_S", 3600):
-        rec["alerted"] = now
-        first = name not in _alerted_in_pass
-        _alerted_in_pass.add(name)
-        log(f"ALERT wake {name}: {rec['streak']} failures in a row ({kind}) — events are not delivered"
-            if kind != "courier" else
-            f"ALERT wake {name}: {rec['streak']} failures in a row ({kind}) — the courier is at fault"
-            + (f", {note}" if note else "") + "; the model messenger wakes it meanwhile")
-        if first:   # two kinds of streak reaching the threshold in one pass are one message for the role, not two
-            _alert_owner(name, box, _alert_text(name, kind, rec["streak"], note))
+        if kind == "courier":
+            # whether the model messenger really delivers is known only when the pass is over: the alert waits for it
+            _pending_courier[name] = (box, key, rec["streak"], note)
+        elif name in _alerted_in_pass:
+            log(f"wake {name}: no second alert in this pass (the first one covers it)")   # not stamped: nothing was sent
         else:
-            log(f"wake {name}: no second alert in this pass (the first one covers it)")
+            rec["alerted"] = now
+            _alerted_in_pass.add(name)
+            _pending_courier.pop(name, None)   # "events are not delivered" says more than "the courier is at fault"
+            log(f"ALERT wake {name}: {rec['streak']} failures in a row ({kind}) — events are not delivered")
+            _alert_owner(name, box, _alert_text(name, kind, rec["streak"], note))
     _save_streaks(st)
+
+
+def _flush_courier_alerts() -> None:
+    """The end of a pass: a courier alert whose role had no worse alert in the pass goes out and is stamped."""
+    pending = dict(_pending_courier)
+    _pending_courier.clear()
+    for name, (box, key, streak, note) in pending.items():
+        if name in _alerted_in_pass:
+            continue
+        st = _streaks()
+        rec = st.setdefault(key, {"streak": streak, "alerted": 0})
+        rec["alerted"] = time.time()
+        _save_streaks(st)
+        log(f"ALERT wake {name}: {streak} failures in a row (courier) — the courier is at fault"
+            + (f", {note}" if note else "") + "; the model messenger wakes it meanwhile")
+        _alert_owner(name, box, _alert_text(name, "courier", streak, note))
 
 
 def _alert_text(name: str, kind: str, streak: int, note: str) -> str:
@@ -549,6 +566,13 @@ def _mode(name: str) -> str:
 
 # ── one pass ───────────────────────────────────────────────────────────────────────────────────────────────────────────
 def pass_once() -> None:
+    try:
+        _pass_once()
+    finally:
+        _flush_courier_alerts()
+
+
+def _pass_once() -> None:
     d = paths.inbox_dir()
     if not d.is_dir():
         return
