@@ -218,6 +218,22 @@ class Redact(IsolatedTest):
                     for bad in ("Hunter", "QWxhZGRp", "alice:Su", "Sup3r", "BEGIN RSA", "MIIEow"):
                         self.assertNotIn(bad, out, (tail[:20], pad))
 
+    def test_a_long_pem_is_masked_to_its_end(self):
+        pem = "-----BEGIN PRIVATE KEY-----\n" + "MIIEvQIBADANBgkqhkiG9w0B\n" * 80
+        self.assertEqual(trace.redact("a " + pem), "a <pem>")
+        self.assertEqual(trace.redact("a " + pem + "-----END PRIVATE KEY----- z"), "a <pem> z")
+        trace.record("routed", src="link", why="x" * 20 + pem)
+        self.assertNotIn("MIIE", last()["why"])
+
+    def test_long_quoted_and_bearer_values_are_masked_whole(self):
+        words, flat = "hunter two words " * 60, "qwertyuiop" * 500
+        for text in (f'password="{words}" end', f"password='{words}' end", f'token="{words}',
+                     f"Authorization: Bearer {flat} end", f"secret={flat} end", f"api_key={flat}"):
+            out = trace.redact(text)
+            for bad in ("hunter", "words", "qwerty", "uiop"):
+                self.assertNotIn(bad, out, text[:30])
+        self.assertTrue(trace.redact(f"Bearer {flat} end").endswith(" end"))
+
     def test_the_bridges_own_secrets_wherever_they_appear(self):
         cd = self.tmp / "config"
         (cd / "bots" / "work").mkdir(parents=True)

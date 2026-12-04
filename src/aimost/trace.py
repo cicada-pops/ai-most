@@ -55,16 +55,18 @@ def _int_env(name: str, default: int) -> int:
 
 
 # ── redaction ──────────────────────────────────────────────────────────────────────────────────────────────────────────
-_PEM = re.compile(r"-----BEGIN [A-Z0-9 ]{1,40}-----.{0,8000}?-----END [A-Z0-9 ]{1,40}-----", re.S)
+# a BEGIN with no END (a key cut by the post's end or by the input cap) is masked to the end of the text
+_PEM = re.compile(r"-----BEGIN [A-Z0-9 ]{1,40}-----(?:.*?-----END [A-Z0-9 ]{1,40}-----|.*)", re.S)
 _URL_CRED = re.compile(r"(\b[A-Za-z][A-Za-z0-9+.-]{0,30}://)[^\s/@:]{1,200}(?::[^\s/]{0,200})?@")
-_BEARER = re.compile(r"\bBearer\s{1,20}[A-Za-z0-9._~+/=-]{1,4000}", re.I)
+_BEARER = re.compile(r"\bBearer\s{1,20}[A-Za-z0-9._~+/=-]+", re.I)
 _SHAPES = re.compile(
     r"\bgh[pousr]_[A-Za-z0-9]{20,}|\bglpat-[A-Za-z0-9_-]{10,}|\bxox[a-z]-[A-Za-z0-9-]{8,}|\bsk-[A-Za-z0-9_-]{16,}"
     r"|\bAKIA[0-9A-Z]{16}\b|\beyJ[A-Za-z0-9_-]{1,2000}\.[A-Za-z0-9_-]{1,2000}\.[A-Za-z0-9_-]{1,2000}")
-# every quantifier is bounded: the redactor runs on every inbound post, and a long flat text must cost next to nothing
+# a value is masked whole, however long (a bound would leave its tail readable); the cost stays linear because a match
+# consumes its value and the input is cut at HARD_IN
 _KV = re.compile(r"\b([\w.-]{0,40}(?:token|secret|password|passwd|api[_-]?key|apikey|authorization)[\w.-]{0,40})([\"']?\s{0,8}[:=]\s{0,8})"
-                 r"((?:(?:Basic|Bearer|Digest|Token|Negotiate|NTLM)\s{1,8})?\"[^\"\n]{0,500}\"|'[^'\n]{0,500}'"
-                 r"|(?:(?:Basic|Bearer|Digest|Token|Negotiate|NTLM)\s{1,8})?[^\s,;&\"']{1,500})", re.I)
+                 r"((?:(?:Basic|Bearer|Digest|Token|Negotiate|NTLM)\s{1,8})?\"[^\"\n]*\"?|'[^'\n]*'?"
+                 r"|(?:(?:Basic|Bearer|Digest|Token|Negotiate|NTLM)\s{1,8})?[^\s,;&\"']+)", re.I)
 _EMAIL = re.compile(r"[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,255}\.[A-Za-z]{2,}")
 _LONG = re.compile(r"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{32,}(?![A-Za-z0-9+/_-])")
 _SECRET_KEY = re.compile(r"secret|token|passw|key|pass", re.I)
