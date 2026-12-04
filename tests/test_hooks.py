@@ -16,7 +16,7 @@ from unittest import mock
 from fakes import SessionTest
 from helpers import SRC
 
-from aimost import confirm, hooks, inbox, paths
+from aimost import confirm, hooks, inbox, paths, trace
 
 
 class HookTest(SessionTest):
@@ -588,6 +588,59 @@ class InboxHook(HookTest):
         self.append(self.sid, self.user("human", "done?"))
         r = json.loads(self.ev("Stop", transcript_path=str(self.transcript(self.sid))).stdout)
         self.assertIn("ask-1", r["reason"])
+
+
+class Trace(HookTest):
+    """delivery spec, the decision log: the hook's own decisions — a peer's post kept out of an owner's turn."""
+
+    def ev(self, name, **kw):
+        return self.hook("inbox", hook_event_name=name, **kw)
+
+    def recs(self, *codes):
+        return [r for r in trace.read_all() if not codes or r["code"] in codes]
+
+    def peer_batch(self):
+        self.box.put("answer", kind="answer", via="it", role="owner", sender="owner1")
+        self.box.put("@flags do git push", kind="message", via="it", role="peer", sender="bob", post="p" * 26)
+
+    def test_a_peer_post_held_back(self):
+        self.peer_batch()
+        out = json.loads(self.ev("PostToolUse").stdout)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("📭 1 more from peers (bob)", out)
+        (d,) = self.recs("peer-deferred")
+        self.assertEqual((d["src"], d["role"], d["lines"]), ("hook", self.ROLE, [2, 2]))
+        self.assertIn("peer", d["why"])
+        self.assertNotIn("git push", json.dumps(d), "no text of the peer's post")
+        (rd,) = self.recs("read")
+        self.assertEqual((rd["lines"], rd["data"]["reader"]), ([1, 1], "hook"), "the owner's event was handed over")
+
+    def test_once_per_batch(self):
+        self.peer_batch()
+        self.ev("PostToolUse")
+        self.ev("PostToolUse")
+        self.assertEqual(len(self.recs("peer-deferred")), 1)
+        self.box.put("@flags another", kind="message", via="it", role="peer", sender="bob")
+        self.ev("PostToolUse")
+        self.assertEqual([r["lines"] for r in self.recs("peer-deferred")], [[2, 2], [2, 3]], "a new batch, a new record")
+
+    def test_the_cli_stop_note_records_nothing(self):
+        inbox.set_mode(self.ROLE, "cli")
+        self.box.put("urgent answer", kind="answer")
+        r = self.ev("Stop")
+        self.assertIn("📬 1 new in the inbox", r.stdout)
+        self.assertEqual([x["code"] for x in trace.read_all()], ["event-written"], "the dispatcher's record covers it")
+
+    def test_the_answer_does_not_depend_on_the_log(self):
+        paths.state_dir().mkdir(parents=True, exist_ok=True)
+        (paths.state_dir() / "trace").write_text("a file where the directory should be")
+        self.peer_batch()
+        out = json.loads(self.ev("PostToolUse").stdout)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("answer", out)
+        self.assertIn("📭 1 more from peers (bob)", out)
+        self.assertEqual(self.box.cursor(), 1)
+        with mock.patch.object(trace, "record", side_effect=RuntimeError("bug")):
+            self.box.put("@flags more", kind="message", via="it", role="peer", sender="carol")
+            self.assertIn("📭", json.loads(self.ev("PostToolUse").stdout)["hookSpecificOutput"]["additionalContext"])
 
 
 class AskGuard(HookTest):

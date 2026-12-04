@@ -20,7 +20,7 @@ from helpers import IsolatedTest
 from itenv import IT, requires_mattermost
 
 from aimost import (askstore, cli_bot, commands, connections, dispatch, heartbeat, hours, inbox, link, linkctx, paths,
-                    prefixsuggest, services)
+                    prefixsuggest, services, trace)
 from aimost import mattermost as mm
 from aimost_admin import request
 
@@ -193,6 +193,202 @@ class Rules(IsolatedTest):
         self.assertEqual(x.command_key({}), "s")
         self.assertIsNone(x.command_key({"kid": "k2"}))
         self.assertIsNone(fake_link().command_key({}))
+
+
+# ── the decision log: what a pass records about each post ──────────────────────────────────────────────────────────────
+
+
+class Trace(IsolatedTest):
+    CH_OPS = {"id": "C", "name": "ops", "type": "O"}
+    CH_RND = {"id": "C", "name": "random", "type": "O"}
+    DM = {"id": "C", "name": "own__me-deployer", "type": "D"}
+
+    def setUp(self):
+        super().setUp()
+        (paths.config_dir() / "connections").mkdir(parents=True)
+        (paths.config_dir() / "connections" / "t.env").write_text("URL=http://x\nOWNER=own\nSESSIONS=deployer\n")
+
+    def world(self, c=None, threads=None):
+        x = fake_link(c, threads)
+        x.delivered, x.unrouted, x.full_end = {}, {}, 0.0
+        x.ctx = types.SimpleNamespace(owner_ids=lambda role: {"OWN"}, state=lambda s: self.tmp / f"{s}.json")
+        x.unrouted_path, x.delivered_path = self.tmp / "u.json", self.tmp / "d.json"
+        return x
+
+    def post(self, x, msg, user="H1", root="", ch=None, pid="a" * 26, **kw):
+        p = {"id": pid, "message": msg, "root_id": root, "user_id": user, "channel_id": "C", "create_at": 100,
+             "update_at": 100, **kw}
+        x.on_post(p, "deployer", {"since": 0, "seen": [], "got": []}, ch or self.DM, 50)
+        return p
+
+    def recs(self, *codes):
+        return [r for r in trace.read_all() if not codes or r["code"] in codes]
+
+    def test_routed_to_a_cli_role(self):
+        inbox.set_mode("deployer", "cli")
+        x = self.world()
+        self.post(x, "@me-deployer can you look at the build, mail me at bob@example.com", ch=self.CH_RND, pid="p" * 26)
+        (routed,) = self.recs("routed")
+        self.assertEqual((routed["src"], routed["role"], routed["conn"], routed["post"], routed["thread"],
+                          routed["channel"], routed["from"], routed["sender"], routed["data"]["rule"]),
+                         ("link", "deployer", "t", "p" * 26, "p" * 26, "random", "h1", "person", "mention"))
+        self.assertIn("mention", routed["why"])
+        self.assertEqual(routed["preview"], "@me-deployer can you look at the build, mail me at <email>")
+        (ev,) = self.recs("event-written")
+        self.assertEqual((ev["post"], ev["role"], ev["line"]), ("p" * 26, "deployer", 1), "the story joins on the post id")
+        self.assertEqual([r["code"] for r in trace.read_all()].count("not-routed"), 0)
+
+    def test_a_dm_and_a_thread_name_their_rule(self):
+        x = self.world(threads={"R": [{"id": "R", "user_id": "BOT", "message": "release", "create_at": 1}]})
+        self.post(x, "hi", ch=self.DM, pid="d" * 26)
+        self.post(x, "and also", user="H2", root="R", ch=self.CH_RND, pid="e" * 26)
+        self.assertEqual([(r["post"][0], r["data"]["rule"]) for r in self.recs("routed")], [("d", "dm"), ("e", "thread")])
+        self.assertEqual(self.recs("routed")[1]["thread"], "R")
+
+    def test_a_thread_route_names_where_it_went(self):
+        x = self.world({"THREAD_ROUTE": "deployer=true"})
+        with mock.patch.object(connections, "thread_route", lambda c, who, root: "reviewer"):
+            self.post(x, "hi", ch=self.DM, pid="d" * 26)
+        (r,) = self.recs("routed")
+        self.assertEqual((r["role"], r["data"]["to"]), ("deployer", "reviewer"))
+        self.assertEqual(self.recs("event-written")[0]["role"], "reviewer")
+
+    def test_people_talk_leaves_nothing(self):
+        x = self.world(threads={"a" * 26: [{"id": "a" * 26, "user_id": "H1", "message": "lunch", "create_at": 1}]})
+        self.post(x, "lunch anyone?", user="H1", ch=self.CH_RND, pid="a" * 26)                       # top level, no owner
+        self.post(x, "sure", user="H2", root="a" * 26, ch=self.CH_RND, pid="b" * 26)                 # people in a thread
+        self.post(x, "@h2 look", user="H1", root="a" * 26, ch=self.CH_RND, pid="c" * 26)
+        self.post(x, "build is green", user="B9", ch=self.CH_RND, pid="d" * 26)                      # a foreign bot, no mention
+        self.assertEqual(self.recs(), [])
+
+    def test_a_bot_that_does_not_name_the_role_leaves_nothing_but_a_mention_does(self):
+        x = self.world()
+        x.users["B9"] = {"is_bot": True, "username": "ci-bot"}
+        self.post(x, "build is green", user="B9", ch=self.CH_RND, pid="d" * 26)
+        self.assertEqual(self.recs(), [])
+
+    def test_a_named_role_with_no_rule_is_not_routed(self):
+        x = self.world()
+        x.routes = link.parse_routes("dm -> self\n")          # no mention rule: the post names the bot and arrives nowhere
+        self.post(x, "@me-deployer ping", ch=self.CH_RND, pid="m" * 26)
+        (r,) = self.recs("not-routed")
+        self.assertEqual((r["data"]["rule"], r["role"], r["post"]), ("no-rule", "deployer", "m" * 26))
+        self.assertEqual(self.recs("routed", "event-written"), [])
+
+    def test_a_muted_thread(self):
+        inbox.Inbox("deployer").subscribe("mute", "r" * 26)
+        x = self.world(threads={"r" * 26: [{"id": "r" * 26, "user_id": "BOT", "message": "release", "create_at": 1}]})
+        self.post(x, "and also", user="H2", root="r" * 26, ch=self.CH_RND, pid="m" * 26)
+        (r,) = self.recs("not-routed")
+        self.assertEqual((r["data"]["rule"], r["thread"], r["post"]), ("muted", "r" * 26, "m" * 26))
+        self.assertIn("mute", r["why"])
+
+    def test_unrouted_owner_post_no_rule_and_unknown_addressee(self):
+        x = self.world({"CHANNEL_OWNERS": "ops:deployer"})
+        x.delivered, x.full_end = {}, 20.0
+        x.exists = lambda n: n != "ghost"
+        x.unrouted = {"A": {"p": {"id": "A", "message": "anyone? bob@example.com", "channel_id": "C", "root_id": ""},
+                            "hit": False, "passes": 1, "who": "deployer", "expect": True, "at": 10.0},
+                      "B": {"p": {"id": "B", "message": "@ghost look", "channel_id": "C", "root_id": "RB"},
+                            "hit": False, "passes": 1, "who": "deployer", "expect": False, "at": 10.0},
+                      "C": {"p": {"id": "C", "message": "@h2 lunch?", "channel_id": "C"},
+                            "hit": False, "passes": 1, "who": "deployer", "expect": True, "at": 10.0}}
+        x.handle = {"deployer": "me-deployer"}
+        x.warn_unrouted()
+        a, b = self.recs("not-routed")
+        self.assertEqual((a["post"], a["data"]["rule"], a["sender"], a["role"]), ("A", "no-rule", "owner", "deployer"))
+        self.assertNotIn("example.com", json.dumps(a))
+        self.assertEqual((b["post"], b["data"]["rule"], b["thread"]), ("B", "unknown-addressee", "RB"))
+        self.assertIn("ghost", b["why"])
+        self.assertEqual(len(self.recs()), 2, "a post addressed to people is not a miss: no record")
+
+    def test_loop_guard_and_edge_pause(self):
+        posts = [{"id": "R", "user_id": "H1", "create_at": 0}] + \
+                [{"id": f"p{i}", "user_id": "B9", "create_at": i} for i in range(1, 8)]
+        x = self.world(threads={"R": posts})
+        p = {"id": "p7", "message": "@me-deployer again", "root_id": "R", "user_id": "B9", "create_at": 7, "update_at": 7,
+             "channel_id": "C"}
+        x.role = lambda uid, who=None: "peer"
+        x.on_post(p, "deployer", {"since": 0, "seen": [], "got": []}, self.CH_RND, 0)
+        (g,) = self.recs("not-routed")
+        self.assertEqual((g["data"]["rule"], g["post"], g["thread"]), ("loop-guard", "p7", "R"))
+        x2 = self.world()
+        x2.edge_paused = lambda p, who: True
+        self.post(x2, "@me-deployer hi", ch=self.CH_RND, pid="q" * 26)
+        self.assertEqual([r["data"]["rule"] for r in self.recs("not-routed")], ["loop-guard", "edge-paused"])
+        self.assertEqual(self.recs("routed"), [])
+
+    def test_two_roles_are_two_records(self):
+        x = self.world()
+        x.bots["reviewer"], x.ids["reviewer"], x.handle["reviewer"] = "tok2", "BOT2", "me-reviewer"
+        p = {"id": "z" * 26, "message": "@me-deployer @me-reviewer both", "root_id": "", "user_id": "H1",
+             "channel_id": "C", "create_at": 100, "update_at": 100}
+        for who in ("deployer", "reviewer"):
+            x.on_post(dict(p), who, {"since": 0, "seen": [], "got": []}, self.CH_RND, 50)
+        self.assertEqual(sorted((r["role"], r["post"]) for r in self.recs("routed")),
+                         [("deployer", "z" * 26), ("reviewer", "z" * 26)])
+
+    def test_held_is_recorded_with_the_schedule(self):
+        tomorrow = hours.DAYS[(datetime.now().weekday() + 1) % 7]
+        x = self.world({"HOURS": f"{tomorrow} 00-23"})
+        x.put("deployer", "late word", sender="h1", kind="message", role="person", channel="ops", thread="t" * 26,
+              post="h" * 26)
+        (h,) = self.recs("held")
+        self.assertEqual((h["src"], h["role"], h["post"], h["thread"]), ("link", "deployer", "h" * 26, "t" * 26))
+        self.assertIn(f"{tomorrow} 00-23", h["why"], "the schedule at the time of the post")
+        (ev,) = self.recs("event-written")
+        self.assertIs(ev["data"]["held"], True)
+        x.put("deployer", "owner word", role="owner", post="o" * 26)
+        self.assertEqual(len(self.recs("held")), 1, "an owner's post is never held")
+
+    def test_excluded_role_once_per_start(self):
+        cd = paths.config_dir()
+        (cd / "bots" / "t").mkdir(parents=True)
+        (cd / "bots" / "t" / "noisy").write_text("tok-noisy-0001\n")
+        (cd / "bots" / "t" / "quiet").write_text("tok-quiet-0002\n")
+        (cd / "connections" / "t.env").write_text("URL=http://x\nOWNER=own\nSESSIONS=*\nEXCLUDE=noisy,ghost\n")
+        link.trace_excluded(connections.connections()["t"])
+        (r,) = self.recs("excluded-role")
+        self.assertEqual((r["src"], r["role"], r["conn"]), ("link", "noisy", "t"), "a role with a token, named in EXCLUDE")
+        self.assertNotIn("tok-noisy", json.dumps(r))
+
+    def test_relay_is_routed(self):
+        root = {"id": "R" * 26, "user_id": "BOT", "props": {"agent": "alpha", "relay": "deployer"}, "create_at": 1}
+        x = self.world({"SESSIONS": "alpha"}, threads={"R" * 26: [root]})
+        x.relay = "deployer"
+        p = {"id": "y" * 26, "message": "go", "root_id": "R" * 26, "user_id": "OWN", "channel_id": "C", "create_at": 100,
+             "update_at": 100}
+        x.on_relay(p, "deployer", "owner", {"type": "D", "name": "OWN__BOT"})
+        (r,) = self.recs("routed")
+        self.assertEqual((r["data"]["rule"], r["post"], r["data"]["to"], r["role"]), ("relay", "y" * 26, "alpha", "deployer"))
+        self.assertEqual(self.recs("event-written")[0]["role"], "alpha")
+
+    def test_delivery_survives_a_dead_log(self):
+        paths.state_dir().mkdir(parents=True, exist_ok=True)
+        (paths.state_dir() / "trace").write_text("a file where the directory should be")
+        x = self.world()
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.post(x, "@me-deployer hi", ch=self.CH_RND, pid="p" * 26)
+            self.post(x, "hi again", ch=self.DM, pid="q" * 26)
+        box = inbox.Inbox("deployer")
+        self.assertEqual([e["post"] for _, e in box.unread()], ["p" * 26, "q" * 26], "both reached the inbox")
+        self.assertIn("p" * 26, x.delivered)
+        self.assertEqual(err.getvalue().count("aimost trace:"), 1, "named once")
+
+    def test_a_raising_writer_does_not_stop_a_delivery_or_a_refusal(self):
+        x = self.world()
+        with mock.patch.object(trace, "record", side_effect=RuntimeError("bug")), \
+                mock.patch.object(trace, "build", side_effect=RuntimeError("bug")):
+            self.post(x, "hi", ch=self.DM, pid="q" * 26)
+            x.edge_paused = lambda p, who: True
+            self.post(x, "hi", ch=self.DM, pid="r" * 26)
+        self.assertEqual([e["post"] for _, e in inbox.Inbox("deployer").unread()], ["q" * 26])
+
+    def test_off_writes_nothing(self):
+        os.environ["AIMOST_TRACE"] = "0"
+        self.post(self.world(), "hi", ch=self.DM)
+        self.assertFalse(paths.trace_dir().exists())
 
 
 class Restart(IsolatedTest):

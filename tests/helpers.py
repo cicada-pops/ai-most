@@ -38,6 +38,8 @@ class IsolatedTest(unittest.TestCase):
         os.environ["AIMOST_STATE_DIR"] = str(self.tmp / "state")
         os.environ["AIMOST_CONFIG_DIR"] = str(self.tmp / "config")
         (self.tmp / "home").mkdir()
+        from aimost import trace
+        trace.reset()          # the log's once-an-hour failure memo and the loaded secrets are per test
 
     def tearDown(self) -> None:
         for k, v in self._saved.items():

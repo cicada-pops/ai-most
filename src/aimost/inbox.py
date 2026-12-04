@@ -29,7 +29,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
-from . import connections, hours, paths
+from . import connections, hours, paths, trace
 
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
 THREAD_RE = re.compile(r"^[a-z0-9]{20,32}$")
@@ -161,8 +161,29 @@ class Inbox:
         with self._locked():
             with open(self._f(".jsonl"), "a", encoding="utf-8") as f:
                 f.write(json.dumps(e, ensure_ascii=False, separators=(",", ":")) + "\n")
+            line = self._line_count()
         os.chmod(self._f(".jsonl"), 0o600)
+        self._trace_written(e, line)
         return e
+
+    def _line_count(self) -> Optional[int]:
+        """Lines in the file — the number of the event just written, which the lock keeps ours. Only for the decision log:
+        None on any failure, so that a delivery never depends on it."""
+        try:
+            if not trace.enabled():
+                return None
+            with open(self._f(".jsonl"), "rb") as f:
+                return f.read().count(b"\n")
+        except Exception:
+            return None
+
+    def _trace_written(self, e: Event, line: Optional[int]) -> None:
+        try:
+            trace.record("event-written", src="inbox", role=self.name, conn=e.get("via"), post=e.get("post"),
+                         thread=e.get("thread"), channel=e.get("channel"), from_=e.get("from"), sender=e.get("role"),
+                         line=line, preview=e.get("text"), data={"held": True} if e.get("held") else None)
+        except Exception:
+            pass
 
     # ── reading ────────────────────────────────────────────────────────────────────────────────────────────────────
     def _deferred_events(self, deferred: List[int]) -> List[Tuple[int, Event]]:
@@ -181,11 +202,12 @@ class Inbox:
         """Unread the role could be woken for now — outside the hours this excludes held events."""
         return len(self._visible())
 
-    def unread(self, ack: bool = False, before_peer: bool = False) -> List[Tuple[int, Event]]:
+    def unread(self, ack: bool = False, before_peer: bool = False, reader: str = "service") -> List[Tuple[int, Event]]:
         """Unread events; ``ack`` moves the cursor past them. ``before_peer`` stops at the first peer post: the cursor is
         linear, so a peer post and everything after it wait for the end of the owner's turn. Held events (bot-hours
         spec): while the hours are closed they are skipped, and a later non-held event is still handed at once — the
-        passed held lines wait in ``<role>.held`` and go out, in order, as soon as the hours open."""
+        passed held lines wait in ``<role>.held`` and go out, in order, as soon as the hours open. ``reader`` — who reads
+        (``hook``, ``cli``, ``service``), for the decision log."""
         with self._locked():
             c, n = self.cursor(), len(self._lines())
             deferred = self._held_lines()
@@ -205,6 +227,7 @@ class Inbox:
                 self._set_held_lines(sorted((set(deferred) - done) | passed))
                 self._set_cursor(new_c)
         if ack:
+            self._trace_read(events, reader)
             acked = [e for _, e in events]
             write_turn_marks(self.name, acked)
             for fn in list(ACK_LISTENERS):
@@ -213,6 +236,20 @@ class Inbox:
                 except Exception:  # a listener (receipt, activity) must never break delivery
                     pass
         return events
+
+    def _trace_read(self, events: List[Tuple[int, Event]], reader: str) -> None:
+        """``released`` (held events handed out: the hours opened) and ``read`` — after the cursor moved, outside the lock."""
+        try:
+            if not events:
+                return
+            held = [i for i, e in events if e.get("held")]
+            if held:
+                trace.record("released", src="inbox", role=self.name, lines=[min(held), max(held)],
+                             why="the working hours opened: held events go to the session")
+            trace.record("read", src="inbox", role=self.name, lines=[min(i for i, _ in events), max(i for i, _ in events)],
+                         data={"reader": reader})
+        except Exception:
+            pass
 
     def urgent(self, kinds: Optional[Sequence[str]] = None) -> bool:
         kinds = list(kinds) if kinds is not None else os.environ.get("AIMOST_URGENT_KINDS", DEFAULT_URGENT).split()
