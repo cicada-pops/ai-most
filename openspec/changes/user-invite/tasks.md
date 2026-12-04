@@ -38,9 +38,9 @@ Verify: `AIMOST_IT=0 python3 -m unittest tests.test_admin -v` — the check must
 
 ## 4. The command `/user invite` (red first)
 
-- [ ] Write the failing tests first: `tests/test_commands.py` (UserInvite: the command forms the request, usage and refusals, a bot cannot ask), `tests/test_hooks.py` (PeerGuard: `aimost admin request` in a peer turn).
-- [ ] Register `user invite`, `user invite status`, `user invite claim` in `commands.py`; the handlers in `edgecmds.py` — flags, the team of the channel, the answer; the help line.
-- [ ] `aimost commands register` prints the `user` trigger.
+- [x] Write the failing tests first: `tests/test_commands.py` (UserInvite: the command forms the request, usage and refusals, a bot cannot ask), `tests/test_hooks.py` (PeerGuard: `aimost admin request` in a peer turn).
+- [x] Register `user invite`, `user invite status`, `user invite claim` in `commands.py`; the handlers in `edgecmds.py` — flags, the team of the channel, the answer; the help line.
+- [x] `aimost commands register` prints the `user` trigger.
 
 Verify: `AIMOST_IT=0 python3 -m unittest tests.test_commands tests.test_hooks -v` — the check must catch: a flag taken from anywhere but the callback, a caller the origins do not name reaching a card, a malformed command recording an order, and a session's request in a peer turn that goes through.
 

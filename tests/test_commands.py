@@ -16,6 +16,7 @@ from fakemm import FakeMM
 from helpers import IsolatedTest
 
 from aimost import commands, edgecmds, heartbeat, hours, paths
+from aimost.names import P
 from aimost import edge as edgemod
 from aimost import link as linkmod
 
@@ -69,7 +70,8 @@ class Registry(Base):
         self.assertEqual(got, {("unfollow", ""): "edge", ("bot-token", ""): "edge", ("agent", "status"): "edge",
                                ("agent", "who"): "edge", ("agent", "waiting"): "bridge", ("agent", "mute"): "bridge",
                                ("agent", "follow"): "bridge", ("agent", "mode"): "bridge", ("agent", "hours"): "bridge",
-                               ("agent", "ask"): "session", ("bot", "add"): "edge", ("bot", "prefix"): "edge"})
+                               ("agent", "ask"): "session", ("bot", "add"): "edge", ("bot", "prefix"): "edge",
+                               ("user", "invite"): "edge"})
 
     def test_help_lists_only_what_the_caller_may_use(self):
         self.mm.user("UH", "nobots")
@@ -84,7 +86,7 @@ class Registry(Base):
 
     def test_registration_urls_are_keyed(self):
         regs = {r["trigger"]: r for r in commands.registration("edge:1", "sl4sh", "T")}
-        self.assertEqual(sorted(regs), ["agent", "bot", "bot-token", "unfollow"])
+        self.assertEqual(sorted(regs), ["agent", "bot", "bot-token", "unfollow", "user"])
         self.assertEqual(regs["agent"]["url"], f"http://edge:1/agent?k={commands.slash_key('sl4sh', 'agent')}")
         self.assertEqual(regs["agent"]["method"], "P")
         self.assertEqual(self.e.handle("/agent?k=" + commands.slash_key("other", "agent"), b"user_id=UO")[0], 403)
@@ -124,6 +126,15 @@ class RegisterCli(IsolatedTest):
         regs = {r["trigger"]: r for r in json.loads(out)}
         key = commands.slash_key("sl4sh-secret-value-0123456789ab", "agent")
         self.assertEqual(regs["agent"]["url"], f"http://edge.example:8770/agent?k={key}")
+
+    def test_the_user_trigger_is_printed(self):
+        code, out, err = self.run_register(["register", "--team", "acme", "--public", "edge:1"])
+        self.assertEqual(code, 0, err)
+        regs = {r["trigger"]: r for r in json.loads(out)}
+        self.assertIn("user", regs, "the chat server learns the trigger from `aimost commands register`")
+        self.assertEqual(regs["user"]["url"], "http://edge:1/user?k=" + commands.slash_key(
+            "sl4sh-secret-value-0123456789ab", "user"))
+        self.assertIn("invite", regs["user"]["auto_complete_hint"])
 
     def test_print_mode_marks_the_unresolved_team_id(self):
         code, out, err = self.run_register(["register", "--team", "acme", "--public", "edge:1"])
@@ -511,3 +522,179 @@ class BotPrefix(test_admin.World):
         self.assertIsNone(self.adm.prefix_holder("ep"), "no hold period")
         self.assertIn("Claim of `ep` recorded", self.say(self.eve, "prefix ep"), "a first claim, right after")
         self.assertIn("Ordered `@pn-docs`", self.say(self.ann, 'add docs "x"'), "the mover's next bot is named pn-")
+
+
+class UserInvite(test_admin.World):
+    """``/user invite`` (commands spec): the edge forms the request itself from the callback — the asker, the team and the
+    answers are the edge's code. The executor side (the card, the press, the password, the limits) is tested in test_admin."""
+
+    ADDR = "bob@example.org"
+
+    def setUp(self):
+        super().setUp()
+        self.carol = self.c.user("carol")
+        self.dave = self.c.user("dave")
+        self.env.update(EDGE_ADMIN_CONFIRMERS=self.ann, EDGE_ADMIN_ORIGINS="user-invite=carol|dave|ann")
+        self.make_edge()
+        self.eve = self.c.user("eve")
+        self.c.channel(self.team, "lounge", "O", {self.carol})
+        self.robot = self.c.user("carol-bot", bot=True, owner=self.carol)
+
+    def say(self, user, text, plugins="admin", **form):
+        form = {"user_id": user, "user_name": self.c.users[user]["username"], "team_id": self.team,
+                "channel_id": self.pub, "text": text, **form}
+        with patch.dict(os.environ, {"AIMOST_PLUGINS": plugins}):
+            return commands.run(self.e, "user", form)
+
+    def cmd(self, login="newbie", **kw):
+        parts = {"email": self.ADDR, "role": "member", "channel": "town"}
+        parts.update(kw)
+        out = login
+        for k, v in parts.items():
+            for one in (v if isinstance(v, list) else [v]):
+                if one is not None:
+                    out += f" --{k} {one}"
+        return "invite " + out
+
+    def cards(self):
+        return [p for p in self.c.posts.values() if (p["props"] or {}).get(P("admin_confirm"))]
+
+    def orders(self):
+        return [j for j in self.journal() if j.get("result") == "ordered"]
+
+    def nothing_recorded(self):
+        self.assertEqual((self.cards(), self.orders()), ([], []))
+        self.assertNotIn(("POST", "/users"), [(m, p) for m, p, _ in self.c.writes])
+        self.assertEqual([p for p in self.c.posts.values() if p["channel_id"] == self.log], [], "no request post")
+
+    def test_the_command_forms_the_request(self):
+        out = self.say(self.carol, self.cmd(channel=["town", "lounge"]), user_name="mallory")
+        self.assertIn("recorded", out.lower())
+        self.assertIn("15 minutes", out)
+        req = next(p for p in self.c.posts.values() if (p["props"] or {}).get(P("admin")))
+        self.assertIn(req["id"], out, "the request's post id is in the answer")
+        self.assertNotIn(self.ADDR, out)
+        self.assertNotIn("bob@", out, "the address is not echoed to the asker")
+        # every field comes from the callback: the person is the user id's login, not the name the form claims
+        spec = req["props"][P("admin")]
+        self.assertEqual((spec["action"], spec["origin"], spec["via"]), ("user-invite", "carol", "command"))
+        self.assertEqual(spec["target"], {"team": "t", "login": "newbie", "email": self.ADDR, "role": "member",
+                                          "channels": ["town", "lounge"]})
+        self.assertEqual(req["user_id"], self.c.me, "the edge's own post")
+        card = self.cards()
+        self.assertEqual(len(card), 1)
+        self.assertIn("carol", card[0]["message"], "the card names the asker")
+        self.assertNotIn("POST /users", [f"{m} {p}" for m, p, _ in self.c.writes], "nothing is created yet")
+        self.assertEqual([o["origin"] for o in self.orders()], ["carol"])
+
+    def test_the_team_is_the_one_of_the_channel(self):
+        other = self.c.team("other")
+        self.c.channel(other, "town", "O", {self.carol})
+        self.say(self.carol, self.cmd(), team_id=other)
+        spec = next(p for p in self.c.posts.values() if (p["props"] or {}).get(P("admin")))["props"][P("admin")]
+        self.assertEqual(spec["target"]["team"], "other")
+        self.assertIn("a channel of a team", self.say(self.carol, self.cmd(login="second"), team_id=""))
+
+    def test_usage_and_refusals(self):
+        usage = "Usage:"
+        for bad in ("invite newbie --role member --channel town",                       # no --email
+                    "invite newbie --email a@b.org --channel town",                      # no --role
+                    "invite newbie --email a@b.org --role admin --channel town",         # no such role
+                    "invite newbie --email a@b.org --email c@d.org --role member",       # a flag twice
+                    "invite newbie --email a@b.org --role member --role member",
+                    "invite newbie --email a@b.org --role member --origin ann",          # an unknown flag
+                    "invite newbie --email a@b.org --role member --channel",             # a missing value
+                    "invite newbie --email --role member",                               # a flag as a value
+                    "invite --email a@b.org --role member",                              # no login
+                    "invite newbie extra --email a@b.org --role member",                 # a stray word
+                    "invite New:Bie --email a@b.org --role member"):                     # not a login
+            out = self.say(self.carol, bad)
+            self.assertIn(usage, out, bad)
+            self.assertIn("/user invite", out)
+            self.nothing_recorded()
+        guest = self.say(self.carol, self.cmd(role="guest"))
+        self.assertIn("guest accounts", guest)
+        self.assertIn("not offered", guest)
+        self.assertEqual(self.cards(), [])
+        self.assertEqual(self.orders(), [], "no journal line of an order")
+        for bad in ("a@b.org@c.org", "no-at-sign"):
+            out = self.say(self.carol, self.cmd(email=bad))
+            self.assertIn("one address", out, bad)
+            self.assertNotIn(bad, out, "a refusal does not echo what was typed")
+        self.nothing_recorded()
+        # not named in the origins: told it is not open, no card, nothing in the log channel
+        out = self.say(self.eve, self.cmd())
+        self.assertIn("not open to you", out)
+        self.assertEqual(self.cards(), [])
+        # without the plugin: not set up
+        out = self.say(self.carol, self.cmd(), plugins="")
+        self.assertIn("not set up on this server", out)
+        self.assertEqual(self.cards(), [])
+        self.assertEqual(self.orders(), [])
+
+    def test_the_origin_any_is_not_a_way_in(self):
+        self.env["EDGE_ADMIN_ORIGINS"] = "user-invite=*"
+        self.make_edge()
+        for who in (self.carol, self.eve):
+            out = self.say(who, self.cmd())
+            self.assertIn("not open to you", out)
+        self.assertEqual((self.cards(), self.orders()), ([], []))
+
+    def test_a_bot_cannot_ask(self):
+        out = self.say(self.robot, self.cmd())
+        self.assertIn("not open to you", out)
+        self.assertEqual((self.cards(), self.orders()), ([], []))
+        # the handler itself refuses too, whatever role the registry resolved
+        call = commands.Call(edge=self.e, name="user", sub="invite", args=self.cmd().split()[1:], user_id=self.robot,
+                             user_name="carol", team_id=self.team, channel_id=self.pub,
+                             caller={"id": self.robot, "username": "carol", "is_bot": True}, role="person")
+        with patch.dict(os.environ, {"AIMOST_PLUGINS": "admin"}):
+            self.assertIn("comes from a person", edgecmds.user_invite(call))
+        self.assertEqual((self.cards(), self.orders()), ([], []))
+
+    def test_a_taken_person_is_refused_in_the_answer(self):
+        self.c.user("newbie")
+        out = self.say(self.carol, self.cmd())
+        self.assertIn("already in use", out)
+        self.assertEqual(self.cards(), [])
+
+    def test_status_and_claim_are_the_executors(self):
+        self.assertIn("Nothing recorded", self.say(self.carol, "invite status"))
+        self.say(self.carol, self.cmd())
+        self.assertIn("recorded", self.say(self.carol, "invite status"))
+        self.assertNotIn("Nothing recorded", self.say(self.carol, "invite status"))
+        self.assertIn("Nothing recorded", self.say(self.dave, "invite status"), "another person's request is not listed")
+        r = self.press(user=self.ann)
+        self.assertIn("created", self.say(self.carol, "invite status"))
+        pw = next(b["password"] for m, p, b in self.c.writes if (m, p) == ("POST", "/users"))
+        pid = next(p["id"] for p in self.c.posts.values() if (p["props"] or {}).get(P("admin")))
+        self.assertIn("b***@example.org", self.say(self.carol, "invite status"))
+        self.assertNotIn(self.ADDR, self.say(self.carol, "invite status"))
+        # the claim: the confirmer who pressed, once; everybody else is refused; the answer is ephemeral
+        for who in (self.carol, self.dave):
+            out = self.say(who, f"invite claim {pid}")
+            self.assertNotIn(pw, out)
+            self.assertIn("nothing is held", out)
+        form = {"user_id": self.ann, "user_name": "ann", "team_id": self.team, "channel_id": self.pub,
+                "text": f"invite claim {pid}"}
+        with patch.dict(os.environ, {"AIMOST_PLUGINS": "admin"}):
+            code, body = self.e.handle(f"/user?k={self.e.slash_key('user')}", urllib.parse.urlencode(form).encode())
+        self.assertEqual((code, body["response_type"]), (200, "ephemeral"))
+        self.assertIn(pw, body["text"], "the password is the answer to the approver")
+        self.assertIn("nothing is held", self.say(self.ann, f"invite claim {pid}"), "once")
+        self.assertIn("request post id", self.say(self.ann, "invite claim"))
+        # nowhere else: no post, journal, log line, answer to the asker
+        seen = [json.dumps(list(self.c.posts.values())), "\n".join(self.lines), json.dumps(self.journal()),
+                self.say(self.carol, "invite status"), self.say(self.carol, self.cmd(login="second")), json.dumps(r["update"])]
+        self.assertFalse([i for i, t in enumerate(seen) if pw in t], "the password is only in the approver's answers")
+
+    def test_help_lists_what_the_caller_may_use(self):
+        for text in ("help", "invite help", ""):
+            out = self.say(self.carol, text)
+            self.assertIn("/user invite", out, text)
+            self.assertIn("--email", out)
+            self.assertIn("status", out)
+            self.assertIn("claim", out)
+        self.assertIn("No /user commands are open to you", self.say(self.robot, "help"))
+        self.assertEqual(self.cards(), [])
+        self.assertIn("Unknown subcommand", self.say(self.carol, "remove x"))

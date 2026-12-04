@@ -12,6 +12,10 @@
   the name and the owner come from the callback, the admin plugin's executor runs the confirmation, and every answer
   here is posted by the edge's code. The order needs the ``admin`` plugin set up on the server; without it the command
   says so ephemerally and nothing is created.
+- ``/user invite <login> --email <address> --role member --channel <channel> [--channel …]``, ``/user invite status``,
+  ``/user invite claim <request post id>`` — a colleague asks for a person, a confirmer approves, the edge creates the
+  account (admin spec, ``user-invite``). The asker and the team come from the callback; the one-time password is only ever
+  the ephemeral answer of the claim (and of the press).
 """
 
 from __future__ import annotations
@@ -567,6 +571,88 @@ def bot_prefix_status(call: Call) -> str:
     return "Your prefix claims:\n" + "\n".join(rows) + "\n\n" + BOT_PREFIX_HELP
 
 
+# ── /user invite — a colleague asks for a person; the admin plugin's executor creates the account behind a card
+USER_INVITE_HELP = ("`/user invite <login> --email <address> --role member --channel <channel> [--channel …]` — ask for a "
+                    "person: a confirmer approves, then the account is made with a one-time password only the confirmer "
+                    "sees; every flag but `--channel` is needed, `--channel` is a public channel (at most 10) · "
+                    "`/user invite status` — your requests and their state · "
+                    "`/user invite claim <request post id>` — the confirmer who pressed takes the one-time password "
+                    "again, once")
+USER_INVITE_USAGE = ("Usage: `/user invite <login> --email <address> --role member --channel <channel> [--channel …]` "
+                     "· `/user invite status` · `/user invite claim <request post id>`")
+_INVITE_FLAGS = ("--email", "--role", "--channel")
+
+
+def _invite_parse(args: List[str]):
+    """→ (login, {"email", "role", "channels"}) or None (the usage line). Flags are taken only from the words of the
+    command: a flag twice (but ``--channel``), an unknown one, a missing value and a stray word are all usage."""
+    from aimost_admin import executor
+    if not args or args[0].startswith("--") or not executor.NAME.fullmatch(args[0].lstrip("@").lower()):
+        return None
+    got: dict = {}
+    channels: List[str] = []
+    rest = args[1:]
+    while rest:
+        flag = rest.pop(0)
+        if flag not in _INVITE_FLAGS or not rest or rest[0].startswith("--"):
+            return None
+        val = rest.pop(0)
+        if flag == "--channel":
+            channels.append(val.lstrip("~").lower())
+        elif flag in got:
+            return None
+        else:
+            got[flag] = val
+    if "--email" not in got or got.get("--role") not in ("member", "guest"):
+        return None
+    return args[0].lstrip("@").lower(), {"email": got["--email"], "role": got["--role"], "channels": channels}
+
+
+def user_invite(call: Call) -> str:
+    edge, args = call.edge, call.args
+    if not args or args[0] == "help":
+        return USER_INVITE_HELP
+    from .connections import _split
+    if "admin" not in _split(os.environ.get("AIMOST_PLUGINS", "")):
+        return "Inviting is not set up on this server — ask the chat admin to enable the admin plugin."
+    if call.caller.get("is_bot"):
+        return "A request comes from a person — a bot cannot invite."
+    from aimost_admin import executor
+    login = (call.user_name or "").strip().lower()
+    if not login:
+        return "The command did not carry your login — run it once more from your account."
+    admin = executor.admin(edge)
+    if login not in admin.origins().get("user-invite", ()):
+        return "Inviting is not open to you — ask the chat admin to name you for it."
+    if args[0] == "status":
+        return admin.invite_status(login)
+    if args[0] == "claim":
+        out = admin.invite_claim(call.user_id, args[1] if len(args) == 2 else "")
+        return ("Cannot claim — " + out[len("admin: refused — "):]) if out.startswith("admin: refused — ") else out
+    parsed = _invite_parse(args)
+    if parsed is None:
+        return USER_INVITE_USAGE
+    who, flags = parsed
+    if not call.team_id:
+        return "Ask in a channel of a team — the person joins that team."
+    try:
+        team = edge.api("GET", f"/teams/{call.team_id}")["name"]
+    except Exception:
+        return "The team of this channel is not visible — run the command once more."
+    req = {"action": "user-invite", "origin": login, "why": f"/user invite: @{who}",
+           "target": {"team": team, "login": who, "email": flags["email"], "role": flags["role"],
+                      "channels": flags["channels"]}}
+    try:
+        executor.validate(req, admin.origins())
+        pid, out = admin.command_request(req, login)
+    except executor.Refused as e:
+        return f"Cannot invite: {e}"
+    if out.startswith("admin: refused — "):
+        return f"Cannot invite — {out[len('admin: refused — '):]}"
+    return (f"Recorded — request `{pid}` for @{who}. A confirmer has 15 minutes to press; until then nothing exists. "
+            "Your requests — `/user invite status`.")
+
+
 register(Command("unfollow", "", "edge", "unfollow quiet bot threads", "[@<bot> [period|off] | list]",
                  who=("owner", "person"), handler=unfollow))
 register(Command("bot-token", "", "edge", "issue or revoke your bot's token or button key", "<bot> [revoke] | key [revoke]",
@@ -587,3 +673,6 @@ register(Command("bot", "add", "edge", "order your own bot; an admin confirms, t
                  '<role> "<purpose>" | status', who=("owner", "person"), handler=bot_add))
 register(Command("bot", "prefix", "edge", "claim a short prefix that names your future bots; an admin confirms",
                  "<short> | status", who=("owner", "person"), handler=bot_prefix))
+register(Command("user", "invite", "edge", "ask for a person; an admin confirms, then the account is made",
+                 "<login> --email <address> --role member --channel <channel> | status | claim <request post id>",
+                 who=("owner", "person"), handler=user_invite))
