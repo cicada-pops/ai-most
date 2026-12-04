@@ -1,21 +1,21 @@
 ## ADDED Requirements
 
 ### Requirement: `/user invite` is an edge command that forms an admin request
-`/user invite <login> --email <address> --role member|guest --channel <channel> [--channel …]` SHALL be an `edge` [command kind](../../../../../docs/glossary.md#command-kind) of the [trigger](../../../../../docs/glossary.md#trigger) `user`, open to `owner` and `person`, whose handler forms a `user-invite` admin request itself: the origin is the user the callback carried, the team is the team of the channel the command was typed in, and the answer to the caller says "recorded", the request's post id and that a confirmer has 15 minutes.
-Every flag SHALL be required except `--channel` for a member; a flag given twice other than `--channel`, an unknown flag and a missing value SHALL be answered with the usage line and record nothing.
+`/user invite <login> --email <address> --role member --channel <channel> [--channel …]` SHALL be an `edge` [command kind](../../../../../docs/glossary.md#command-kind) of the [trigger](../../../../../docs/glossary.md#trigger) `user`, open to `owner` and `person`, whose handler forms a `user-invite` admin request itself: the origin is the user the callback carried, the team is the team of the channel the command was typed in, and the answer to the caller says "recorded", the request's post id and that a confirmer has 15 minutes.
+Every flag SHALL be required except `--channel`; a flag given twice other than `--channel`, an unknown flag and a missing value SHALL be answered with the usage line and record nothing.
 A caller who is a bot SHALL be refused; a caller the origins list does not name SHALL be answered that inviting is not open to them.
 Without the admin plugin the command SHALL answer that inviting is not set up on this server.
 `/user invite status` SHALL list the caller's own requests (admin spec); `/user invite claim <request post id>` SHALL deliver the held one-time password to the confirmer who pressed, once (admin spec).
 `/user help` and `/user invite help` SHALL list the subcommands the caller may use.
 
 #### Scenario: a colleague asks for a person
-- **WHEN** alice, named for `user-invite` in `EDGE_ADMIN_ORIGINS`, types `/user invite bob --email bob@example.org --role guest --channel town-square` in a channel of team `it`
+- **WHEN** alice, named for `user-invite` in `EDGE_ADMIN_ORIGINS`, types `/user invite bob --email bob@example.org --role member --channel town-square` in a channel of team `it`
 - **THEN** an ephemeral "recorded — request <id>", a card in the log channel naming alice as the asker, and nothing created yet
 Test: `tests/test_commands.py` (UserInvite.test_the_command_forms_the_request) — NEW
 
 #### Scenario: a malformed command
 - **WHEN** a caller types `/user invite bob --role member` (no `--email`), or `--role admin`
-- **THEN** the usage line, no request recorded, no journal line of an order
+- **THEN** the usage line, no request recorded, no journal line of an order; for `--role guest` the answer says guest accounts are not offered on this server
 Test: `tests/test_commands.py` (UserInvite.test_usage_and_refusals) — NEW
 
 #### Scenario: a bot types the command

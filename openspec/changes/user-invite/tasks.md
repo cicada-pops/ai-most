@@ -1,24 +1,23 @@
 # Tasks — an admin-approved person, created by the edge
 
-## 0. Probe the server before any code (answers design Q7, Q8 and Q9)
+## 0. Probe the first sign-in before any code (the answers go into design D4 and D12)
 
-- [ ] Against the disposable Mattermost of `tests/integration/`: create a user with the edge's token and a generated password, and record whether it signs in (`RequireEmailVerification` on and off), the answer for an address and a login that are taken, and how `last_password_update` moves on a password change by the person and by `PUT /users/{id}/password`.
-- [ ] Demote a new account to a guest, add it to a team and a public channel, and record what the guest sees; with `GuestAccountsSettings.Enable` off, record the answer.
-- [ ] With a non-admin holding `system_user_manager` (when the stack's licence allows it), try `POST /users` and record the answer; record that `POST /users/{id}/demote` and `PUT /users/{id}/password` answer for the edge's token.
-- [ ] Record the answers in `design.md` (Q7, Q8, Q9 closed) before group 1 starts.
+- [ ] Against the disposable Mattermost of `tests/integration/` (SMTP off, `EnableUserCreation` off, `RequireEmailVerification` off, no licence, like the chat host): create a user with the edge's token and a generated password, add it to the team, and record whether it signs in with that password.
+- [ ] Record the answer for an address and a login that are taken, how `last_password_update` moves on a password change by the person and by `PUT /users/{id}/password`, and what the replaced password does to the person's sessions.
+- [ ] Record the answers in `design.md` before group 1 starts.
 
 Verify: `AIMOST_IT=1 python3 -m unittest tests.test_admin_it.UserInvite.test_probe -v` — the check must catch: an admin-created account that cannot sign in, a password path that does not change what signs in, a taken address the server accepts, and a recorded answer the server does not give.
 
 ## 1. The executor action `user-invite` (red first)
 
-- [ ] Write the failing tests first: `tests/test_admin.py` (UserInvite: only the edge forms it, the asker does not approve themselves, member end to end, guest needs a channel, channels are public and few, existing person refused the same way, a failed guest step leaves no reach, the origin `*` refused, calls stay on the paths).
-- [ ] Add `user-invite` to `ACTIONS` and `ACTIONS_HELP`; `validate` takes `{"team", "login", "email", "role", "channels"}`, the login under `NAME` and not reserved, the address as one address, the role `member` or `guest`, the origin `*` refused.
-- [ ] `plan`: the dry run reads `GET /config` (`PasswordSettings`, `GuestAccountsSettings.Enable`), the address and the login, the channels; refusals as in the spec; the card lines; the fingerprint over address, login, role and channels.
+- [ ] Write the failing tests first: `tests/test_admin.py` (UserInvite: only the edge forms it, the asker does not approve themselves, member end to end, guest is refused clearly, channels are public and few, existing person refused the same way, a failed team step leaves no reach, the origin `*` refused, calls stay on the paths).
+- [ ] Add `user-invite` to `ACTIONS` and `ACTIONS_HELP`; `validate` takes `{"team", "login", "email", "role", "channels"}`, the login under `NAME` and not reserved, the address as one address, the role `member` and `guest` refused with its message, the origin `*` refused.
+- [ ] `plan`: the dry run reads `GET /config` (`PasswordSettings`), the address and the login, the channels; refusals as in the spec; the card lines; the fingerprint over address, login, role and channels.
 - [ ] The path list: the invitation's calls for `user-invite` only, `PUT /users/{id}/password` for an account the edge recorded.
-- [ ] `execute`: create, demote (guest), team, channels, read back; a failure before the channels replaces the password and names the account; `done` or `partial N of M`.
+- [ ] `execute`: create, team, channels, read back; a failure before the channels replaces the password and names the account; `done` or `partial N of M`.
 - [ ] The press: the edge-authored post check, the asker's own press refused without spending the card, the owner exception.
 
-Verify: `AIMOST_IT=0 python3 -m unittest tests.test_admin -v` — the check must catch: a request from a session or a client reaching a card, the asker approving their own card, a guest ever in the team as a member, a taken address or login reaching `POST /users`, a password set for an account the edge did not make, and an invitation call outside its paths.
+Verify: `AIMOST_IT=0 python3 -m unittest tests.test_admin -v` — the check must catch: a request from a session or a client reaching a card, the asker approving their own card, a guest accepted as a role, a taken address or login reaching `POST /users`, a password set for an account the edge did not make, and an invitation call outside its paths.
 
 ## 2. The one-time password: delivery, claim, watch, burn (red first)
 
@@ -48,7 +47,7 @@ Verify: `AIMOST_IT=0 python3 -m unittest tests.test_commands tests.test_hooks -v
 ## 5. Over the disposable Mattermost, and the spec gates
 
 - [ ] `tests/test_admin_it.py` (UserInvite.test_creation_on_a_real_server with no bridge process, UserInvite.test_probe).
-- [ ] The line in `docs/backlog.md` for the email and link ways; the glossary entry when the spec is applied.
+- [ ] The lines in `docs/backlog.md` for the email way and the guest role; the glossary entry when the spec is applied.
 - [ ] Spec gates green after the delta is applied.
 
-Verify: `AIMOST_IT=1 python3 -m unittest tests.test_admin_it -v` and `AIMOST_IT=0 python3 -m unittest tests.test_glossary tests.test_openspec_shape tests.test_prose_lines -v` — the check must catch: a created account that cannot sign in, a guest with a team-wide reach, an unchanged password that still signs in after the term, and a requirement without its `Test:` line.
+Verify: `AIMOST_IT=1 python3 -m unittest tests.test_admin_it -v` and `AIMOST_IT=0 python3 -m unittest tests.test_glossary tests.test_openspec_shape tests.test_prose_lines -v` — the check must catch: a created account that cannot sign in, an unchanged password that still signs in after the term, and a requirement without its `Test:` line.

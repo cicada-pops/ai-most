@@ -1,11 +1,11 @@
 ## ADDED Requirements
 
 ### Requirement: A person is created only by an approved request the edge formed itself
-`user-invite` SHALL create one account in one team: the target is `{"team", "login", "email", "role", "channels"}`, `role` is `member` or `guest`, `channels` are public channels of that team.
+`user-invite` SHALL create one account in one team: the target is `{"team", "login", "email", "role", "channels"}`, `role` is `member` (the only role of the first version) and `channels` are public channels of that team.
 The [edge](../../../../../docs/glossary.md#edge) SHALL accept `user-invite` only from a request it formed itself from a slash command: the [origin](../../../../../docs/glossary.md#origin) is the user the callback carried, and the request post MUST be authored by the edge's own bot.
 A request that arrives through `aimost admin request`, from any other bot, from a session or from a file SHALL be refused with a `refused` [journal](../../../../../docs/glossary.md#journal) line and no card — so a turn started by a peer's post, which may only read, cannot create a person.
 The execution SHALL happen only on a press by a [confirmer](../../../../../docs/glossary.md#confirmer) on that card, within the window, once, under the fingerprint rules of every admin action; the fingerprint covers the address, the login, the role and the channels.
-The card SHALL show who asks, the login, the address, the role, the channels, that the account is created at once with a one-time password handed to the one who presses, that **no rollback exists**, and who can press.
+The card SHALL show who asks, the login, the address, the role, the channels, that the account is created at once with a one-time password handed to the one who presses and that the person is asked in words to change it at the first sign-in (the server cannot force it), that **no rollback exists**, and who can press.
 A press by the origin itself SHALL be refused, without spending the card, unless the origin is the edge owner (`EDGE_OWNER`).
 
 #### Scenario: a request from a session is not a card
@@ -27,7 +27,8 @@ Test: `tests/test_admin.py` (UserInvite.test_member_end_to_end) — NEW
 The edge SHALL create the account by `POST /users` with the login, the address, a generated password that satisfies the server's `PasswordSettings` (read by `GET /config`; the dry run is refused naming the setting when it cannot be read) and no welcome mail, then add it to the team and the channels.
 The password SHALL be delivered once, in the answer to the press — an ephemeral text only the presser sees — and, in case it was missed, held in the edge's state (0600) for one `/user invite claim <request post id>` by the same confirmer within `EDGE_INVITE_HOLD_S` (default 900), after which the held value is removed.
 The password MUST NOT appear in any post, journal line, edge log, error text or answer to the asker; a second claim, a claim by anyone else and a late claim SHALL be refused with a journal line naming the request, never the value.
-The approver tells the person the password outside the chat; the card and the answer say so.
+The approver tells the person the password outside the chat and asks them to change it at the first sign-in, because the server has no way to force a change; the card and the answer to the press say both.
+The generated password SHALL be at least 12 characters and satisfy `PasswordSettings`, whose minimum length the chat host sets to 8 with no other rule.
 After `done` the edge SHALL keep the account in its state as having a temporary password (the login, the user id, the time) and SHALL watch it: when the person's `last_password_update` moves, the journal gets `changed`; when `EDGE_INVITE_TTL_H` (default 24) passes without that, the edge SHALL replace the password with a random one nobody sees (`PUT /users/{id}/password`), record `burned`, and post one line in the log channel — the account stays, and an operator gives the person a new start.
 
 #### Scenario: the approver takes the password once
@@ -45,22 +46,21 @@ Test: `tests/test_admin.py` (UserInvite.test_claim_is_for_the_approver_only) —
 - **THEN** the temporary password is replaced by a random one, the journal says `burned`, the log channel has one line; the account is still there
 Test: `tests/test_admin.py` (UserInvite.test_unchanged_password_is_burned, UserInvite.test_changed_password_is_recorded) — NEW
 
-### Requirement: The role decides the account's reach
-A `member` SHALL be a team member, with no channel required; a `guest` SHALL be made a guest before it is added to the team (`POST /users/{id}/demote`) and SHALL see only the channels named, so `--channel` is required for a guest.
-When the role or the team step fails, the password SHALL NOT be handed out, the password SHALL be replaced by a random one at once, and the result SHALL be `error` naming the account that exists without a team, for an operator to remove; a failure only at a channel SHALL be `partial N of M`, the password handed out as usual.
+### Requirement: The first version creates members only
+A `member` SHALL be a team member, with no channel required, created by `POST /users` and added by `POST /teams/{id}/members`.
+`--role` SHALL be given; `guest` SHALL be refused before any card with the message that guest accounts need a licensed server edition and are not offered, and any other value SHALL be refused naming `member` as the only role.
 The channels SHALL be public channels of the command's team that exist at the dry run; a private channel, a channel of another team and more than 10 channels SHALL be refused ("ask a member of that channel" for a private one).
-`--role` SHALL be given; any other value is refused naming `member` and `guest`.
-The dry run SHALL be refused naming `GuestAccountsSettings.Enable` when a guest is asked for and the setting is off.
+When the team step fails after the account was created, the password SHALL NOT be handed out, SHALL be replaced by a random one at once, and the result SHALL be `error` naming the account that exists without a team, for an operator to remove; a failure only at a channel SHALL be `partial N of M`, the password handed out as usual.
 
-#### Scenario: a guest without a channel
-- **WHEN** a request has `--role guest` and no `--channel`
-- **THEN** refused before the card: a guest needs at least one channel
-Test: `tests/test_admin.py` (UserInvite.test_guest_needs_a_channel, UserInvite.test_channels_are_public_and_few) — NEW
+#### Scenario: a guest is refused
+- **WHEN** a request has `--role guest`
+- **THEN** refused before the card: "guest accounts are not offered on this server — `--role member`", nothing recorded but a `refused` journal line
+Test: `tests/test_admin.py` (UserInvite.test_guest_is_refused_clearly, UserInvite.test_channels_are_public_and_few), `tests/test_commands.py` (UserInvite.test_usage_and_refusals) — NEW
 
-#### Scenario: the guest step fails
-- **WHEN** the demotion answers an error after the account was created
+#### Scenario: the team step fails
+- **WHEN** adding the new account to the team answers an error after the account was created
 - **THEN** the account is in no team and no channel, its password is replaced, nothing is handed out, the result is `error` naming the account
-Test: `tests/test_admin.py` (UserInvite.test_a_failed_guest_step_leaves_no_reach) — NEW
+Test: `tests/test_admin.py` (UserInvite.test_a_failed_team_step_leaves_no_reach) — NEW
 
 ### Requirement: A person who is already in the chat is not created again
 The dry run SHALL read the address and the login with the edge's own rights and refuse when either belongs to an account, active or deactivated, naming the way out: `channel-member-add` for a person already in the chat, an operator for a deactivated one.
@@ -100,7 +100,7 @@ For one request the journal SHALL hold `ordered` (the asker), `started` (the con
 Test: `tests/test_admin.py` (UserInvite.test_status_lists_only_the_askers_own) — NEW
 
 ### Requirement: An invitation touches only its own paths
-The API paths open to `user-invite` SHALL be `GET /config` (settings read), `GET /users/email/<address>`, `GET /users/username/<login>`, `POST /users`, `POST /users/{id}/demote`, `PUT /users/{id}/password`, `POST /teams/{id}/members`, `POST /channels/{id}/members`, `GET /users/{id}`, and the reads the plan already uses; deactivating or deleting a person, a role change, `PUT /users/{id}` and any password path for another action MUST NOT be open to it.
+The API paths open to `user-invite` SHALL be `GET /config` (the password rule), `GET /users/email/<address>`, `GET /users/username/<login>`, `POST /users`, `PUT /users/{id}/password`, `POST /teams/{id}/members`, `POST /channels/{id}/members`, `GET /users/{id}`, and the reads the plan already uses; deactivating or deleting a person, a role change, `PUT /users/{id}` and any password path for another action MUST NOT be open to it.
 `PUT /users/{id}/password` SHALL be sent only for an account this edge created and recorded as having a temporary password.
 
 #### Scenario: the edge cannot touch an old account
@@ -109,8 +109,8 @@ The API paths open to `user-invite` SHALL be `GET /config` (settings read), `GET
 Test: `tests/test_admin.py` (UserInvite.test_calls_stay_on_the_invitation_paths, UserInvite.test_a_password_is_set_only_for_its_own_account, Refusals.test_api_paths) — NEW
 
 ### Requirement: Creating a person is proven over a real server
-The whole chain SHALL be run against the disposable Mattermost: the command, the card, the press as the chat server makes it, the account made, a sign-in with the delivered password, the team and channel membership, the guest limits, the burn of an unchanged password, and the journal.
-What a fake cannot say — whether the admin-created account may sign in, the answer for a guest and for an existing address, the effect of `PUT /users/{id}/password` on the person's sessions — SHALL be recorded by a probe in the same file.
+The whole chain SHALL be run against the disposable Mattermost: the command, the card, the press as the chat server makes it, the account made, a sign-in with the delivered password, the team and channel membership, the burn of an unchanged password, and the journal.
+What a fake cannot say — whether the admin-created account may sign in, the answer for an existing address, the effect of `PUT /users/{id}/password` on the person's sessions — SHALL be recorded by a probe in the same file.
 
 #### Scenario: the person signs in and the password is burned
 - **WHEN** on the disposable server a member is created, the delivered password signs in, and a second account's password goes unchanged past the term
