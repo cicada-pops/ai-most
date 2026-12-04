@@ -301,7 +301,7 @@ class Logs(Served):
         self.assertEqual([a[3] for a, _ in seen], list(install.CORE_UNITS))
         for a, kw in seen:
             self.assertEqual(a[:3] + a[4:], ["journalctl", "--user", "-u", "-n", "200", "--no-pager", "-o", "short-iso"])
-            self.assertEqual(kw["timeout"], 5)
+            self.assertEqual(kw["timeout"], web.JOURNAL_S)
             self.assertNotIn("evil", " ".join(a))
         self.assertIn("aimost-link.service line 1", body)
         self.assertIn("wake alice", body)
@@ -321,6 +321,30 @@ class Logs(Served):
         self.start()
         with mock.patch.object(web.subprocess, "run", side_effect=web.subprocess.TimeoutExpired("journalctl", 5)):
             self.assertIn("did not answer", self.get("/logs")[2])
+
+    def test_a_slow_journalctl_is_answered_not_cut_by_the_request_deadline(self):
+        stub = self.fake / "journalctl"
+        stub.write_text("#!/bin/sh\nsleep 5\n")
+        stub.chmod(0o755)
+        self.put_log("2026-12-04 10:00:00 wake alice\n")
+        self.start()
+        with mock.patch.dict(os.environ, {"PATH": f"{self.fake}:{os.environ['PATH']}"}), \
+                mock.patch.object(web, "REQUEST_S", 2.0), mock.patch.object(web, "JOURNAL_S", 1):
+            st, _, body = self.get("/logs")
+        self.assertEqual(st, 200)
+        self.assertEqual(body.count("the journal did not answer"), len(install.CORE_UNITS))
+        self.assertIn("wake alice", body)
+
+    def test_the_request_deadline_still_cuts_a_stalled_client(self):
+        import socket
+        self.start()
+        with mock.patch.object(web, "REQUEST_S", 0.5):
+            c = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+            c.sendall(b"GET / HTTP/1.1\r\nHost: x")          # never finished
+            t = time.time()
+            self.assertEqual(c.recv(10), b"")
+            self.assertLess(time.time() - t, 3)
+            c.close()
 
     def test_the_file_tail_is_64_kib(self):
         self.put_log("OLDEST-LINE\n" + "x" * 100 + "\n" + ("filler line\n" * 8000) + "NEWEST-LINE\n")

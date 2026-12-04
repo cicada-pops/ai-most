@@ -27,11 +27,12 @@ from urllib.parse import parse_qs, urlsplit
 from . import dispatch, install, paths, trace, trace_story
 
 LIVE_TTL_S = 15
-LIVE_ASK_S = 5
-JOURNAL_S = 5
+LIVE_ASK_S = 2         # the viewer's own work (a query, a journal read) is bounded well under the request deadline
+JOURNAL_S = 2
 ROWS = 200
 Q_MAX = 200            # characters of the search word; a longer one is refused
-REQUEST_S = 5.0        # the whole request must arrive within this (a stalled or dribbling client is cut off)
+REQUEST_S = 5.0        # the whole request must arrive within this (a stalled or dribbling client is cut off); the server's own
+#                        work after the request is read is not under it
 MAX_CONNECTIONS = 32   # at once; a connection over it is closed unanswered
 FILE_TAIL = 64 * 1024
 REFRESH_S = 10
@@ -245,6 +246,11 @@ class Handler(BaseHTTPRequestHandler):
             sock.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
+
+    def parse_request(self) -> bool:
+        ok = super().parse_request()
+        self._deadline.cancel()                  # the request is read: the deadline covered only that
+        return ok
 
     def finish(self) -> None:
         self._deadline.cancel()
