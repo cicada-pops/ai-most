@@ -42,13 +42,13 @@ Verify: `AIMOST_IT=0 python3 -m unittest tests.test_glossary tests.test_openspec
 
 ## 5. Second step: `aimost web`, the read-only viewer (red first)
 
-- [ ] Write the failing tests first: `tests/test_web.py` (loopback only, host header, methods, each page, escaping, redaction, no writes, logs).
-- [ ] Add `src/aimost/web.py` on `http.server.ThreadingHTTPServer` (Python 3.8, no dependency) and `src/aimost/cli_web.py` with `--port` (default 8731) and `--bind` (loopback addresses only, a non-loopback value refused with exit 2).
-- [ ] Answer `GET` and `HEAD` only (405 otherwise), refuse a `Host` header that is not the bound loopback name and port (403), send no CORS header, and set `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` and a `Content-Security-Policy` that allows no script and no remote resource.
-- [ ] Pages: `/` the roles table, `/events` the timeline with `role`, `code`, `post`, `thread`, `since` and `q` filters, `/story/<id>` the story of `aimost trace`, `/logs` the tail of the bridge services' logs (`design.md`, D12); a plain `<meta http-equiv="refresh">` and no script.
-- [ ] The roles table reads the state without writing it: add a read-only form of `inbox.mode_of` that neither writes its bot-cache file nor asks the chat server; the live column uses the dispatcher's liveness query, cached for 15 s, and shows "unknown" when it does not answer.
-- [ ] Every value shown is redacted again and HTML-escaped; the log tail runs `journalctl` with fixed unit names and a timeout, and falls back to `dispatch.log` alone.
-- [ ] Per the owners' answer to Q4, an optional token.
+- [x] Write the failing tests first: `tests/test_web.py` (loopback only, host header, methods, each page, escaping, redaction, no writes, logs).
+- [x] Add `src/aimost/web.py` on `http.server.ThreadingHTTPServer` (Python 3.8, no dependency) and `src/aimost/cli_web.py` with `--port` (default 8731) and `--bind` (loopback addresses only, a non-loopback value refused with exit 2).
+- [x] Answer `GET` and `HEAD` only (405 otherwise), refuse a `Host` header that is not the bound loopback name and port (403), send no CORS header, and set `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` and a `Content-Security-Policy` that allows no script and no remote resource.
+- [x] Pages: `/` the roles table, `/events` the timeline with `role`, `code`, `post`, `thread`, `since` and `q` filters, `/story/<id>` the story of `aimost trace`, `/logs` the tail of the bridge services' logs (`design.md`, D12); a plain `<meta http-equiv="refresh">` and no script.
+- [x] The roles table reads the state without writing it: add a read-only form of `inbox.mode_of` that neither writes its bot-cache file nor asks the chat server; the live column uses the dispatcher's liveness query, cached for 15 s, and shows "unknown" when it does not answer.
+- [x] Every value shown is redacted again and HTML-escaped; the log tail runs `journalctl` with fixed unit names and a timeout, and falls back to `dispatch.log` alone.
+- [x] Per the owners' answer to Q4, an optional token.
 
 Verify: `AIMOST_IT=0 python3 -m unittest tests.test_web -v` — the check must catch: a server bound to any address but loopback; a request with a foreign `Host` answered; a `POST`, `PUT` or `DELETE` accepted; a post preview containing `<script>` rendered as markup; a token or email in a log line shown; any file in the state directory created or touched by a page view; a `journalctl` unit taken from the query string.
 

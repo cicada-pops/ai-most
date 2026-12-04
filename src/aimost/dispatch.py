@@ -246,10 +246,10 @@ def wake_entries() -> Dict[str, dict]:
 
 
 # ── sessions ───────────────────────────────────────────────────────────────────────────────────────────────────────────
-def agents_list() -> Optional[list]:
+def agents_list(timeout: float = 20) -> Optional[list]:
     """``claude agents --json``; [] without Claude Code (only command wakes then), None if it did not answer."""
     try:
-        r = subprocess.run([claude_bin(), "agents", "--json"], capture_output=True, text=True, timeout=20)
+        r = subprocess.run([claude_bin(), "agents", "--json"], capture_output=True, text=True, timeout=timeout)
     except FileNotFoundError:
         return []
     except (OSError, subprocess.TimeoutExpired):

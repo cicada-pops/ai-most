@@ -56,12 +56,26 @@ For a role in mode `cli` the `not woken` sentence names the mode's source and th
 | `excluded-role` | the bridge | Once per start: a role with a token is named in `EXCLUDE`, so its posts are never read. |
 | `held` | the bridge | The post came outside the role's `HOURS`; the record names the schedule. |
 | `event-written` | the inbox | The event is in the inbox at the recorded line number. |
-| `released` | the inbox | Held events were handed to the session once the hours opened. |
+| `released` | the inbox, the dispatcher | Held events were handed to the session once the hours opened. |
 | `read` | the inbox | A session acknowledged the line range; the record names the reader (`hook`, `cli` or `service`). |
+| `wake-sent` | the dispatcher | A wake was made: the kind (`message`, `resume`, `launch`, `cmd`), the adapter and the result (`ok`, `failed`, `timeout`); never the command line. |
+| `wake-skipped` | the dispatcher | No wake was made, once per role and unread batch; the reason is `mode-cli` (with the mode's source), `busy`, `waiting`, `served`, `relaunch-off`, `relaunch-warn`, `nobody`, `adapter-error`, `silent` or `unknown-fields`. |
+| `wake-verdict` | the dispatcher | The check after a wake: `read` or `not-read` with the seconds; a `not-read` of a message wake names `crossSessionInbound`. |
 | `peer-deferred` | a hook | A peer's post was kept out of the owner's turn; it waits for a turn of its own. |
 
 Posts nobody could have expected to reach a role (talk between people, a bot's post that does not mention the role) leave no record.
-The dispatcher's records (`wake-sent`, `wake-skipped`, `wake-verdict`) are not written yet; until they are, a wake decision is in `dispatch.log`.
+The dispatcher's two-minute wake floor writes nothing: every five-second pass would.
+
+## The viewer
+
+```
+aimost web
+```
+
+Serves a read-only viewer at `http://127.0.0.1:8731/` for the owner's browser: the roles with their mode, unread count and last wake, the timeline of decisions with filters, the story of an id, and the tail of the bridge's logs.
+It binds a loopback address only, answers `GET` and `HEAD` only, refuses a `Host` header that is not its own, and writes nothing.
+`--port` and `--bind` (`127.0.0.1` or `::1`) change the address.
+On a machine other people log in to, `--token` asks for a one-off token that the command prints in the address.
 
 ## Settings
 
