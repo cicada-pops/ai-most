@@ -69,6 +69,7 @@ _KV = re.compile(r"\b([\w.-]{0,40}(?:token|secret|password|passwd|api[_-]?key|ap
                  r"|(?:(?:Basic|Bearer|Digest|Token|Negotiate|NTLM)\s{1,8})?[^\s,;&\"']+)", re.I)
 _EMAIL = re.compile(r"[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,255}\.[A-Za-z]{2,}")
 _LONG = re.compile(r"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{32,}(?![A-Za-z0-9+/_-])")
+_EXT = re.compile(r"\.[A-Za-z][A-Za-z0-9]{0,7}\b")
 _SECRET_KEY = re.compile(r"secret|token|passw|key|pass", re.I)
 _secrets_for: Optional[str] = None
 _secrets: List[str] = []
@@ -118,8 +119,15 @@ def _keyish(s: str) -> bool:
     return bool(re.search(r"\d", s) and re.search(r"[A-Za-z]", s))
 
 
+def _wordy(g: str) -> bool:
+    return all(len(p) <= 16 for p in re.split(r"[-_]", g))
+
+
 def _long_key(m: "re.Match[str]") -> str:
     s = m.group(0)
+    if "/" in s and _EXT.match(m.string, m.end()):
+        # a file path (``docs/plans/<name>.md``): readable, but a segment that is a long run of random characters is not
+        return "/".join("<key>" if len(g) >= 32 and _keyish(g) and not _wordy(g) else g for g in s.split("/"))
     if "/" in s:
         # a link path (``team/pl/<post id>``) is words and at most one id; a base64 key has several odd segments
         segs = s.split("/")

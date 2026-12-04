@@ -234,6 +234,13 @@ class Redact(IsolatedTest):
                 self.assertNotIn(bad, out, text[:30])
         self.assertTrue(trace.redact(f"Bearer {flat} end").endswith(" end"))
 
+    def test_file_paths_stay_readable(self):
+        for p in ("docs/plans/message-trace-redaction-and-viewer-2026-12.md", "src/aimost/trace_story_with_a_long_name_2.py",
+                  "/usr/lib/python3/dist-packages/aimost/some_module_x1/very_long_directory_name.py"):
+            self.assertEqual(trace.redact(f"see {p} now"), f"see {p} now", p)
+        key = "A1b2C3d4" * 5
+        self.assertNotIn(key, trace.redact(f"docs/plans/{key}/x.md"))
+
     def test_the_bridges_own_secrets_wherever_they_appear(self):
         cd = self.tmp / "config"
         (cd / "bots" / "work").mkdir(parents=True)
