@@ -24,11 +24,11 @@ Verify: `AIMOST_IT=0 python3 -m unittest tests.test_link tests.test_inbox tests.
 
 ## 3. `aimost trace`: the story and the one-line why (red first)
 
-- [ ] Write the failing tests first: `tests/test_trace_cli.py` (a post's story across two roles, a role's recent decisions, each why-not line, `--since`, `--json`, nothing found, trace off, ambiguous argument).
-- [ ] Add `src/aimost/cli_trace.py`: one argument that is a role name, a post id or a thread id (decided as `design.md`, D8; `--as role|id` forces it), `--since` (`90m`, `6h`, `2d`, `HH:MM`, `YYYY-MM-DD`), `--conn`, `--limit`, `--json`.
-- [ ] The story joins the post's records with the inbox events by line number, the wake records whose line range covers them, and the cursor; the final line is derived from the newest fact (`design.md`, D9), and for a post read before the log existed it says "read (the cursor is past it, no record)".
-- [ ] A role's view starts with the role's present state (mode and its source, unread count, last event, last wake) read from the files, then the decisions.
-- [ ] Exit code 0 when anything was found, 1 when nothing was (and whether the log is off, empty or has no such id), 2 on a usage error.
+- [x] Write the failing tests first: `tests/test_trace_cli.py` (a post's story across two roles, a role's recent decisions, each why-not line, `--since`, `--json`, nothing found, trace off, ambiguous argument).
+- [x] Add `src/aimost/cli_trace.py`: one argument that is a role name, a post id or a thread id (decided as `design.md`, D8; `--as role|id` forces it), `--since` (`90m`, `6h`, `2d`, `HH:MM`, `YYYY-MM-DD`), `--conn`, `--limit`, `--json`.
+- [x] The story joins the post's records with the inbox events by line number, the wake records whose line range covers them, and the cursor; the final line is derived from the newest fact (`design.md`, D9), and for a post read before the log existed it says "read (the cursor is past it, no record)".
+- [x] A role's view starts with the role's present state (mode and its source, unread count, last event, last wake) read from the files, then the decisions.
+- [x] Exit code 0 when anything was found, 1 when nothing was (and whether the log is off, empty or has no such id), 2 on a usage error.
 
 Verify: `AIMOST_IT=0 python3 -m unittest tests.test_trace_cli -v` — the check must catch: a `cli` role's unread post explained as anything but the mode, with the mode's source and the command that changes it; a post with no route explained without its reason code; a story that shows a message body or an unredacted preview; a role view that hides the present unread count; an argument that is both a role and an id treated silently as one of them.
 

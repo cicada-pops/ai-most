@@ -419,11 +419,21 @@ def _registry_names(role: str) -> Tuple[bool, str]:
     return False, f"wake registry {p} does not load ({r.error}) - nothing is woken from it"
 
 
+def _bot_file_exists(role: str) -> bool:
+    """A token file of the role in any connection — the cheap, local part of "has its own bot"."""
+    try:
+        return any((d / role).is_file() for d in (paths.config_dir() / "bots").iterdir() if d.is_dir())
+    except OSError:
+        return False
+
+
 def mode_of(role: str, directory: Optional[Path] = None,
-            has_bot: Callable[[str], bool] = _has_bot_default) -> Tuple[str, str]:
+            has_bot: Callable[[str], bool] = _has_bot_default, read_only: bool = False) -> Tuple[str, str]:
     """(mode, source). chat — the inbox wakes the session and delivers mid-turn, questions go to chat; cli — the session
     is cut off: no waking, events wait for /inbox, questions in the terminal. An explicit label wins; without one —
-    chat if the role is in the wake list or has its own bot, else cli."""
+    chat if the role is in the wake list or has its own bot, else cli. ``read_only`` (``aimost trace``): writes nothing —
+    no bot cache, no directory — and asks no chat server and no transcript: the bot cache whatever its age, else the role's
+    token file."""
     d = Path(directory) if directory else paths.inbox_dir()
     try:
         m, *rest = (d / f"{valid_name(role)}.mode").read_text().split()
@@ -438,6 +448,12 @@ def mode_of(role: str, directory: Optional[Path] = None,
     if listed:
         return "chat", "wake list"
     cache = d / ".modes" / role
+    if read_only:
+        try:
+            bot = cache.read_text() == "bot"
+        except OSError:
+            bot = _bot_file_exists(role)
+        return ("chat", "own bot") if bot else ("cli", f"default; {broken}" if broken else "default")
     try:
         fresh = time.time() - cache.stat().st_mtime < BOT_CACHE_S
     except FileNotFoundError:
