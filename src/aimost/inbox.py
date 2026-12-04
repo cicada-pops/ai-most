@@ -237,6 +237,25 @@ class Inbox:
                     pass
         return events
 
+    def trace_released(self, lo: int, hi: int, src: str) -> None:
+        """The one writer of ``released`` (the dispatcher's wake and a reader both come here): a range already told — a
+        file of the inbox remembers it across processes — is not told twice. Never raises."""
+        try:
+            if not trace.enabled():
+                return
+            f = self._f(".released")
+            try:
+                old = [int(x) for x in f.read_text().split()]
+            except (OSError, ValueError):
+                old = []
+            if len(old) == 2 and old[0] <= lo and hi <= old[1]:
+                return
+            f.write_text(f"{lo} {hi}\n")
+            trace.record("released", src=src, role=self.name, lines=[lo, hi],
+                         why="the working hours opened: held events go to the session")
+        except Exception:
+            pass
+
     def _trace_read(self, events: List[Tuple[int, Event]], reader: str) -> None:
         """``released`` (held events handed out: the hours opened) and ``read`` — after the cursor moved, outside the lock."""
         try:
@@ -244,8 +263,7 @@ class Inbox:
                 return
             held = [i for i, e in events if e.get("held")]
             if held:
-                trace.record("released", src="inbox", role=self.name, lines=[min(held), max(held)],
-                             why="the working hours opened: held events go to the session")
+                self.trace_released(min(held), max(held), "inbox")
             trace.record("read", src="inbox", role=self.name, lines=[min(i for i, _ in events), max(i for i, _ in events)],
                          data={"reader": reader})
         except Exception:

@@ -1354,6 +1354,19 @@ class Trace(DispatchTest):
         self.assertEqual(codes, ["released", "wake-sent"])
         self.assertEqual(self.recs("released")[0]["lines"], [2, 2])
 
+    def test_released_has_one_writer_across_the_wake_and_the_read(self):
+        d = paths.config_dir() / "connections"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "one.env").write_text("URL=http://127.0.0.1:1\nTEAM=t\nOWNER=o\nSESSIONS=steward\nHOURS=*\n")
+        self.box.put("late", role="person", held=True)
+        self.set_agents([{"name": "steward", "sessionId": "SID-1", "status": "idle"}])
+        self.once()
+        self.box.unread(ack=True)
+        self.assertEqual(len(self.recs("released")), 1, "the wake told it, the read does not tell it again")
+        self.box.put("later", role="person", held=True)
+        self.box.unread(ack=True)
+        self.assertEqual(len(self.recs("released")), 2, "a new held range is a new release")
+
     def test_a_dead_log_changes_nothing(self):
         shutil.rmtree(paths.trace_dir())    # the setUp event made it
         (paths.state_dir() / "trace").write_text("a file where the directory should be")

@@ -373,7 +373,6 @@ def _read(p: Path) -> List[str]:
 
 # ── the decision log (``trace``): every helper swallows everything, none is on the path of a wake ────────────────────────
 _wake_memo: Dict[str, tuple] = {}      # role → (code, first, last) of the batch already told; one skip per unread batch
-_released_memo: Dict[str, tuple] = {}
 
 
 def _range(box: inbox.Inbox) -> Optional[List[int]]:
@@ -398,17 +397,13 @@ def _skip(box: inbox.Inbox, reason: str, **data: object) -> None:
 
 def _sent(box: inbox.Inbox, kind: str, adapter: str, rc: Optional[int] = 0, result: Optional[str] = None) -> None:
     """A wake the dispatcher made: its kind, the adapter and how the call ended (never the command line). Held events that
-    the opening of the hours hands over are named first (``released``), once per range."""
+    the opening of the hours hands over are named first (``released``, through the inbox's one writer)."""
     try:
         _wake_memo.pop(box.name, None)
         res = result or ("ok" if rc == 0 else "timeout" if rc == 124 else "failed")
         held = [i for i, e in box._visible() if e.get("held")] if box.hours_open() else []
         if held:
-            rng = (min(held), max(held))
-            if _released_memo.get(box.name) != rng:
-                _released_memo[box.name] = rng
-                trace.record("released", src="dispatch", role=box.name, lines=list(rng),
-                             why="the working hours opened: held events go to the session")
+            box.trace_released(min(held), max(held), "dispatch")
         trace.record("wake-sent", src="dispatch", role=box.name, lines=_range(box),
                      data={"kind": kind, "adapter": adapter, "result": res})
     except Exception:
