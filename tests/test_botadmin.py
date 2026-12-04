@@ -652,7 +652,7 @@ class RenameLocal(RenameBase):
             botadmin.write_secret(botadmin.token_path(self.conn, r), f"tok-{r}")
             ib = st / "inbox"
             (ib / f"{r}.jsonl").write_text(f'{{"n":"{r}1"}}\n{{"n":"{r}2"}}\n')
-            for e in ("cursor", "mode", "mute", "follow", "held", "lock"):
+            for e in ("cursor", "mode", "mute", "follow", "held", "released", "lock"):
                 (ib / f"{r}.{e}").write_text(f"{e}-{r}\n")
             (ib / ".modes").mkdir(exist_ok=True)
             (ib / ".modes" / r).write_text("bot")
@@ -802,7 +802,7 @@ class RenameLocal(RenameBase):
     def test_moves_land_where_the_spec_says(self):
         out = self.rename(apply=True)
         for rel in ("inbox/ai-delegate.jsonl", "inbox/ai-delegate.cursor", "inbox/ai-delegate.mode",
-                    "inbox/ai-delegate.mute", "inbox/ai-delegate.follow", "inbox/ai-delegate.held",
+                    "inbox/ai-delegate.mute", "inbox/ai-delegate.follow", "inbox/ai-delegate.held", "inbox/ai-delegate.released",
                     "marks/ai-delegate.chat", "marks/ai-delegate.peer", "marks/ai-delegate.owner-words",
                     "marks/ai-delegate.owner-at", "marks/ai-delegate/c1.json", "hours/ai-delegate.json",
                     "asks/ai-delegate.jsonl", "link/probe.ai-delegate.json"):

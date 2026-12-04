@@ -54,7 +54,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from . import (activity, askstore, commands, connections, heartbeat, hours, inbox, linkctx, mattermost, paths,
-               prefixsuggest, waiting, ws, looparb)
+               prefixsuggest, trace, waiting, ws, looparb)
 from .names import P
 
 Connection = connections.Connection
@@ -257,10 +257,20 @@ class Link:
     def put(self, to: str, text: str, **kw) -> None:
         # outside the hours a post from anyone but the owner (and its co-owners) waits for the opening (bot-hours spec)
         if kw.get("role") != "owner" and self.c.get("HOURS"):
-            open_, _, _ = hours.is_open(self.c["HOURS"], to, paths.state_dir())
+            open_, nxt, _ = hours.is_open(self.c["HOURS"], to, paths.state_dir())
             if not open_:
                 kw["held"] = True
+                self.trace_held(to, kw, nxt)
         inbox.Inbox(to).put(text, via=self.name, **kw)
+
+    def trace_held(self, to: str, kw: dict, next_open: Optional[int]) -> None:
+        try:
+            when = f", opens {hours.fmt_when(next_open)}" if next_open else ""
+            trace.record("held", src="link", role=to, conn=self.name, post=kw.get("post"), thread=kw.get("thread"),
+                         channel=kw.get("channel"), from_=kw.get("sender"), sender=kw.get("role"),
+                         why=f"outside the working hours (HOURS {self.c.get('HOURS')}){when}")
+        except Exception:
+            pass
 
     def owner_ids(self, who: Optional[str]) -> Set[str]:
         """The owner and the role's co-owners (CO_OWNERS) — chat ids."""
@@ -285,6 +295,20 @@ class Link:
             self.api("POST", "/reactions", {"user_id": self.ids[who], "post_id": post_id, "emoji_name": emoji}, who=who)
         except Exception as e:
             log(f"[{self.name}] reaction {emoji} on {post_id[:6]}: {e}")
+
+    def trace_post(self, code: str, p: dict, who: str, rule: str = "", sender: str = "", ch: Optional[dict] = None,
+                   to: str = "", why: str = "") -> None:
+        """One record of the decision log about a post (``trace``). Called where a delivery decision is taken; it swallows
+        everything, a failure here must not reach the delivery (design D7)."""
+        try:
+            chn = ("dm" if (ch or {}).get("type") == "D" else (ch or {}).get("name")) or None
+            trace.record(code, src="link", role=who, conn=self.name, post=p.get("id"),
+                         thread=p.get("root_id") or p.get("id"), channel=chn,
+                         from_=(self.users.get(p.get("user_id")) or {}).get("username"), sender=sender or None,
+                         why=why, preview=p.get("message"),
+                         data={"rule": rule or None, "to": to if to and to != who else None})
+        except Exception:
+            pass
 
     def reply(self, p: dict, message: str, who: str, **props) -> None:
         body = {"channel_id": p["channel_id"], "root_id": p.get("root_id") or p["id"], "message": message}
@@ -649,6 +673,9 @@ class Link:
             if not stray and (named or not u.get("expect")):
                 continue          # addressed to people or other bots, or a people's channel — not a miss
             who = u["who"]
+            self.trace_post("not-routed", p, who, "unknown-addressee" if stray else "no-rule", "owner",
+                            why=(f"mentions {', '.join('@' + n for n in stray)}, not in this chat" if stray
+                                 else f"no routing rule matched for {who} where an agent was expected"))
             if who not in self.bots:
                 continue
             self.react(pid, "warning", who)
@@ -683,6 +710,7 @@ class Link:
                  sender=self.user(p["user_id"])["username"], kind="message", role=role, channel="dm", thread=root,
                  post=p["id"])
         self.react(p["id"], receipt(to), who)
+        self.trace_post("routed", p, who, "relay", role, ch, to=to, why=f"the relay's thread belongs to {to}")
         log(f"[{self.name}] {who} → {to} ← @{self.user(p['user_id'])['username']} (relay, thread {root[:6]})")
 
     # ── the pass ───────────────────────────────────────────────────────────────────────────────────────────────────
@@ -795,18 +823,41 @@ class Link:
             u = self.unrouted.setdefault(p["id"], {"p": p, "hit": False, "passes": 0, "who": who, "expect": False,
                                                    "at": time.time()})
             u["expect"] = u.get("expect") or self.expects_agent(p, ch)
-        if not why or self.edge_paused(p, who) or self.loop_guard(p, who, ch):
+        if not why:
+            self.trace_not_routed(p, who, role, ch)
+            return
+        if self.edge_paused(p, who):
+            self.trace_post("not-routed", p, who, "edge-paused", role, ch, why=f"the edge paused the thread for {who}")
+            return
+        if self.loop_guard(p, who, ch):
+            self.trace_post("not-routed", p, who, "loop-guard", role, ch,
+                            why=f"more than {LOOP_LIMIT} agent posts in a row in the thread, no person in between")
             return
         chn = "dm" if ch.get("type") == "D" else ch.get("name", "")
         to = connections.thread_route(self.c, who, p.get("root_id") or "") or who
         self.put(to, (p.get("message") or "") + mattermost.describe(p, lambda m, q: self.api(m, q, who=who)),
                  sender=self.user(p["user_id"])["username"], kind="message", role=role, channel=chn,
                  thread=p.get("root_id") or p["id"], post=p["id"])
+        self.trace_post("routed", p, who, why, role, ch, to=to, why=f"rule {why} matched for {who}")
         self.react(p["id"], receipt(to), who)
         got.append(p["id"])
         st["got"] = got[-500:]
         log(f"[{self.name}] {to if to == who else who + ' → ' + to} ← @{self.user(p['user_id'])['username']} "
             f"({role}, {why}{', edit' if edit_mention else ''}, {chn})")
+
+    def trace_not_routed(self, p: dict, who: str, role: str, ch: dict) -> None:
+        """``relevant`` found no route: record it where the code can tell why cheaply — a muted thread, or a post that names
+        this role's bot and still matched no rule. Talk nobody expected an agent to get leaves nothing; an owner's post
+        where an agent was expected is judged later, once a full pass has seen it (``warn_unrouted``)."""
+        try:
+            root = p.get("root_id")
+            if root and root in thread_subs(who)["mute"]:
+                self.trace_post("not-routed", p, who, "muted", role, ch, why=f"the thread is muted by {who}")
+            elif self.handle[who] in mentions(p):
+                self.trace_post("not-routed", p, who, "no-rule", role, ch,
+                                why=f"the post names @{self.handle[who]} and no routing rule matched")
+        except Exception:
+            pass
 
     # ── heartbeat ──────────────────────────────────────────────────────────────────────────────────────────────────
     def heartbeat(self, force: bool = False) -> None:
@@ -954,6 +1005,18 @@ def alert_refused(name: str, url: str, refused: Dict[str, str]) -> None:
     log(f"[{name}] {len(refused)} refused tokens ({roles}) — no live connection to alert on")
 
 
+def trace_excluded(c: Connection) -> None:
+    """``excluded-role`` once per bridge start per role that has a token and is named in ``EXCLUDE``: its posts are never
+    read by this bridge, which the owner could otherwise only find in the settings."""
+    try:
+        named = [x.strip() for x in c.get("EXCLUDE", "").split(",") if x.strip()]
+        for role in sorted(set(named) & set(connections.bots(c))):
+            trace.record("excluded-role", src="link", role=role, conn=c["NAME"],
+                         why=f"{role} is named in EXCLUDE of the connection: its posts are not read by this bridge")
+    except Exception:
+        pass
+
+
 def connect(pending: Dict[str, Connection]) -> List[Link]:
     """Connections that came up; the rest stay in ``pending`` for a retry — after a reboot the chat server may come up
     after the bridge."""
@@ -965,6 +1028,7 @@ def connect(pending: Dict[str, Connection]) -> List[Link]:
                 del pending[name]
                 _dead_attempts.pop(name, None)
                 out.append(x)
+                trace_excluded(c)
                 if x.ctx.dead:
                     log(f"[{name}] roles with refused tokens are skipped: "
                         + ", ".join(f"{r} ({d})" for r, d in x.ctx.dead.items()))

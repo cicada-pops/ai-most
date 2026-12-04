@@ -62,6 +62,8 @@ Without Claude Code (or to have `aimost` on PATH): `pip install --user git+https
 
 Hooks stay silent on machines where the bridge is not set up, so a team may enable the plugin for everyone.
 
+A message that did not arrive or did not wake its session: `aimost trace <post-id>` or `aimost trace <role> --since 2h` prints what the bridge decided and why, ending with one sentence (`docs/trace.md`).
+
 **Codex** reads the same inboxes: run it with `AIMOST_ROLE=<role>` and register `bin/aimost-hook inbox` for `UserPromptSubmit` and `Stop`, and `bin/aimost-hook confirm-guard` / `peer-guard` / `quote-guard` for `PreToolUse`, in Codex's hooks configuration.
 A wake command for an idle Codex session goes into `~/.config/aimost/wake.list` as `<role> cmd <command>`.
 

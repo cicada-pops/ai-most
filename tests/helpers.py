@@ -23,7 +23,8 @@ ENV_KEYS = ("HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "AIMOST_CONFIG_DIR", "A
             "AIMOST_MARKS_DIR", "AIMOST_LINK_STATE_DIR", "AIMOST_WAKE_LIST", "AIMOST_ROLE", "AIMOST_URGENT_KINDS",
             "AIMOST_EVENT_MAX", "AIMOST_PLUGINS", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CONFIG_DIR",
             "AIMOST_CLAUDE_HOME", "AIMOST_CLAUDE_SETTINGS", "AIMOST_UNIT_DIR", "AIMOST_LAUNCHD_DIR",
-            "AIMOST_SYSTEMCTL", "AIMOST_SERVICE_MANAGER")
+            "AIMOST_SYSTEMCTL", "AIMOST_SERVICE_MANAGER", "AIMOST_TRACE", "AIMOST_TRACE_DIR",
+            "AIMOST_TRACE_MAX_BYTES", "AIMOST_TRACE_PREVIEW")
 
 
 class IsolatedTest(unittest.TestCase):
@@ -37,6 +38,8 @@ class IsolatedTest(unittest.TestCase):
         os.environ["AIMOST_STATE_DIR"] = str(self.tmp / "state")
         os.environ["AIMOST_CONFIG_DIR"] = str(self.tmp / "config")
         (self.tmp / "home").mkdir()
+        from aimost import trace
+        trace.reset()          # the log's once-an-hour failure memo and the loaded secrets are per test
 
     def tearDown(self) -> None:
         for k, v in self._saved.items():

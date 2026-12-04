@@ -4,6 +4,8 @@ Oracle: upstream chat-dispatch-wake, chat-dispatch-scope, chat-cli-mode (dispatc
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -16,7 +18,7 @@ from unittest import mock
 
 from fakes import SessionTest
 
-from aimost import adapters, dispatch, inbox, paths, turn_origin, wakecourier
+from aimost import adapters, dispatch, hours, inbox, paths, trace, turn_origin, wakecourier
 from aimost.adapters import codex as codex_adapter
 
 
@@ -29,6 +31,7 @@ class DispatchTest(SessionTest):
         os.environ["AIMOST_WAKE_COURIER"] = "model"   # the idle tests of the model messenger; ``Courier`` unsets it
         self.addCleanup(wakecourier.stop)
         dispatch._forget_version()
+        dispatch._wake_memo.clear()
         paths.config_dir().mkdir(parents=True)
         self.wake_list("steward")
         self.sid = self.session("steward", sid="SID-1")
@@ -1182,6 +1185,220 @@ class Scope(DispatchTest):
                        'else cat /proc/self/cgroup >> "$d/calls"; fi\n')
         self.once()
         self.assertIn("aimost-wake-steward-", self.calls())
+
+
+class Trace(DispatchTest):
+    """delivery spec, the decision log: the dispatcher writes ``wake-sent``, ``wake-skipped`` and ``wake-verdict``, and the
+    ``released`` that goes before a wake over held events; never a change in what the dispatcher does."""
+
+    def recs(self, *codes):
+        return [r for r in trace.read_all() if not codes or r["code"] in codes]
+
+    def skips(self):
+        return [(r["data"]["reason"], r.get("lines")) for r in self.recs("wake-skipped")]
+
+    def test_cli_role_is_skipped_once_per_batch(self):
+        inbox.set_mode("steward", "cli")
+        for _ in range(3):
+            self.once()
+        (r,) = self.recs("wake-skipped")
+        self.assertEqual((r["src"], r["role"], r["lines"], r["data"]["reason"]), ("dispatch", "steward", [1, 1], "mode-cli"))
+        self.assertRegex(r["data"]["source"], r"^label since \d\d\.\d\d \d\d:\d\d$")
+        self.assertEqual((self.recs("wake-sent"), self.calls()), ([], ""))
+        self.box.put("two")
+        self.once()
+        self.once()
+        self.assertEqual(self.skips(), [("mode-cli", [1, 1]), ("mode-cli", [1, 2])], "a new event is a new batch")
+
+    def test_a_cli_role_by_default_names_the_default(self):
+        self.wake_list()
+        inbox.Inbox("plain").put("x")
+        self.once()
+        (r,) = [r for r in self.recs("wake-skipped") if r["role"] == "plain"]
+        self.assertEqual((r["role"], r["data"]["reason"], r["data"]["source"]), ("plain", "mode-cli", "default"))
+
+    def test_the_registry_is_read_a_bounded_number_of_times_per_pass(self):
+        from aimost import wake_registry
+        self.wake_list()
+        inbox.Inbox("plain").put("x")
+        real = wake_registry.load
+        n = []
+        with mock.patch.object(wake_registry, "load", lambda *a, **k: (n.append(1), real(*a, **k))[1]):
+            self.once()
+        self.assertLessEqual(len(n), 3, "the pass, and the mode of each role once (it was 3 + 1 per role)")
+        self.assertEqual(len(n), 1 + len({"steward", "plain"}))
+
+    def test_a_read_inbox_forgets_the_batch(self):
+        inbox.set_mode("steward", "cli")
+        self.once()
+        self.box.unread(ack=True)
+        self.once()
+        self.box.put("again")
+        self.once()
+        self.assertEqual(self.skips(), [("mode-cli", [1, 1]), ("mode-cli", [2, 2])])
+
+    def test_wake_sent_by_message(self):
+        self.set_agents([{"name": "steward", "sessionId": "SID-1", "status": "idle"}])
+        self.once()
+        (r,) = self.recs("wake-sent")
+        self.assertEqual((r["src"], r["role"], r["lines"], r["data"]),
+                         ("dispatch", "steward", [1, 1], {"kind": "message", "adapter": "claude", "result": "ok"}))
+        self.assertNotIn("haiku", json.dumps(r), "no argv")
+        self.assertEqual(self.recs("wake-skipped"), [])
+
+    def test_wake_sent_failed_and_timeout(self):
+        exe = self.tmp / "claude" / "claude"
+        exe.write_text('#!/bin/sh\nd=$(dirname "$0")\nif [ "$1" = agents ]; then cat "$d/agents.json"; else '
+                       'echo "$* @$PWD" >> "$d/calls"; exit 1; fi\n')
+        self.set_agents([{"name": "steward", "sessionId": "SID-1", "status": "idle"}])
+        self.once()
+        with mock.patch.object(dispatch, "wake_run", return_value=124):
+            self.once()
+        self.assertEqual([r["data"]["result"] for r in self.recs("wake-sent")], ["failed", "timeout"])
+
+    def test_wake_sent_by_own_command_and_resume(self):
+        out = self.tmp / "cmd.out"
+        self.registry(f'name = "boxer"\ncmd = ["touch", "{out}"]', 'name = "steward"\nrelaunch = "on"')
+        inbox.Inbox("boxer").put("x")
+        self.once()
+        self.assertEqual(sorted((r["role"], r["data"]["kind"], r["data"]["result"]) for r in self.recs("wake-sent")),
+                         [("boxer", "cmd", "ok"), ("steward", "resume", "ok")])
+
+    def test_a_launch_is_a_wake_sent_too(self):
+        self.registry(self.codex_entry("steward"))
+        self.once()
+        self.codex_calls()
+        (r,) = self.recs("wake-sent")
+        self.assertEqual(r["data"], {"kind": "launch", "adapter": "codex", "result": "ok"})
+
+    def codex_entry(self, role="steward", session="sess-1", extra=""):
+        return Policy.codex_entry(self, role, session, extra)
+
+    codex_bin = Policy.codex_bin
+    codex_calls = Policy.codex_calls
+    registry = Policy.registry
+
+    def test_busy_and_waiting_are_skips(self):
+        self.set_agents([{"name": "steward", "sessionId": "SID-1", "status": "busy"}])
+        self.once()
+        self.once()
+        self.set_agents([{"name": "steward", "sessionId": "SID-1", "status": "waiting"}])
+        os.utime(self.transcript("SID-1"), (time.time() - 3600,) * 2)
+        self.once()
+        self.assertEqual(self.skips(), [("busy", [1, 1]), ("waiting", [1, 1])])
+
+    def test_served_and_unknown_fields_are_skips(self):
+        paths.config_dir().mkdir(parents=True, exist_ok=True)
+        (paths.config_dir() / "services").write_text("argus systemd argus-chat.service\n")
+        inbox.set_mode("argus", "chat")
+        inbox.Inbox("argus").put("hi")
+        self.registry('name = "steward"\nbogus = 1')
+        with mock.patch.object(dispatch, "_dm_owner", return_value=True):
+            self.once()
+            self.once()
+        got = {r["role"]: r["data"]["reason"] for r in self.recs("wake-skipped")}
+        self.assertEqual(got, {"argus": "served", "steward": "unknown-fields"})
+        self.assertEqual(len(self.recs("wake-skipped")), 2, "once each")
+
+    def test_nobody_and_the_relaunch_choices_are_skips(self):
+        self.wake_list("ghost")
+        inbox.set_mode("lonely", "chat")
+        inbox.Inbox("lonely").put("hi", via="it")
+        self.box.unread(ack=True)
+        self.once()
+        self.once()
+        self.assertEqual([(r["role"], r["data"]["reason"]) for r in self.recs("wake-skipped")], [("lonely", "nobody")])
+        self.registry('name = "steward"\nrelaunch = "off"', 'name = "quiet"')
+        inbox.Inbox("quiet").put("hi")
+        self.box.put("two", via="chan9")
+        self.once()
+        self.once()
+        got = {(r["role"], r["data"]["reason"]) for r in self.recs("wake-skipped")}
+        self.assertEqual(got, {("lonely", "nobody"), ("steward", "relaunch-off"), ("quiet", "relaunch-warn")})
+
+    def test_adapter_error_and_silent_are_skips(self):
+        d = self.tmp / "ad"
+        d.mkdir()
+        (d / "bad.py").write_text("raise RuntimeError('x')\n")
+        os.environ["AIMOST_ADAPTERS_DIR"] = str(d)
+        self.registry('name = "steward"\nadapter = "bad"')
+        self.once()
+        self.assertEqual([r["data"]["reason"] for r in self.recs("wake-skipped")], ["adapter-error"])
+        exe = self.tmp / "claude" / "claude"
+        exe.write_text('#!/bin/sh\nif [ "$1" = agents ]; then exit 1; fi\n')
+        inbox.Inbox("side").put("x")
+        self.registry('name = "side"\nrelaunch = "on"')
+        self.once()
+        self.assertIn(("side", "silent"), [(r["role"], r["data"]["reason"]) for r in self.recs("wake-skipped")])
+
+    def test_wake_verdict_is_recorded(self):
+        self.set_agents([{"name": "steward", "sessionId": "SID-1", "status": "idle"}])
+        self.once()
+        self.once(AIMOST_WAKE_VERIFY_S="0")
+        (r,) = self.recs("wake-verdict")
+        self.assertEqual((r["src"], r["role"], r["data"]["result"], r["data"]["kind"]), ("dispatch", "steward", "not-read", "message"))
+        self.assertIsInstance(r["data"]["seconds"], int)
+        self.assertEqual(r["data"]["hint"], "crossSessionInbound")
+        self.box.put("two")
+        self.once()
+        self.box.unread(ack=True)
+        self.once()
+        r = self.recs("wake-verdict")[-1]
+        self.assertEqual((r["data"]["result"], r["data"]["kind"], "hint" in r["data"]), ("read", "message", False))
+
+    def test_wake_after_release(self):
+        self.box.unread(ack=True)
+        d = paths.config_dir() / "connections"
+        d.mkdir(parents=True, exist_ok=True)
+
+        def conn(v):
+            (d / "one.env").write_text(f"URL=http://127.0.0.1:1\nTEAM=t\nOWNER=o\nSESSIONS=steward\nHOURS={v}\n")
+        conn(f"{hours.DAYS[(time.localtime().tm_wday + 1) % 7]} 00-23")
+        self.box.put("late", role="person", held=True)
+        self.set_agents([{"name": "steward", "sessionId": "SID-1", "status": "idle"}])
+        self.once()
+        self.assertEqual((self.recs("wake-sent"), self.recs("released")), ([], []), "closed hours: no wake, no release")
+        conn("*")
+        self.once()
+        self.once()
+        codes = [r["code"] for r in self.recs() if r["code"] in ("released", "wake-sent")]
+        self.assertEqual(codes, ["released", "wake-sent"])
+        self.assertEqual(self.recs("released")[0]["lines"], [2, 2])
+
+    def test_released_has_one_writer_across_the_wake_and_the_read(self):
+        d = paths.config_dir() / "connections"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "one.env").write_text("URL=http://127.0.0.1:1\nTEAM=t\nOWNER=o\nSESSIONS=steward\nHOURS=*\n")
+        self.box.put("late", role="person", held=True)
+        self.set_agents([{"name": "steward", "sessionId": "SID-1", "status": "idle"}])
+        self.once()
+        self.box.unread(ack=True)
+        self.assertEqual(len(self.recs("released")), 1, "the wake told it, the read does not tell it again")
+        self.box.put("later", role="person", held=True)
+        self.box.unread(ack=True)
+        self.assertEqual(len(self.recs("released")), 2, "a new held range is a new release")
+
+    def test_a_dead_log_changes_nothing(self):
+        shutil.rmtree(paths.trace_dir())    # the setUp event made it
+        (paths.state_dir() / "trace").write_text("a file where the directory should be")
+        self.set_agents([{"name": "steward", "sessionId": "SID-1", "status": "idle"}])
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.once()
+            inbox.set_mode("side", "cli")
+            inbox.Inbox("side").put("x")
+            self.once()
+        self.assertEqual(self.n("-p --model haiku"), 1)
+        self.assertIn("wake steward (1) — message", self.dlog())
+        self.assertIn("side: cli", self.dlog())
+
+    def test_off_writes_nothing(self):
+        os.environ["AIMOST_TRACE"] = "0"
+        self.addCleanup(os.environ.pop, "AIMOST_TRACE", None)
+        shutil.rmtree(paths.trace_dir())
+        inbox.set_mode("steward", "cli")
+        self.once()
+        self.assertEqual(self.recs("wake-skipped", "wake-sent"), [])
+        self.assertFalse(any(r["src"] == "dispatch" for r in self.recs()))
 
 
 class Cli(DispatchTest):

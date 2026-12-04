@@ -84,7 +84,7 @@ def main(argv: List[str]) -> int:
                       file=sys.stderr)
             return 0
         if a.cmd == "unread":
-            events = box.unread(ack=a.ack, before_peer=a.before_peer)
+            events = box.unread(ack=a.ack, before_peer=a.before_peer, reader="cli")
             known = inbox.handles() if events else {}
             limit = int(os.environ.get("AIMOST_EVENT_MAX", inbox.DEFAULT_EVENT_MAX))
             for i, e in events:

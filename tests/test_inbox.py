@@ -3,16 +3,19 @@ and authority (turn marks). Oracle: upstream chat-inbox.test.sh, inbox part."""
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import time
 import unittest
+from contextlib import redirect_stderr
 from datetime import datetime
+from unittest import mock
 from pathlib import Path
 
 from helpers import IsolatedTest
 
-from aimost import hours, inbox, paths
+from aimost import hours, inbox, paths, trace
 
 
 class InboxBasics(IsolatedTest):
@@ -298,6 +301,138 @@ class Hours(IsolatedTest):
         lines = []
         self.assertEqual(cli_setup.check(lines.append), 1)
         self.assertTrue(any("HOURS" in line for line in lines), lines)
+
+
+class Trace(IsolatedTest):
+    """delivery spec, the decision log: the inbox writes ``event-written``, ``released`` and ``read``."""
+
+    def conn(self, hours_value):
+        Hours.conn(self, hours_value)
+
+    def recs(self, *codes):
+        return [r for r in trace.read_all() if not codes or r["code"] in codes]
+
+    def test_event_written_with_its_line(self):
+        box = inbox.Inbox("alpha")
+        box.put("first", sender="bob", via="work", role="person", channel="ops", thread="t" * 26, post="p" * 26)
+        box.put("hello alice, mail bob@example.com", sender="bob", via="work", role="person", channel="ops",
+                thread="t" * 26, post="q" * 26)
+        a, b = self.recs("event-written")
+        self.assertEqual((a["line"], b["line"]), (1, 2), "the number `aimost inbox show` takes")
+        self.assertEqual((b["src"], b["role"], b["conn"], b["post"], b["thread"], b["channel"], b["from"], b["sender"]),
+                         ("inbox", "alpha", "work", "q" * 26, "t" * 26, "ops", "bob", "person"))
+        self.assertEqual(b["preview"], "hello alice, mail <email>")
+        self.assertNotIn("held", b.get("data", {}))
+
+    def test_line_counts_events_written_by_other_sources(self):
+        box = inbox.Inbox("alpha")
+        for i in range(3):
+            self.assertEqual(self.aimost("inbox", "put", "alpha", f"m{i}").returncode, 0)
+        box.put("fourth")
+        self.assertEqual([r["line"] for r in self.recs("event-written")], [1, 2, 3, 4])
+
+    def test_held_flag_is_recorded(self):
+        inbox.Inbox("alpha").put("late", role="person", held=True)
+        (r,) = self.recs("event-written")
+        self.assertIs(r["data"]["held"], True)
+
+    def test_no_record_when_nothing_was_written(self):
+        with self.assertRaises(inbox.InboxError):
+            inbox.Inbox("alpha").put("")
+        self.assertEqual(self.recs(), [])
+
+    def test_read_follows_the_cursor(self):
+        box = inbox.Inbox("alpha")
+        for i in range(3):
+            box.put(f"m{i}", post=f"p{i}")
+        seen = []
+        real = trace.record
+
+        def spy(code, **kw):
+            if code == "read":
+                seen.append((box.cursor(), self._lock_free(box)))
+            return real(code, **kw)
+        with mock.patch.object(trace, "record", spy):
+            box.unread()                                   # no ack — no read
+            box.unread(ack=True)
+            box.unread(ack=True)                           # nothing unread — no read
+        self.assertEqual(seen, [(3, True)], "written once, after the cursor moved, outside the lock")
+        (r,) = self.recs("read")
+        self.assertEqual((r["src"], r["role"], r["lines"], r["data"]["reader"]), ("inbox", "alpha", [1, 3], "service"))
+
+    @staticmethod
+    def _lock_free(box):
+        import fcntl
+        with open(box._f(".lock"), "a") as lk:
+            try:
+                fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return False
+            fcntl.flock(lk, fcntl.LOCK_UN)
+            return True
+
+    def test_the_reader_is_named_by_the_caller(self):
+        box = inbox.Inbox("alpha")
+        box.put("a")
+        box.put("b")
+        box.unread(ack=True, reader="hook")
+        self.aimost("inbox", "put", "alpha", "c")
+        self.assertEqual(self.aimost("inbox", "unread", "alpha", "--ack").returncode, 0)
+        self.assertEqual([(r["lines"], r["data"]["reader"]) for r in self.recs("read")], [([1, 2], "hook"), ([3, 3], "cli")])
+
+    def test_held_and_released(self):
+        self.conn(f"{hours.DAYS[(datetime.now().weekday() + 1) % 7]} 00-23")      # closed now
+        box = inbox.Inbox("alpha")
+        box.put("owner words", role="owner")
+        box.put("late colleague", role="person", held=True)
+        box.put("another owner word", role="owner")
+        box.unread(ack=True)
+        self.assertEqual(self.recs("released"), [], "nothing is released while the hours are closed")
+        box.put("one more late one", role="person", held=True)
+        self.conn("*")                                                          # the hours open
+        box.unread(ack=True)
+        (rel,) = self.recs("released")
+        self.assertEqual((rel["src"], rel["role"], rel["lines"]), ("inbox", "alpha", [2, 4]))
+        codes = [r["code"] for r in self.recs() if r.get("lines") == [2, 4]]
+        self.assertEqual(codes, ["released", "read"], "released goes before the read of the same lines")
+
+    def test_a_released_range_beyond_the_inbox_is_stale(self):
+        box = inbox.Inbox("alpha")
+        box.put("held one", role="person", held=True)
+        (box.dir / "alpha.released").write_text("1 9\n")      # left by a role of the same name that had more lines
+        box.trace_released(1, 1, "inbox")
+        (rel,) = self.recs("released")
+        self.assertEqual(rel["lines"], [1, 1])
+        box.trace_released(1, 1, "dispatch")
+        self.assertEqual(len(self.recs("released")), 1, "a range already told is still not told twice")
+
+    def test_a_dead_log_changes_nothing(self):
+        paths.state_dir().mkdir(parents=True)
+        (paths.state_dir() / "trace").write_text("a file where the directory should be")
+        box = inbox.Inbox("alpha")
+        err = io.StringIO()
+        with redirect_stderr(err):
+            box.put("one", post="p1")
+            box.put("two", post="p2")
+            events = box.unread(ack=True)
+        self.assertEqual([i for i, _ in events], [1, 2])
+        self.assertEqual(box.cursor(), 2)
+        self.assertEqual(box.count(), 0)
+        self.assertIn("aimost trace", err.getvalue())
+
+    def test_a_raising_writer_cannot_reach_put_or_ack(self):
+        box = inbox.Inbox("alpha")
+        with mock.patch.object(trace, "record", side_effect=RuntimeError("bug")):
+            e = box.put("one")
+            events = box.unread(ack=True)
+        self.assertEqual((e["text"], [i for i, _ in events], box.cursor()), ("one", [1], 1))
+
+    def test_off_writes_nothing(self):
+        os.environ["AIMOST_TRACE"] = "0"
+        box = inbox.Inbox("alpha")
+        box.put("one")
+        box.unread(ack=True)
+        self.assertFalse(paths.trace_dir().exists())
 
 
 if __name__ == "__main__":

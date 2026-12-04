@@ -23,9 +23,9 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
-from . import activity, confirm, connections, inbox, paths, stale_asks, turn_origin
+from . import activity, confirm, connections, inbox, paths, stale_asks, trace, turn_origin
 
 
 
@@ -242,15 +242,27 @@ def inbox_hook(inp: dict) -> Result:
                         "text is not given in this turn (peer guard).")
                 noted.parent.mkdir(exist_ok=True)
                 noted.write_text(key)
-            events = box.unread(ack=True, before_peer=True)
+                _trace_peer_deferred(box, name, pp)
+            events = box.unread(ack=True, before_peer=True, reader="hook")
             if not events and not note:
                 return PASS
             text = (head(name) + "\n" + _format(box, events) + "\n" if events else "") + note
             return _deliver(ev, text.rstrip("\n"))
-    events = box.unread(ack=True)
+    events = box.unread(ack=True, reader="hook")
     if not events:
         return PASS
     return _deliver(ev, head(name) + "\n" + _format(box, events))
+
+
+def _trace_peer_deferred(box: "inbox.Inbox", name: str, pp: Tuple[int, List[str]]) -> None:
+    """``peer-deferred`` in the decision log, once per batch (the note's own once-per-batch key). Never raises."""
+    try:
+        lines = [i for i, e in box._visible() if inbox.is_peer(e)]
+        trace.record("peer-deferred", src="hook", role=name, lines=[min(lines), max(lines)] if lines else None,
+                     why=f"{pp[0]} post(s) from peers ({', '.join(pp[1])}) are not handed over in the owner's turn",
+                     data={"count": pp[0]})
+    except Exception:
+        pass
 
 
 # ── ask guard ──────────────────────────────────────────────────────────────────────────────────────────────────────────

@@ -10,6 +10,7 @@ session. Storage, all under ``paths.inbox_dir()`` (mode 0700, the trust boundary
     <role>.mute     thread ids that do not wake the role (a mention still does)
     <role>.follow   foreign thread ids the role gets in full
     <role>.held     line numbers of held events the cursor passed while the hours were closed (bot-hours spec)
+    <role>.released the last range of held lines told as released in the decision log (told once)
 
 An event: ``{"at", "from", "kind", "text"}`` plus optional ``thread``, ``channel``, ``via`` (connection), ``role``
 (sender role: owner / peer / person), ``post`` (chat post id), ``held`` (put outside the hours by a non-owner — waits
@@ -29,7 +30,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
-from . import connections, hours, paths
+from . import connections, hours, paths, trace
 
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
 THREAD_RE = re.compile(r"^[a-z0-9]{20,32}$")
@@ -161,8 +162,29 @@ class Inbox:
         with self._locked():
             with open(self._f(".jsonl"), "a", encoding="utf-8") as f:
                 f.write(json.dumps(e, ensure_ascii=False, separators=(",", ":")) + "\n")
+            line = self._line_count()
         os.chmod(self._f(".jsonl"), 0o600)
+        self._trace_written(e, line)
         return e
+
+    def _line_count(self) -> Optional[int]:
+        """Lines in the file — the number of the event just written, which the lock keeps ours. Only for the decision log:
+        None on any failure, so that a delivery never depends on it."""
+        try:
+            if not trace.enabled():
+                return None
+            with open(self._f(".jsonl"), "rb") as f:
+                return f.read().count(b"\n")
+        except Exception:
+            return None
+
+    def _trace_written(self, e: Event, line: Optional[int]) -> None:
+        try:
+            trace.record("event-written", src="inbox", role=self.name, conn=e.get("via"), post=e.get("post"),
+                         thread=e.get("thread"), channel=e.get("channel"), from_=e.get("from"), sender=e.get("role"),
+                         line=line, preview=e.get("text"), data={"held": True} if e.get("held") else None)
+        except Exception:
+            pass
 
     # ── reading ────────────────────────────────────────────────────────────────────────────────────────────────────
     def _deferred_events(self, deferred: List[int]) -> List[Tuple[int, Event]]:
@@ -181,11 +203,12 @@ class Inbox:
         """Unread the role could be woken for now — outside the hours this excludes held events."""
         return len(self._visible())
 
-    def unread(self, ack: bool = False, before_peer: bool = False) -> List[Tuple[int, Event]]:
+    def unread(self, ack: bool = False, before_peer: bool = False, reader: str = "service") -> List[Tuple[int, Event]]:
         """Unread events; ``ack`` moves the cursor past them. ``before_peer`` stops at the first peer post: the cursor is
         linear, so a peer post and everything after it wait for the end of the owner's turn. Held events (bot-hours
         spec): while the hours are closed they are skipped, and a later non-held event is still handed at once — the
-        passed held lines wait in ``<role>.held`` and go out, in order, as soon as the hours open."""
+        passed held lines wait in ``<role>.held`` and go out, in order, as soon as the hours open. ``reader`` — who reads
+        (``hook``, ``cli``, ``service``), for the decision log."""
         with self._locked():
             c, n = self.cursor(), len(self._lines())
             deferred = self._held_lines()
@@ -205,6 +228,7 @@ class Inbox:
                 self._set_held_lines(sorted((set(deferred) - done) | passed))
                 self._set_cursor(new_c)
         if ack:
+            self._trace_read(events, reader)
             acked = [e for _, e in events]
             write_turn_marks(self.name, acked)
             for fn in list(ACK_LISTENERS):
@@ -213,6 +237,40 @@ class Inbox:
                 except Exception:  # a listener (receipt, activity) must never break delivery
                     pass
         return events
+
+    def trace_released(self, lo: int, hi: int, src: str) -> None:
+        """The one writer of ``released`` (the dispatcher's wake and a reader both come here): a range already told — a
+        file of the inbox remembers it across processes — is not told twice. Never raises."""
+        try:
+            if not trace.enabled():
+                return
+            f = self._f(".released")
+            try:
+                old = [int(x) for x in f.read_text().split()]
+            except (OSError, ValueError):
+                old = []
+            if len(old) == 2 and old[1] > len(self._lines()):
+                old = []                      # a range beyond the inbox is a former role's: start over
+            if len(old) == 2 and old[0] <= lo and hi <= old[1]:
+                return
+            f.write_text(f"{lo} {hi}\n")
+            trace.record("released", src=src, role=self.name, lines=[lo, hi],
+                         why="the working hours opened: held events go to the session")
+        except Exception:
+            pass
+
+    def _trace_read(self, events: List[Tuple[int, Event]], reader: str) -> None:
+        """``released`` (held events handed out: the hours opened) and ``read`` — after the cursor moved, outside the lock."""
+        try:
+            if not events:
+                return
+            held = [i for i, e in events if e.get("held")]
+            if held:
+                self.trace_released(min(held), max(held), "inbox")
+            trace.record("read", src="inbox", role=self.name, lines=[min(i for i, _ in events), max(i for i, _ in events)],
+                         data={"reader": reader})
+        except Exception:
+            pass
 
     def urgent(self, kinds: Optional[Sequence[str]] = None) -> bool:
         kinds = list(kinds) if kinds is not None else os.environ.get("AIMOST_URGENT_KINDS", DEFAULT_URGENT).split()
@@ -382,11 +440,21 @@ def _registry_names(role: str) -> Tuple[bool, str]:
     return False, f"wake registry {p} does not load ({r.error}) - nothing is woken from it"
 
 
+def _bot_file_exists(role: str) -> bool:
+    """A token file of the role in any connection — the cheap, local part of "has its own bot"."""
+    try:
+        return any((d / role).is_file() for d in (paths.config_dir() / "bots").iterdir() if d.is_dir())
+    except OSError:
+        return False
+
+
 def mode_of(role: str, directory: Optional[Path] = None,
-            has_bot: Callable[[str], bool] = _has_bot_default) -> Tuple[str, str]:
+            has_bot: Callable[[str], bool] = _has_bot_default, read_only: bool = False) -> Tuple[str, str]:
     """(mode, source). chat — the inbox wakes the session and delivers mid-turn, questions go to chat; cli — the session
     is cut off: no waking, events wait for /inbox, questions in the terminal. An explicit label wins; without one —
-    chat if the role is in the wake list or has its own bot, else cli."""
+    chat if the role is in the wake list or has its own bot, else cli. ``read_only`` (``aimost trace``): writes nothing —
+    no bot cache, no directory — and asks no chat server and no transcript: the bot cache whatever its age, else the role's
+    token file."""
     d = Path(directory) if directory else paths.inbox_dir()
     try:
         m, *rest = (d / f"{valid_name(role)}.mode").read_text().split()
@@ -401,6 +469,12 @@ def mode_of(role: str, directory: Optional[Path] = None,
     if listed:
         return "chat", "wake list"
     cache = d / ".modes" / role
+    if read_only:
+        try:
+            bot = cache.read_text() == "bot"
+        except OSError:
+            bot = _bot_file_exists(role)
+        return ("chat", "own bot") if bot else ("cli", f"default; {broken}" if broken else "default")
     try:
         fresh = time.time() - cache.stat().st_mtime < BOT_CACHE_S
     except FileNotFoundError:
