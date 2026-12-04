@@ -23,7 +23,8 @@ The dispatcher is the bridge's own process on the owner's machine and holds no m
 A child per wake stays an option if the thread proves to leak (Q2).
 
 The settings file lives in the bridge's private state directory, mode 0600, one file per dispatcher process (`courier-settings-<pid>.json`): a one-shot `aimost dispatch once` has its own port and key and must not overwrite the file of the running service (found in review 04.12).
-A process removes its file when it exits and sweeps the files of processes that are gone when it starts a server. A SIGTERM (a service stop) skips the exit hook, so that file stays — mode 0600, its key dead with the process — until the next start sweeps it.
+A process removes its file when it exits and sweeps the files of processes that are gone when it starts a server.
+A SIGTERM (a service stop) skips the exit hook, so that file stays — mode 0600, its key dead with the process — until the next start sweeps it.
 The file holds `env.ANTHROPIC_BASE_URL=http://127.0.0.1:<port>`, a dummy `env.ANTHROPIC_API_KEY` minted per dispatcher start, `env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, every credential and provider switch of the harness set to the empty string (D3) and `NO_PROXY` for the loopback address (the owner's settings may carry a proxy), the model names that make the harness resolve one name to a stub name (`ANTHROPIC_DEFAULT_HAIKU_MODEL`, `model`), and `disableAllHooks` (Q4).
 The file contains nothing a stranger could use: the key is valid only against the courier, and the courier accepts it only on loopback.
 
