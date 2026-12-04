@@ -5,6 +5,7 @@ admin token."""
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -1858,7 +1859,7 @@ class UserInvite(World):
         self.assertIn("user-invite", executor.ACTIONS_HELP)
         self.assertIn("user-invite", executor.parse_origins("", "ann"))
 
-    # ── group 2: the one-time password — delivery, claim, watch, burn ────────────────────────────────────────────────
+    # ── groups 2 and 3: the one-time password, the masked address, the limits and the journal ───────────────────────
     def request_post(self):
         return next(p["id"] for p in self.c.posts.values()
                     if (p["props"] or {}).get(P("admin")) and p["user_id"] == self.c.me)
@@ -1942,7 +1943,7 @@ class UserInvite(World):
         r, pw, uid = self.pressed()
         pid = self.request_post()
         shown = [self.adm.invite_claim(self.carol, pid), self.adm.invite_claim(self.bob, pid),
-                 json.dumps(r["update"]), self.invite("carol")]
+                 self.adm.invite_status("carol"), json.dumps(r["update"]), self.invite("carol")]
         self.adm.invite_claim(self.ann, pid)
         shown.append(self.adm.invite_claim(self.ann, pid))
         self.sweep(time.time() + 25 * 3600)                    # the burn: the replacing value is nobody's either
@@ -2152,6 +2153,173 @@ class UserInvite(World):
         self.adm.action = "user-invite"
         with self.assertRaises(executor.Refused):
             self.adm.api("PUT", f"/users/{uid}/password", {"new_password": "z" * 20})
+
+    # ── group 3: the address, the limits, the journal ─────────────────────────────────────────────────────────────
+    def test_the_mask_and_the_digest(self):
+        self.assertEqual(executor.mask_address("Bob@Example.Org"), "b***@example.org")
+        self.assertEqual(executor.mask_address("x@y.zz"), "x***@y.zz")
+        self.assertEqual(executor.address_digest("Bob@Example.Org"), hashlib.sha256(b"bob@example.org").hexdigest()[:12])
+        self.assertEqual(len(executor.address_digest("a@b.cc")), 12)
+        self.assertNotIn("bob", executor.mask_address("bob@example.org").split("@")[0][1:])
+
+    def test_address_is_masked_in_journal_log_and_errors(self):
+        full = ("newbie@example.test", "Newbie@Example.Test")
+        masked = executor.mask_address("newbie@example.test")
+        digest = executor.address_digest("newbie@example.test")
+        # the account creation fails and the server's words carry the address
+        self.c.fail_with = [("POST /users", 400, "app.user.save.x", "cannot save Newbie@Example.Test: nope")]
+        self.invite("carol")
+        card = self.confirm_post()["message"]
+        r = self.press(user=self.ann)
+        shown = [(self.tmp / "state" / "journal.jsonl").read_text(), "\n".join(self.lines), r.get("ephemeral_text", ""),
+                 r["update"]["message"].replace(card, "")]
+        shown += [p["message"] for p in self.c.posts.values() if p["message"].startswith("admin: user-invite")]
+        for text in shown:
+            for a in full:
+                self.assertNotIn(a, text)
+                self.assertNotIn(a.lower(), text.lower())
+        self.assertIn(masked, shown[0])
+        self.assertIn(digest, shown[0])
+        self.assertTrue(any(masked in t for t in shown[1:]), "the carried error shows the masked form")
+        # a failing channel step with the address in the words
+        self.make_edge()
+        self.c.fail_with = []
+        self.invite("carol", login="other", email="Other@Example.Test")
+        ch = next(k for k, v in self.c.channels.items() if v["name"] == "town")
+        self.c.fail_with = [(rf"POST /channels/{ch}/members", 400, "api.y", "no way for Other@Example.Test")]
+        card = self.confirm_post()["message"]
+        r = self.press(user=self.ann)
+        for text in ((self.tmp / "state" / "journal.jsonl").read_text(), "\n".join(self.lines),
+                     r["update"]["message"].replace(card, ""), json.dumps(r.get("ephemeral_text"))):
+            self.assertNotIn("other@example.test", text.lower())
+        # the lines of the journal carry the masked address and the digest; the answer to the asker too
+        j = self.journal()
+        self.assertEqual({x["address"] for x in j if x.get("result") == "ordered"}, {masked, executor.mask_address("other@example.test")})
+        done = [x for x in j if x.get("result") in ("done", "partial")]
+        self.assertTrue(all(x.get("address") and len(x.get("digest", "")) == 12 for x in done), done)
+        self.assertNotIn("example.test", "".join(str(self.invite("carol", email="x@y.zz"))))
+        # the in-use refusal and the validation texts do not carry it either
+        c = self.c
+        c("POST", "/users", {"username": "bob2", "email": "bob2@example.test", "password": "pw-bob2-1234"})
+        out = self.invite(email="bob2@example.test", login="fresh")
+        self.assertNotIn("bob2@example.test", out)
+        self.assertNotIn("bob2@example.test", (self.tmp / "state" / "journal.jsonl").read_text())
+        self.assertEqual(self.refusals()[-1]["address"], executor.mask_address("bob2@example.test"))
+        # the copy before: the address is masked there too
+        for f in (self.tmp / "state" / "backup").iterdir():
+            self.assertNotIn("example.test@", f.read_text())
+            self.assertNotRegex(f.read_text(), r"[a-z0-9]+@example\.test")
+
+    def test_a_journal_line_of_the_action_is_masked_at_the_write(self):
+        self.adm.addrs.add("newbie@example.test")
+        self.adm.journal(action="user-invite", result="refused", why="the chat said: no Newbie@Example.Test here")
+        self.adm.journal(action="user-invite", result="refused", why="a stray other@example.org in a text")
+        text = (self.tmp / "state" / "journal.jsonl").read_text()
+        self.assertNotIn("ewbie@", text)
+        self.assertNotIn("other@", text, "an address nobody told the edge about is masked too")
+        self.assertIn(executor.address_digest("newbie@example.test"), text)
+
+    def test_the_open_card_limit_is_counted_from_the_journal(self):
+        for i in range(3):
+            self.assertIn("dry run ready", self.invite("carol", login=f"n{i}", email=f"n{i}@example.test"))
+        posts = len(self.c.posts)
+        out = self.invite("carol", login="n3", email="n3@example.test")
+        self.assertIn("3 open", out)
+        self.assertEqual(len(self.cards()), 3, "no fourth card")
+        self.assertEqual(len(self.c.posts), posts, "no request post either")
+        last = self.refusals()[-1]
+        self.assertIn("EDGE_INVITE_OPEN_MAX", last["why"])
+        self.assertEqual(last["origin"], "carol")
+        self.make_edge()                                              # a restart does not reset it
+        self.assertIn("3 open", self.invite("carol", login="n3", email="n3@example.test"))
+        self.assertIn("dry run ready", self.invite("dave", login="d1", email="d1@example.test"), "another asker has their own")
+        # pressing one (or declining) frees a place
+        self.press(post=self.cards()[0], user=self.ann)
+        self.assertIn("dry run ready", self.invite("carol", login="n3", email="n3@example.test"))
+        self.assertIn("3 open", self.invite("carol", login="n4", email="n4@example.test"))
+        self.press(post=self.cards()[1], user=self.ann, answer="no")
+        self.assertIn("dry run ready", self.invite("carol", login="n4", email="n4@example.test"))
+        # an expired card frees a place
+        self.assertIn("3 open", self.invite("carol", login="n5", email="n5@example.test"))
+        self.adm.clock = lambda: time.time() + 16 * 60
+        self.assertIn("dry run ready", self.invite("carol", login="n5", email="n5@example.test"))
+
+    def test_the_open_limit_is_a_setting(self):
+        self.env["EDGE_INVITE_OPEN_MAX"] = "1"
+        self.make_edge()
+        self.assertIn("dry run ready", self.invite("carol", login="n0", email="n0@example.test"))
+        self.assertIn("1 open", self.invite("carol", login="n1", email="n1@example.test"))
+
+    def test_limits_are_counted_from_the_journal(self):
+        self.env["EDGE_INVITE_DAILY_MAX"] = "2"
+        self.make_edge()
+        for i in range(2):
+            self.invite("carol", login=f"p{i}", email=f"p{i}@example.test")
+            self.press(post=self.cards()[-1], user=self.ann)
+        self.assertEqual(len([u for u in self.c.users.values() if u["username"].startswith("p")]), 2)
+        n = len(self.cards())
+        out = self.invite("dave", login="p2", email="p2@example.test")
+        self.assertIn("2 accounts", out)
+        self.assertEqual(len(self.cards()), n, "no card for a refused request")
+        self.assertIn("EDGE_INVITE_DAILY_MAX", self.refusals()[-1]["why"])
+        self.make_edge()                                              # a restart does not reset it
+        self.assertIn("2 accounts", self.invite("dave", login="p2", email="p2@example.test"))
+        self.adm.clock = lambda: time.time() + 25 * 3600              # a day later
+        self.assertIn("dry run ready", self.invite("dave", login="p2", email="p2@example.test"))
+
+    def test_the_daily_limit_holds_at_the_press_too(self):
+        self.env["EDGE_INVITE_DAILY_MAX"] = "1"
+        self.make_edge()
+        self.invite("carol", login="q0", email="q0@example.test")
+        self.invite("dave", login="q1", email="q1@example.test")
+        first, second = self.cards()
+        self.press(post=first, user=self.ann)
+        r = self.press(post=second, user=self.ann)
+        self.assertIn("EDGE_INVITE_DAILY_MAX", r["ephemeral_text"])
+        self.assertIsNone(self.made("q1"))
+        used = self.tmp / "state" / "used"
+        self.assertEqual(len(list(used.iterdir())), 1, "the refused press spent nothing")
+        self.adm.clock = lambda: time.time() + 25 * 3600
+        self.assertIn("done", self.press(post=second, user=self.ann)["update"]["message"])
+
+    def test_every_refusal_is_a_journal_line(self):
+        self.env["EDGE_INVITE_OPEN_MAX"] = "0"
+        self.make_edge()
+        self.invite("carol")
+        self.assertEqual(len(self.refusals()), 1)
+        self.assertEqual(self.refusals()[0]["action"], "user-invite")
+        self.assertEqual(self.cards(), [])
+
+    def test_status_lists_only_the_askers_own(self):
+        self.invite("carol", login="c1", email="c1@example.test")
+        self.press(post=self.cards()[-1], user=self.ann)
+        self.invite("carol", role="guest")
+        self.invite("dave", login="d1", email="d1@example.test")
+        self.invite("carol", email="c1@example.test", login="again")
+        out = self.adm.invite_status("carol")
+        rows = [x for x in out.splitlines() if x.startswith("- ")]
+        self.assertEqual(len(rows), 3, out)
+        self.assertTrue(any("created" in x and "`c***@example.test`" in x for x in rows), rows)
+        self.assertTrue(any("refused" in x and "guest accounts" in x for x in rows), rows)
+        self.assertTrue(any("refused" in x and self.COMMON in x for x in rows), "the asker sees the common text")
+        self.assertNotIn("address in use", out)
+        self.assertNotIn("d1", out)
+        self.assertNotIn("dave", out)
+        self.assertNotIn("c1@example.test", out)
+        d = self.adm.invite_status("dave")
+        self.assertIn("recorded", d)
+        self.assertNotIn("c1", d)
+        self.assertIn("Nothing recorded", self.adm.invite_status("bob"))
+        # the later states: the password changed, burned
+        tok = self.c.sign_in("c1", self.created_password())
+        self.c.change_password(tok, self.created_password(), "c1-own-new-pass")
+        self.sweep(time.time() + 60)
+        self.assertIn("password changed", self.adm.invite_status("carol"))
+        self.invite("carol", login="c2", email="c2@example.test")
+        self.press(post=self.cards()[-1], user=self.ann)
+        self.sweep(time.time() + 26 * 3600)
+        self.assertIn("password burned", self.adm.invite_status("carol"))
+        self.assertIn("recorded", self.adm.invite_status("dave"))
 
 
 class FakeChatFacts(unittest.TestCase):

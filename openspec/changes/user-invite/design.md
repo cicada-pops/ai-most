@@ -94,7 +94,7 @@ The origin `*` refusal (D7) is the first flood control; the open-card cap bounds
 
 It must be on the card (a confirmer cannot approve what they cannot read) and in the request post's props (the executor reads the request from the post, as for every action) — both in the private log channel.
 Everywhere else it is masked (`b***@example.org`) with a 12-hex digest to match lines: the journal, the edge log, the answer to the asker, and error texts carried from the server, which may echo it.
-Q11 asks whether the address may stay in the request post after the account is made or should be rewritten to the masked form at `done`.
+Q11 asks whether the address may stay in the request post after the account is made or should be rewritten to the masked form at `done`; until the owners answer, it stays (the executor reads the request from that post, and the post lives in the private log channel), while the copy before the execution keeps it masked.
 
 ### D11. The journal is the edge's, and `status` reads it
 

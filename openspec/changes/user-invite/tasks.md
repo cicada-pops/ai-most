@@ -30,9 +30,9 @@ Verify: `AIMOST_IT=0 python3 -m unittest tests.test_admin -v` — the check must
 
 ## 3. Masking, limits and the journal (red first)
 
-- [ ] Write the failing tests first: `tests/test_admin.py` (UserInvite: the address is masked in journal, log and errors, the limits are counted from the journal, status lists only the asker's own).
-- [ ] The mask and the digest helper; every journal write, log line and carried error text of this action goes through it.
-- [ ] The open-card and daily caps from the journal; the refusals journaled.
+- [x] Write the failing tests first: `tests/test_admin.py` (UserInvite: the address is masked in journal, log and errors, the limits are counted from the journal, status lists only the asker's own).
+- [x] The mask and the digest helper; every journal write, log line and carried error text of this action goes through it.
+- [x] The open-card and daily caps from the journal; the refusals journaled.
 
 Verify: `AIMOST_IT=0 python3 -m unittest tests.test_admin -v` — the check must catch: a full address in the journal, the edge log, an error text or the asker's answer, a limit reset by a restart, a card posted for a refused request, and another person's request in `status`.
 
