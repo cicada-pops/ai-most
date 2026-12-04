@@ -16,3 +16,4 @@ An idea becomes a change only through its own proposal; rejected ideas are not k
 - 2026-12-03 — wake registry before the release: `TOML_REGISTRY_FIRST_RELEASE` is `0.1.25`; recheck it when the release is cut.
 - 2026-12-03 — wake CLI small things: `wake show` output for an entry without an adapter, a BOM at the start of the registry file, and `wake add` resetting `relaunch` of an existing entry.
 - 2026-12-03 — flaky test: `test_dispatch.Policy.test_a_read_launch_survives_a_rearm_as_read` sometimes errors in `tearDown` (the temporary directory is cleaned while a launch thread still writes); join the launch before cleanup.
+- 2026-12-04 — `user-invite` by email or by the team's link (the second and third ways): they need SMTP and `EnableUserCreation` on the chat host, both off today; when the owners switch them on (`user-invite` design, Q1 and Q2), a follow-up change adds them behind the same card, limits, masking and journal.
