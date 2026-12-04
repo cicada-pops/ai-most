@@ -9,9 +9,9 @@ Verify: `AIMOST_LIVE_CLAUDE=1 python3 -m unittest tests.test_live_claude.Capture
 
 ## 1. The courier module (red first)
 
-- [ ] Write the failing tests first: `tests/test_wakecourier.py` (Script: the turn for each recorded request; Server: paths, methods, key, host, size, loopback bind).
-- [ ] `src/aimost/wakecourier.py`: `decide(body)` as a pure function (the scripted turn), the SSE and plain JSON writers, `count_tokens`, the handler that refuses everything else, the verdict table keyed by wake id, `start()` returning the port.
-- [ ] The settings file: written 0600 to the bridge's state directory, only when the port or key changed; holds the base URL, the dummy key and the traffic flag, no real value.
+- [x] Write the failing tests first: `tests/test_wakecourier.py` (Script: the turn for each recorded request; Server: paths, methods, key, host, size, loopback bind).
+- [x] `src/aimost/wakecourier.py`: `decide(body)` as a pure function (the scripted turn), the SSE and plain JSON writers, `count_tokens`, the handler that refuses everything else, the verdict table keyed by wake id, `start()` returning the port.
+- [x] The settings file: written 0600 to the bridge's state directory, only when the port or key changed; holds the base URL, the dummy key and the traffic flag, no real value.
 
 Verify: `AIMOST_IT=0 python3 -m unittest tests.test_wakecourier -v` — the check must catch: a tool list without `SendMessage` answered with anything but the `ToolSearch` turn, a result with `success` false or garbage answered `done`, a target outside the name pattern or a message outside the wake prefix reaching a tool call, a bind to a non-loopback address, a request without the key answered, and a path other than the two answered.
 
