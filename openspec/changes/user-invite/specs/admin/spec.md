@@ -70,13 +70,13 @@ Test: `tests/test_admin.py` (UserInvite.test_a_sweep_that_is_switched_off_still_
 ### Requirement: The first version creates members only
 A `member` SHALL be a team member, with no channel required, created by `POST /users` and added by `POST /teams/{id}/members`.
 `--role` SHALL be given; `guest` SHALL be refused before any card with the message that guest accounts need a licensed server edition and are not offered, and any other value SHALL be refused naming `member` as the only role.
-The channels SHALL be public channels of the command's team that exist at the dry run; a private channel, a channel of another team and more than 10 channels SHALL be refused ("ask a member of that channel" for a private one).
+The channels SHALL be public channels of the command's team that exist at the dry run; a private channel, a channel of another team and more than 10 distinct channels (a channel named twice counts once) SHALL be refused ("ask a member of that channel" for a private one).
 When the team step fails after the account was created, the password SHALL NOT be handed out, SHALL be replaced by a random one at once, and the result SHALL be `error` naming the account that exists without a team, for an operator to remove; a failure only at a channel SHALL be `partial N of M`, the password handed out as usual.
 
 #### Scenario: a guest is refused
 - **WHEN** a request has `--role guest`
 - **THEN** refused before the card: "guest accounts are not offered on this server — `--role member`", nothing recorded but a `refused` journal line
-Test: `tests/test_admin.py` (UserInvite.test_guest_is_refused_clearly, UserInvite.test_channels_are_public_and_few), `tests/test_commands.py` (UserInvite.test_usage_and_refusals) — NEW
+Test: `tests/test_admin.py` (UserInvite.test_guest_is_refused_clearly, UserInvite.test_channels_are_public_and_few, UserInvite.test_channels_are_deduplicated_before_they_are_counted), `tests/test_commands.py` (UserInvite.test_usage_and_refusals) — NEW
 
 #### Scenario: the team step fails
 - **WHEN** adding the new account to the team answers an error after the account was created
