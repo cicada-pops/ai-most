@@ -642,8 +642,7 @@ def user_invite(call: Call) -> str:
     req = {"action": "user-invite", "origin": login, "why": f"/user invite: @{who}",
            "target": {"team": team, "login": who, "email": flags["email"], "role": flags["role"],
                       "channels": flags["channels"]}}
-    try:
-        executor.validate(req, admin.origins())
+    try:                                    # the form is checked inside: every refusal is a journal line
         pid, out = admin.command_request(req, login)
     except executor.Refused as e:
         return f"Cannot invite: {e}"

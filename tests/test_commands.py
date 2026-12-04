@@ -632,6 +632,30 @@ class UserInvite(test_admin.World):
         self.assertEqual(self.cards(), [])
         self.assertEqual(self.orders(), [])
 
+    def test_every_refusal_of_the_command_is_a_journal_line(self):
+        """Review of #109 (M2): the handler validated the request before ``command_request``, so a guest, a bad
+        address, a reserved login or too many channels answered "Cannot invite" and left no journal line (the admin
+        spec wants a `refused` line for a guest, and `/user invite status` is read from the journal)."""
+        for i in range(11):
+            self.c.channel(self.team, f"c{i}", "O", {self.carol})
+        cases = [("guest", self.cmd(role="guest"), "guest accounts"),
+                 ("address", self.cmd(email="a@b.org@c.org"), "one address"),
+                 ("reserved", self.cmd(login="system"), "reserved"),
+                 ("channels", self.cmd(channel=[f"c{i}" for i in range(11)]), "at most 10")]
+        for what, text, want in cases:
+            before = len([j for j in self.journal() if j.get("result") == "refused"])
+            out = self.say(self.carol, text)
+            self.assertIn(want, out, what)
+            self.assertTrue(out.startswith("Cannot invite"), out)
+            refused = [j for j in self.journal() if j.get("result") == "refused"]
+            self.assertEqual(len(refused), before + 1, f"{what}: one refused journal line")
+            self.assertEqual((refused[-1]["action"], refused[-1]["origin"]), ("user-invite", "carol"), what)
+        self.nothing_recorded()
+        self.assertNotIn("a@b.org@c.org", json.dumps(self.journal()), "the typed address is masked in the line")
+        status = self.say(self.carol, "invite status")
+        self.assertEqual(status.count("refused"), 4, status)
+        self.assertIn("guest accounts", status)
+
     def test_the_origin_any_is_not_a_way_in(self):
         self.env["EDGE_ADMIN_ORIGINS"] = "user-invite=*"
         self.make_edge()
