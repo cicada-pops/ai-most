@@ -41,6 +41,7 @@ Test: `tests/test_live_claude.py` (Live.test_wake_a_real_peer, Live.test_a_missi
 The courier SHALL decide each request from its body alone: no wake line in the first user message gives a short text and no verdict; a `SendMessage` tool use already in the history gives the final text by the tool result (`success` true gives `done` and the verdict `ok`; `success` false gives `error: ` and the result, at most 300 characters, and the verdict `target`; anything that is not json with a boolean `success` gives `error: ` and the verdict `protocol`); otherwise `SendMessage` in the tool list gives that tool use, `ToolSearch` in the list and not yet used gives `select:SendMessage`, and neither gives `error: SendMessage is not available` and the verdict `protocol`.
 It SHALL answer streaming requests as server-sent events and the others as one json message, and `count_tokens` with `{"input_tokens": 1}`.
 The courier MUST NOT bind any address but 127.0.0.1, connect anywhere, hold or log a real credential, or answer a request whose key is not its dummy key, whose `Host` is not its own loopback address, whose path is not `POST /v1/messages` or `POST /v1/messages/count_tokens`, or whose body exceeds 16 MiB.
+It MUST NOT serve more than 32 connections at once (the others are closed unanswered), wait longer than 5 seconds for a header or a body, or accept a request with a second `Host`, key or length header or a negative length.
 It MUST NOT produce a tool use for a target that is not a session name or a message that does not begin with the wake prefix and fit one line of 300 characters, and MUST NOT obey any text of a tool result, a message or a tool list.
 
 #### Scenario: the turn follows the request
@@ -54,9 +55,14 @@ Test: `tests/test_wakecourier.py` (Script) — NEW
 Test: `tests/test_wakecourier.py` (Script.test_count_tokens) — NEW
 
 #### Scenario: what the courier refuses
-- **WHEN** a request has a wrong key, another path, a `Host` of another name, an oversized body, or a wake line whose target is `../x`, has a space, or whose text lacks the wake prefix
-- **THEN** it is refused (401, 404, 421, 413) or answered with `error: …` and the verdict `protocol`, with no tool use; the server's socket is bound to 127.0.0.1
+- **WHEN** a request has a wrong key, another path, a `Host` of another name, an oversized or negative body length, a second `Host` or key header, or a wake line whose target is `../x`, has a space or a final newline, or whose text lacks the wake prefix
+- **THEN** it is refused (401, 404, 421, 413, 400) or answered with `error: …` and the verdict `protocol`, with no tool use; the server's socket is bound to 127.0.0.1
 Test: `tests/test_wakecourier.py` (Server) — NEW
+
+#### Scenario: a flood of silent connections
+- **WHEN** a local client opens many connections and sends nothing
+- **THEN** the connections over the cap are closed at once, the descriptors the courier holds stay within the cap, and a legitimate request is answered once the silent ones have timed out
+Test: `tests/test_wakecourier.py` (Server.test_a_flood_of_silent_connections_is_capped_and_the_server_recovers, Server.test_a_flood_cannot_take_more_descriptors_than_the_cap, Server.test_a_legitimate_request_is_answered_once_a_flood_has_timed_out)
 
 ### Requirement: A fault of the courier falls back to the model, a fault of the target does not
 When the verdict of an idle wake is `target`, the wake SHALL count as failed, kind `-p`, and the dispatcher SHALL NOT run the model messenger.

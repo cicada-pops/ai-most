@@ -21,6 +21,8 @@ import json
 import os
 import re
 import secrets
+import socket
+import sys
 import threading
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -33,6 +35,8 @@ from .inbox import NAME_RE
 HOST = "127.0.0.1"
 MAX_BODY = 16 * 1024 * 1024
 MAX_TEXT = 300
+MAX_CONNECTIONS = 32   # at once; a connection over it is closed unanswered (a flood must not eat the dispatcher's descriptors)
+READ_TIMEOUT = 5.0     # seconds a client may take to send its header and its body — the harness is on the same machine
 STUB_MODEL = "wake-courier"
 LINE_TAG = "AIMOST_WAKE "
 
@@ -99,7 +103,7 @@ def _flat(s: str) -> str:
 def _valid(w: dict) -> Optional[str]:
     """Why a wake line must not become a tool use — or None."""
     to, text = w["to"], w["text"]
-    if not NAME_RE.match(to) or to.startswith("."):
+    if not NAME_RE.fullmatch(to) or to.startswith("."):   # fullmatch: `$` would let a final newline through
         return "the target is not a session name"
     if not text.startswith(turn_origin.WAKE_PREFIX) or "\n" in text or "\r" in text or len(text) >= MAX_TEXT:
         return "the message is not one wake line"
@@ -216,7 +220,7 @@ observer = None   # a callable (body, turn) — the live check watches the real 
 
 
 class _Handler(BaseHTTPRequestHandler):
-    timeout = 30
+    timeout = READ_TIMEOUT
     server_version = "wake-courier"
 
     def log_message(self, *a) -> None:   # no line of the access log: a header value must never reach any log
@@ -255,8 +259,11 @@ class _Handler(BaseHTTPRequestHandler):
         route = self._route()
         if route is None:
             return self._send(404)
-        if self.headers.get("Host") != f"{HOST}:{self.server.server_address[1]}":   # type: ignore[attr-defined]
+        if len(self.headers.get_all("Host") or []) != 1 or self.headers["Host"] != \
+                f"{HOST}:{self.server.server_address[1]}":   # type: ignore[attr-defined]
             return self._send(421)
+        if any(len(self.headers.get_all(h) or []) > 1 for h in ("x-api-key", "Authorization", "Content-Length")):
+            return self._send(400)   # a second value would be skipped by one check and honoured by another
         if not self._key_ok():
             with _lock:
                 _stats["refused_key"] += 1
@@ -265,10 +272,18 @@ class _Handler(BaseHTTPRequestHandler):
             n = int(self.headers.get("Content-Length") or "")
         except ValueError:
             return self._send(411)
+        if n < 0:
+            return self._send(400)
         if n > MAX_BODY:
             return self._send(413)
         try:
-            body = json.loads(self.rfile.read(n) or b"{}")
+            data = self.rfile.read(n)
+        except (socket.timeout, OSError):
+            return self._send(408)
+        if len(data) < n:
+            return self._send(400)
+        try:
+            body = json.loads(data or b"{}")
         except ValueError:
             body = None
         if not isinstance(body, dict):
@@ -292,6 +307,31 @@ class _Handler(BaseHTTPRequestHandler):
 class _Server(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = False
+    request_queue_size = 16
+
+    def __init__(self, *a, **kw) -> None:
+        self._slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+        super().__init__(*a, **kw)
+
+    def process_request(self, request, client_address) -> None:
+        if not self._slots.acquire(blocking=False):
+            return self.shutdown_request(request)   # no thread, no handler: the descriptor goes back at once
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+    def handle_error(self, request, client_address) -> None:
+        if isinstance(sys.exc_info()[1], (ConnectionError, socket.timeout)):
+            return   # a client that went away is no news; anything else keeps its traceback
+        super().handle_error(request, client_address)
 
 
 _server: Optional[_Server] = None
@@ -342,7 +382,7 @@ def _settings(port: int) -> dict:
 
 
 def write_settings() -> Path:
-    """The courier's own ``--settings`` file (0600), rewritten only when the port or the key changed."""
+    """This process's own ``--settings`` file (0600), rewritten only when the port or the key changed."""
     f = settings_path()
     want = json.dumps(_settings(_server.server_address[1] if _server else 0), sort_keys=True)
     try:
@@ -436,7 +476,8 @@ def _shutdown_for_test() -> None:
 def launch_argv(claude: str, wake_id: str, to: str, text: str) -> List[str]:
     """The courier's ``claude -p``: its own settings only, the bypass mode the model messenger had, the wake line."""
     return [claude, "-p", "--setting-sources", SETTING_SOURCES, "--settings", str(settings_path()),
-            "--model", STUB_MODEL, "--permission-mode", "bypassPermissions", prompt_line(wake_id, to, text)]
+            "--model", STUB_MODEL, "--permission-mode",
+            "bypassPermissions", prompt_line(wake_id, to, text)]
 
 
 def launch_env(base: Mapping[str, str]) -> Dict[str, str]:

@@ -121,6 +121,10 @@ The courier is a way to make a harness process send one message, so it is closed
 - It refuses a `Host` header that is not the loopback address and port it serves (a page in a browser reaching a local port by a rebinding name), and a body over 16 MiB.
 - It acts only on a prompt line of the shape above: `to` must match the session-name pattern the bridge accepts (no whitespace, no path characters), `text` must begin with the wake prefix and be one line under 300 characters; otherwise the turn is the final text `error: …` with the verdict `protocol`, and no tool use is ever produced.
   So a request that is not the dispatcher's own cannot make the harness send an arbitrary message to an arbitrary session.
+- It serves at most 32 connections at once (`MAX_CONNECTIONS`): a connection over the cap is closed unanswered, with no thread and no descriptor kept, and a client has 5 s (`READ_TIMEOUT`) for its header and its body.
+  Without the cap any local user could hold open sockets that send nothing and exhaust the dispatcher's descriptors, and the dispatcher had no listening socket before this change.
+  A flood can still keep the courier busy while it lasts: the wakes then take the fault path to the model, and the dispatcher itself survives.
+- A request with a second `Host`, `x-api-key`, `Authorization` or `Content-Length` header, or a negative length, is a 400, and a body that stops short is a 400 at once; a client that goes away mid-answer leaves no traceback in the journal.
 - A tool result is read for one boolean and, on failure, at most 300 characters of it are echoed into the final text and the log; the stub never obeys an instruction in a tool result, a message or a tool list.
 
 What it cannot protect: any local process can reach the port, but with the key unknown (it lives in the 0600 file and in the dispatcher's memory) it gets 401.

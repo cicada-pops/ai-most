@@ -274,6 +274,8 @@ class Server(Wire):
     def test_the_socket_is_bound_to_loopback_only(self):
         self.assertEqual(wakecourier.HOST, "127.0.0.1")
         self.assertEqual(wakecourier.address(), ("127.0.0.1", self.port))
+        self.assertEqual(wakecourier._server.socket.getsockname(), ("127.0.0.1", self.port),
+                         "the real listening socket, not the constant the module reports")
         s = socket.socket()
         s.settimeout(2)
         self.addCleanup(s.close)
@@ -330,13 +332,117 @@ class Server(Wire):
         self.assertEqual(self.req(raw=b"[1]")[0], 400)
 
     def test_a_wake_line_with_a_bad_target_is_answered_with_an_error_and_no_tool_use(self):
-        for to in ("../x", "a b"):
+        for to in ("../x", "a b", ".hidden"):
             st, _, raw = self.req(body=wake_body(fixture("02-sendmessage"), to=to))
             self.assertEqual(st, 200)
             self.assertNotIn(b"tool_use", raw)
             self.assertIn(b"error: ", raw)
         st, _, raw = self.req(body=wake_body(fixture("02-sendmessage"), text="hello there"))
         self.assertNotIn(b"tool_use", raw)
+
+    def test_a_target_with_a_trailing_newline_is_not_a_session_name(self):
+        """``$`` matches before a final newline; the message here is clean, so only the name can refuse it."""
+        for to in ("peer\n", "peer\r\n"):
+            st, _, raw = self.req(body=wake_body(fixture("02-sendmessage"), to=to, text=f"{PREFIX} peer: 1 new in inbox"))
+            self.assertEqual(st, 200)
+            self.assertNotIn(b"tool_use", raw, repr(to))
+            self.assertIn(b"error: ", raw)
+
+    def raw(self, data: bytes, wait=3.0, close_write=False) -> bytes:
+        s = socket.create_connection(("127.0.0.1", self.port))
+        s.settimeout(wait)
+        s.sendall(data)
+        if close_write:
+            s.shutdown(socket.SHUT_WR)
+        out = b""
+        try:
+            while True:
+                c = s.recv(65536)
+                if not c:
+                    break
+                out += c
+        except socket.timeout:
+            out += b"<no answer>"
+        s.close()
+        return out.split(b"\r\n", 1)[0] if out.startswith(b"HTTP") else out
+
+    def head(self, extra: str, body: bytes = b"") -> bytes:
+        H = f"127.0.0.1:{self.port}"
+        return (f"POST /v1/messages HTTP/1.1\r\nHost: {H}\r\nx-api-key: {self.key}\r\n{extra}\r\n").encode() + body
+
+    def test_a_negative_content_length_is_a_bad_request_not_a_read_to_the_end(self):
+        self.assertIn(b" 400 ", self.raw(self.head("Content-Length: -1\r\n", b"{}"), close_write=True))
+
+    def test_a_body_that_stops_short_is_answered_at_once_not_held_for_the_timeout(self):
+        t = time.time()
+        self.assertIn(b" 400 ", self.raw(self.head("Content-Length: 100\r\n", b"{}"), close_write=True))
+        self.assertLess(time.time() - t, 2)
+
+    def test_a_client_that_stalls_in_the_body_is_cut_off_after_the_read_timeout(self):
+        self.assertLessEqual(wakecourier.READ_TIMEOUT, 5.0)
+        with mock.patch.object(wakecourier._Handler, "timeout", 0.5):
+            t = time.time()
+            self.assertIn(b" 408 ", self.raw(self.head("Content-Length: 100\r\n", b"{}"), wait=5))
+            self.assertLess(time.time() - t, 3)
+
+    def test_a_second_host_or_key_header_is_refused_not_checked_by_its_first_value_only(self):
+        H = f"127.0.0.1:{self.port}"
+        two_hosts = (f"POST /v1/messages HTTP/1.1\r\nHost: {H}\r\nHost: evil.example\r\nx-api-key: {self.key}\r\n"
+                     "Content-Length: 2\r\n\r\n{}").encode()
+        self.assertNotIn(b" 200 ", self.raw(two_hosts))
+        two_keys = self.head("x-api-key: wrong\r\nContent-Length: 2\r\n", b"{}")
+        self.assertNotIn(b" 200 ", self.raw(two_keys))
+
+    def test_a_flood_of_silent_connections_is_capped_and_the_server_recovers(self):
+        flood = []
+        self.addCleanup(lambda: [c.close() for c in flood])
+        for _ in range(wakecourier.MAX_CONNECTIONS * 3):
+            flood.append(socket.create_connection(("127.0.0.1", self.port)))
+        time.sleep(0.5)
+        closed = 0
+        for c in flood:
+            c.settimeout(0.05)
+            try:
+                closed += c.recv(1) == b""   # the server hung up on it
+            except socket.timeout:
+                pass
+            except OSError:
+                closed += 1
+        self.assertGreaterEqual(closed, wakecourier.MAX_CONNECTIONS, "the connections over the cap are closed at once")
+        self.assertLessEqual(len(flood) - closed, wakecourier.MAX_CONNECTIONS + 2, "no more handlers than the cap")
+
+    def test_a_flood_cannot_take_more_descriptors_than_the_cap(self):
+        fds = lambda: len(os.listdir("/proc/self/fd"))   # noqa: E731
+        base = fds()
+        flood = []
+        self.addCleanup(lambda: [c.close() for c in flood])
+        for _ in range(wakecourier.MAX_CONNECTIONS * 3):
+            flood.append(socket.create_connection(("127.0.0.1", self.port)))
+        time.sleep(0.5)
+        # the clients' own descriptors are in this count too: what the server holds on top is bounded by the cap
+        server_side = fds() - base - len(flood)
+        self.assertLessEqual(server_side, wakecourier.MAX_CONNECTIONS + 4, "server-side descriptors")
+
+    def test_a_legitimate_request_is_answered_once_a_flood_has_timed_out(self):
+        with mock.patch.object(wakecourier._Handler, "timeout", 0.3):
+            flood = [socket.create_connection(("127.0.0.1", self.port)) for _ in range(wakecourier.MAX_CONNECTIONS * 2)]
+            self.addCleanup(lambda: [c.close() for c in flood])
+            time.sleep(1.0)   # the silent ones have been cut off; the slots are free again
+            self.assertEqual(self.req(body={"messages": []})[0], 200)
+
+    def test_a_client_that_resets_the_connection_leaves_no_traceback(self):
+        err = io.StringIO()
+        body = json.dumps({"stream": True, "model": "m", "tools": [{"name": "SendMessage"}],
+                           "messages": [{"role": "user", "content": "x" * 200000}]}).encode()
+        with contextlib.redirect_stderr(err):
+            for _ in range(5):
+                s = socket.create_connection(("127.0.0.1", self.port))
+                s.sendall(self.head(f"Content-Length: {len(body)}\r\n", body))
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                s.close()   # a reset, not a close
+            time.sleep(0.5)
+        self.assertEqual(err.getvalue(), "")
+        self.assertEqual(self.req(body={"messages": []})[0], 200, "the server lives on")
 
     def test_the_module_holds_no_client(self):
         src = (Path(wakecourier.__file__)).read_text(encoding="utf-8")
