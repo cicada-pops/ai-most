@@ -243,7 +243,11 @@ def _rotate(d: Path, p: Path, cap: int) -> None:
         except OSError:
             return                                 # another process is rotating: append and go on
         try:
-            if os.stat(p).st_size >= cap:          # re-checked under the lock: it may have rotated a moment ago
+            try:
+                size = os.stat(p).st_size          # re-checked under the lock: it may have rotated a moment ago
+            except FileNotFoundError:
+                return                             # gone under us: nothing to rotate, the append creates it
+            if size >= cap:
                 one = d / "decisions.jsonl.1"
                 if one.exists():
                     os.replace(one, d / "decisions.jsonl.2")
@@ -254,10 +258,15 @@ def _rotate(d: Path, p: Path, cap: int) -> None:
         os.close(fd)
 
 
+def _cap() -> int:
+    n = _int_env("AIMOST_TRACE_MAX_BYTES", DEFAULT_MAX_BYTES)
+    return n if n > 0 else DEFAULT_MAX_BYTES      # a size of zero or less would switch rotation off: the default holds
+
+
 def _append(line: bytes) -> None:
     d = paths.trace_dir()
     p = d / "decisions.jsonl"
-    cap = _int_env("AIMOST_TRACE_MAX_BYTES", DEFAULT_MAX_BYTES)
+    cap = _cap()
     flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
     try:
         size = os.stat(p).st_size
@@ -265,7 +274,7 @@ def _append(line: bytes) -> None:
         size = 0
         if not d.is_dir():
             paths.private_dir(d)
-    if size >= cap > 0:
+    if size >= cap:
         _rotate(d, p, cap)
     fd = os.open(str(p), flags, 0o600)
     try:

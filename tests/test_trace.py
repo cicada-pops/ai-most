@@ -268,6 +268,44 @@ class Rotation(IsolatedTest):
         self.assertEqual(json.loads(lines()[-1])["post"], "2" * 26)
         self.assertFalse((paths.trace_dir() / "decisions.jsonl.1").exists(), "nobody else could rotate")
 
+    def test_a_file_that_vanishes_under_the_rotation_loses_no_record(self):
+        os.environ["AIMOST_TRACE_MAX_BYTES"] = "1000"
+        trace.record("routed", src="link", post="0" * 26, why="w" * 450)
+        trace.record("routed", src="link", post="1" * 26, why="w" * 450)       # over the cap
+        real = os.stat
+        seen = []
+
+        def racing(path, *a, **kw):
+            if str(path).endswith("decisions.jsonl"):
+                seen.append(1)
+                if len(seen) == 2:            # the look under the lock, after _append's own look
+                    os.remove(path)           # another writer rotated it between the two looks
+            return real(path, *a, **kw)
+        err = io.StringIO()
+        with mock.patch("os.stat", racing), redirect_stderr(err):
+            trace.record("routed", src="link", post="2" * 26)
+        self.assertEqual(err.getvalue(), "")
+        self.assertEqual(json.loads(lines()[-1])["post"], "2" * 26)
+
+    def test_a_zero_or_negative_cap_does_not_switch_rotation_off(self):
+        for bad in ("0", "-5"):
+            os.environ["AIMOST_TRACE_MAX_BYTES"] = bad
+            self.assertEqual(trace._cap(), trace.DEFAULT_MAX_BYTES)
+
+    def test_writers_racing_the_rotation_lose_nothing_that_stays(self):
+        env = dict(os.environ, PYTHONPATH=SRC, AIMOST_TRACE_MAX_BYTES="20000")
+        procs = [subprocess.Popen([sys.executable, "-c", WRITER, tag], env=env, stderr=subprocess.PIPE) for tag in "abc"]
+        for p in procs:
+            self.assertEqual(p.wait(timeout=120), 0)
+            self.assertEqual(p.stderr.read(), b"", "no writer named a failure")
+            p.stderr.close()
+        recs = trace.read_all()          # every line that stayed parses
+        self.assertTrue(recs)
+        self.assertGreater(len(self.names()), 1, "it rotated")
+        for tag in "abc":
+            mine = [r["post"] for r in recs if r.get("role") == "r" + tag]
+            self.assertEqual(mine[-1], "%s%024d" % (tag, 999), "the newest of each writer is kept")
+
 
 class WriterFailure(IsolatedTest):
     def quiet(self, fn):
