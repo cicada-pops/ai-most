@@ -13,9 +13,9 @@ import urllib.error
 import urllib.parse
 
 
-def err(path: str, code: int, eid: str = ""):
+def err(path: str, code: int, eid: str = "", msg: str = "fake"):
     """A server refusal; ``eid`` is the server's error id (probed on Mattermost 12.1.0: the id is what tells refusals apart)."""
-    body = {"id": eid, "message": "fake", "status_code": code} if eid else {}
+    body = {"id": eid, "message": msg, "status_code": code} if eid else {}
     return urllib.error.HTTPError(path, code, "fake", {}, io.BytesIO(json.dumps(body).encode()))
 
 
@@ -79,6 +79,10 @@ class Chat:
             if re.fullmatch(rx, f"{method} {p}"):
                 self.fail_once.remove(rx)
                 raise err(path, 500)
+        for rx, code, eid, msg in list(getattr(self, "fail_with", [])):   # a one-off refusal with the server's own words
+            if re.fullmatch(rx, f"{method} {p}"):
+                self.fail_with.remove((rx, code, eid, msg))
+                raise err(path, code, eid, msg)
         if method == "GET" and p == "/users/me":
             return self.users[self.me]
         if method == "GET" and m(rf"/users/{I}"):
@@ -107,7 +111,9 @@ class Chat:
                 del self.sessions[t]
             return {"status": "OK"}
         if method == "GET" and m(rf"/users/{I}/audits"):
-            return self.audits.get(m(rf"/users/{I}/audits").group(1)) or None   # the person's own actions only
+            if m(rf"/users/{I}/audits").group(1) not in self.users:
+                raise err(path, 404, "app.user.missing_account.const")
+            return list(self.audits.get(m(rf"/users/{I}/audits").group(1)) or [])   # the person's own actions only
         # a bot's own token reads no bot record at all (design Q13, probed on Mattermost 12.1.0): 403 on the list, 404 on
         # a bot — its own too; the admin's token (any non-bot caller here) reads them
         caller_is_bot = self.users[self.me]["is_bot"] and self.me != self.edge
@@ -380,7 +386,8 @@ class Chat:
         self.set_password(uid, new)
         self.sessions = {t: u for t, u in self.sessions.items() if u != uid or t == token}
         self.audits.setdefault(uid, []).extend(
-            {"action": f"/api/v4/users/{uid}/password", "extra_info": x, "user_id": uid} for x in ("completed", "attempted"))
+            {"action": f"/api/v4/users/{uid}/password", "extra_info": x, "user_id": uid,
+             "create_at": int(time.time() * 1000)} for x in ("completed", "attempted"))
 
     def token(self, uid):
         tid = nid()

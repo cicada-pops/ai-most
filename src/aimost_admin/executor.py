@@ -20,7 +20,12 @@ command-formed ``bot-create`` announces itself to the owner by DM instead of the
 
 ``user-invite`` makes a person (team member): only from a request the edge formed itself (its own post, the mark of a
 command), approved by a confirmer who is not the asker (the edge owner may approve their own). The account is made with a
-generated one-time password; the password is never in a post, the journal or the log. No rollback exists.
+generated one-time password; the password is never in a post, the journal or the log: it goes to the one who pressed, once,
+as the ephemeral text of the press's answer, and is held in ``invite-held/`` for one ``/user invite claim`` (``EDGE_INVITE_HOLD_S``,
+900). The account is recorded in ``invited/`` as having a temporary password, and the sweep (``sweep_loop``,
+``EDGE_INVITE_SWEEP_S`` 600) watches it: the person's own change — a ``completed`` line for ``/api/v4/users/{id}/password`` in
+``GET /users/{id}/audits`` after the account was created — is ``changed``; none within ``EDGE_INVITE_TTL_H`` (24) burns the
+password (replaced by one nobody sees; ``burned``). No rollback exists.
 
 Posts are deleted permanently: the copy goes into the journal before the first DELETE, attachments' files are not copied
 (said in the post), there is no rollback. Everything else rolls back for 24 h, once; never into a private channel.
@@ -47,6 +52,7 @@ from aimost.names import P
 TTL_S = 900
 ROLLBACK_TTL_S = 24 * 3600
 HELD = "held"
+INVITE_HELD = "invite-held"        # the one-time password of a person, for one claim by the one who pressed
 MAX_POSTS = 100
 MAX_PEOPLE = 500
 MAX_WHY = 200
@@ -71,6 +77,7 @@ GUEST_REFUSED = ("guest accounts need a licensed server edition and are not offe
                  "`--role member`")
 IN_USE = ("that address or login is already in use — `channel-member-add` adds a person who is already in the chat; "
           "a deactivated person is an operator's")
+NOTHING_HELD = "nothing is held for that request"
 ANY = "*"  # in EDGE_ADMIN_ORIGINS: any person; a bot is then created, enabled or retired only for the person who asks
 CLOSED_HINT = "a private channel: people are added to private channels by their members — ask a member of that channel"
 REQ, CONFIRM, RESULT = P("admin"), P("admin_confirm"), P("admin_result")
@@ -294,7 +301,9 @@ PATHS = [
     ("PUT", rf"/users/{_I}/teams/{_I}/channels/categories/{_I}", (), _CAT),
     ("DELETE", rf"/users/{_I}/teams/{_I}/channels/categories/{_I}", (), _CAT),
     ("POST", r"/users", (), _BOT + _INV), ("POST", rf"/users/{_I}/convert_to_bot", (), _BOT),
-    ("GET", r"/users/email/[A-Za-z0-9._%+@-]{3,254}", (), _INV), ("PUT", rf"/users/{_I}/password", (), _INV),
+    ("GET", r"/users/email/[A-Za-z0-9._%+@-]{3,254}", (), _INV),
+    ("PUT", rf"/users/{_I}/password", (), _INV),
+    ("GET", rf"/users/{_I}/audits", ("page", "per_page"), _INV),       # only for an account the edge recorded (Admin.api)
     ("DELETE", rf"/users/{_I}", (), _BOT), ("GET", r"/config", (), _BOT + IRREVERSIBLE + _INV),
     ("PUT", rf"/posts/{_I}/patch", (), None),
     ("GET", r"/bots", ("page", "per_page"), None),
@@ -341,7 +350,9 @@ class Admin:
         self.no_hold = False                        # a command-formed self-create: the person holds no bot to claim with
         self._made: set = set()                     # ids of accounts this edge made (user-invite): its own to set a password for
         self.created: Optional[dict] = None         # the account of the last user-invite execute(): user id, login
-        self.fresh_password: Optional[str] = None   # STUB (group 2 delivers it): in memory only, dropped when the press ends
+        self.fresh_password: Optional[str] = None   # the password of the account the press made: delivered, then dropped
+        self.clock = time.time                      # injected by tests: the hold, the term, the limits and the journal read it
+        self.secrets: set = set()                   # passwords this operation holds: they reach no line at all
 
     # Mattermost through the list
     def api(self, method: str, path: str, body=None):
@@ -350,11 +361,56 @@ class Admin:
                           (" (permanent=true — only for deleting posts)" if "permanent" in path else ""))
         if method == "PUT" and path.endswith("/password") and not self.own_account(path.split("/")[2]):
             raise Refused("a password is set only for an account this edge created as temporary — not sent")
+        if method == "GET" and path.split("?")[0].endswith("/audits") and not self.own_account(path.split("/")[2]):
+            raise Refused("the audit record is read only for an account this edge created as temporary — not sent")
         return self.edge.api(method, path, body)
 
+    def _record_file(self, uid: str) -> str:
+        return os.path.join(self.state, "invited", uid + ".json")
+
+    def _record(self, uid: str) -> Optional[dict]:
+        try:
+            with open(self._record_file(uid), encoding="utf-8") as f:
+                rec = json.load(f)
+        except (OSError, ValueError):
+            return None
+        return rec if isinstance(rec, dict) and rec.get("user_id") == uid else None
+
     def own_account(self, uid: str) -> bool:
-        """An account this edge made through ``user-invite``: made in this run, or recorded in the state."""
-        return uid in self._made or os.path.exists(os.path.join(self.state, "invited", uid + ".json"))
+        """An account this edge made through ``user-invite`` and whose password is still temporary: recorded in the
+        state without a final status, or made in this run when the record could not be written. A password that was
+        changed, replaced or burned is no longer the edge's to set."""
+        if os.path.exists(self._record_file(uid)):
+            rec = self._record(uid)
+            return bool(rec) and not rec.get("status")
+        return uid in self._made
+
+    # what an operation on a person must never write: a password
+    def _clean(self, text) -> str:
+        s = str(text)
+        for pw in self.secrets:
+            if pw:
+                s = s.replace(pw, "[password]")
+        return s
+
+    def _cl(self, text) -> str:
+        """``_clean`` while an operation on a person is under way; every other text is left as it is."""
+        return self._clean(text) if self.secrets else text
+
+    def _clean_rec(self, v):
+        if isinstance(v, str):
+            return self._clean(v)
+        if isinstance(v, dict):
+            return {k: self._clean_rec(x) for k, x in v.items()}
+        if isinstance(v, list):
+            return [self._clean_rec(x) for x in v]
+        return v
+
+    def _log(self, m: str) -> None:
+        self.edge.log(self._cl(m))
+
+    def _begin(self) -> None:
+        self.secrets = set()
 
     @staticmethod
     def api_error(e: urllib.error.HTTPError) -> str:
@@ -416,7 +472,9 @@ class Admin:
         return parse_origins(self.env.get("EDGE_ADMIN_ORIGINS", ""), self.edge.owner_login)
 
     def journal(self, **rec) -> bool:
-        rec = {"at": int(time.time() * 1000), **rec}
+        rec = {"at": int(self.clock() * 1000), **rec}
+        if self.secrets:
+            rec = self._clean_rec(rec)
         try:
             os.makedirs(self.state, exist_ok=True)
             with open(os.path.join(self.state, "journal.jsonl"), "a", encoding="utf-8") as f:
@@ -431,7 +489,7 @@ class Admin:
     def log_post(self, text: str) -> None:
         self.action = None
         try:
-            self.api("POST", "/posts", {"channel_id": self.log_channel(), "message": text})
+            self.api("POST", "/posts", {"channel_id": self.log_channel(), "message": self._cl(text)})
         except Exception as e:
             self.edge.log(f"admin: the log channel post failed ({type(e).__name__})")
 
@@ -803,18 +861,22 @@ class Admin:
         t, d = plan["target"], plan["data"]
         self.created = self.fresh_password = None
         pw = make_password(d["rule"])
+        self.secrets.add(pw)
         u = self.api("POST", "/users", {"username": t["login"], "email": t["email"], "password": pw,
                                         "disable_welcome_email": True})
         uid = u["id"]
         self._made.add(uid)
         self.created = {"user_id": uid, "login": t["login"]}
         try:
-            self._record_temporary(uid, t["login"])
+            self._record_temporary(uid, t["login"], u.get("create_at"), d["rule"])
             self.api("POST", f"/teams/{d['team']}/members", {"team_id": d["team"], "user_id": uid})
         except Exception as e:
             why = self.api_error(e) if isinstance(e, urllib.error.HTTPError) else type(e).__name__
             try:
-                self.api("PUT", f"/users/{uid}/password", {"new_password": make_password(d["rule"])})
+                new = make_password(d["rule"])
+                self.secrets.add(new)
+                self.api("PUT", f"/users/{uid}/password", {"new_password": new})
+                self._mark(uid, "replaced")
                 gone = "its password is replaced and nobody has it"
             except Exception:
                 gone = "its password could NOT be replaced — set one at once"
@@ -826,20 +888,37 @@ class Admin:
             try:
                 self.api("POST", f"/channels/{cid}/members", {"user_id": uid})
             except urllib.error.HTTPError as e:
-                self.first_error = self.first_error or self.api_error(e)
-                self.edge.log(f"admin: user-invite: channel {cid}: {self.api_error(e)}")
+                why = self._cl(self.api_error(e))
+                self.first_error = self.first_error or why
+                self._log(f"admin: user-invite: channel {cid}: {why}")
             if not self.gone("GET", f"/channels/{cid}/members/{uid}"):
                 joined += 1
         made = (self.api("GET", f"/users/{uid}") or {}).get("username") == t["login"]
         return (1 if made else 0) + joined, 1 + len(d["channels"])
 
-    def _record_temporary(self, uid: str, login: str) -> None:
-        """The account this edge made and whose password is temporary: the login, the id, the time — never the
-        password. It is what lets the edge set a password for it later (and nobody else's)."""
+    def _record_temporary(self, uid: str, login: str, created_at, rule: dict) -> None:
+        """The account this edge made and whose password is temporary: the login, the id, the times
+        — never the password. It is what lets the edge watch the account and set a password for it (and for nobody
+        else's)."""
         os.makedirs(os.path.join(self.state, "invited"), exist_ok=True)
-        fd = os.open(os.path.join(self.state, "invited", uid + ".json"), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        fd = os.open(self._record_file(uid), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump({"user_id": uid, "login": login, "at": int(time.time()), "request": getattr(self, "request", None)}, f)
+            json.dump({"user_id": uid, "login": login, "at": self.clock(),
+                       "created_at": created_at if type(created_at) is int else int(self.clock() * 1000),
+                       "request": getattr(self, "request", None), "rule": rule}, f)
+
+    def _mark(self, uid: str, status: str) -> None:
+        """The record's final status (``changed``, ``burned``, ``replaced``, ``gone``): the edge sets no more passwords
+        for the account and the sweep skips it. A record that cannot be written is the next sweep's again."""
+        rec = self._record(uid)
+        if not rec:
+            return
+        rec["status"], rec["status_at"] = status, self.clock()
+        tmp = self._record_file(uid) + ".tmp"
+        fd = os.open(tmp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(rec, f)
+        os.replace(tmp, self._record_file(uid))
 
     def _owned_prefix(self, owner_login: str, old: str) -> Optional[str]:
         """The prefix ``<p>`` of an old bot name ``<p>-…``: the owner's login or a token the owner holds; the longest."""
@@ -1366,6 +1445,189 @@ class Admin:
                          result="refused", why=str(e))
             return f"admin: refused — {e}"
 
+    # ── user-invite: the limits, the claim, the status, the watch ─────────────────────────────────────────────────
+    def _env_float(self, name: str, default: float) -> float:
+        try:
+            v = float(self.env.get(name, "") or default)
+        except ValueError:
+            return default
+        return v if v == v else default
+
+    def _hold_window(self) -> float:
+        return self._env_float("EDGE_INVITE_HOLD_S", TTL_S)
+
+    def _hold_write(self, pid: str, user: str, login: str, password: str) -> bool:
+        """The password for one claim by the one who pressed: 0600, in the edge's state, never the journal."""
+        try:
+            d = os.path.join(self.state, INVITE_HELD)
+            os.makedirs(d, exist_ok=True)
+            fd = os.open(os.path.join(d, pid + ".json"), os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump({"login": login, "by": user, "at": self.clock(), "password": password}, f)
+            return True
+        except OSError as e:
+            self._log(f"admin: user-invite: the password could not be held ({type(e).__name__})")
+            return False
+
+    def _hold_peek(self, f: str) -> Optional[dict]:
+        try:
+            with open(f, encoding="utf-8") as fh:
+                held = json.load(fh)
+        except (OSError, ValueError):
+            return None
+        return held if isinstance(held, dict) else None
+
+    def purge_holds(self) -> int:
+        """Holds past the window are removed, claimed or not."""
+        d, n, now, window = os.path.join(self.state, INVITE_HELD), 0, self.clock(), self._hold_window()
+        try:
+            names = os.listdir(d)
+        except OSError:
+            return 0
+        for name in names:
+            f = os.path.join(d, name)
+            held = self._hold_peek(f) if name.endswith(".json") else None
+            if held is not None and now - float(held.get("at") or 0) <= window:
+                continue
+            try:
+                os.remove(f)
+                n += 1
+            except OSError:
+                pass
+        return n
+
+    def invite_claim(self, uid: str, pid: str) -> str:
+        """``/user invite claim <request post id>``: the held one-time password to the confirmer who pressed, once,
+        within ``EDGE_INVITE_HOLD_S``. The answer reaches only the caller; refusals name the request, never the value."""
+        self._begin()
+        self.action = None
+        try:
+            if not isinstance(pid, str) or not ID.fullmatch(pid):
+                raise Refused("the request post id is needed — `/user invite claim <request post id>`")
+            f = os.path.join(self.state, INVITE_HELD, pid + ".json")
+            held = self._hold_peek(f)
+            if held is None:
+                raise Refused(NOTHING_HELD)
+            if held.get("by") != uid:
+                raise Refused(NOTHING_HELD, detail="the caller is not the confirmer who pressed")
+            move = f + ".claimed"
+            try:                                    # the move is the single use: a second claim finds no file
+                os.replace(f, move)
+            except OSError:
+                raise Refused(NOTHING_HELD)
+            try:
+                with open(move, encoding="utf-8") as fh:
+                    held = json.load(fh)
+            except (OSError, ValueError):
+                held = None
+            try:
+                os.remove(move)
+            except OSError:
+                pass
+            if not isinstance(held, dict) or not isinstance(held.get("password"), str):
+                raise Refused("the hold was unreadable — an operator gives the person a new start")
+            if self.clock() - float(held.get("at") or 0) > self._hold_window():
+                raise Refused("expired — the one-time password is gone; an operator gives the person a new start")
+            self.journal(action="user-invite", target=pid, step="claim", confirmed_by=uid, result="claimed",
+                         login=held.get("login"))
+            return self._delivery(held.get("login"), held["password"], pid, claim=True)
+        except Refused as e:
+            self.journal(action="user-invite", target=pid if isinstance(pid, str) else None, step="claim", requester=uid,
+                         result="refused", why=e.detail or str(e))
+            return f"admin: refused — {e}"
+
+    def _delivery(self, login, password: str, pid: str, claim: bool = False) -> str:
+        mins = max(1, int(self._hold_window() // 60))
+        return (f"The one-time password of @{login}, shown once, to you only:\n```\n{password}\n```\n"
+                "Tell it to the person outside the chat (in person, by phone) and ask them to change it at the first "
+                "sign-in — the server cannot force it; a password nobody changed within "
+                f"{self._env_float('EDGE_INVITE_TTL_H', 24):g} h is replaced." +
+                ("" if claim else f"\nMissed it? `/user invite claim {pid}` — once, within {mins} min."))
+
+    def _changed(self, uid: str, rec: dict) -> bool:
+        """Did the person change the password? The person's own ``/api/v4/users/{id}/password`` line with ``completed``
+        after the account was made: the server hides ``last_password_update`` from an admin, and the edge's own
+        replacement leaves no line in the person's record (probed on Mattermost 12.1.0)."""
+        since = rec.get("created_at") if type(rec.get("created_at")) is int else int(float(rec.get("at") or 0) * 1000) - 5000
+        want = f"/api/v4/users/{uid}/password"
+        for page in range(20):
+            lines = self.api("GET", f"/users/{uid}/audits?page={page}&per_page=200") or []
+            if any(isinstance(x, dict) and x.get("action") == want and x.get("extra_info") == "completed"
+                   and (x.get("create_at") or 0) > since for x in lines):
+                return True
+            if len(lines) < 200:
+                return False
+        return False
+
+    def sweep_once(self) -> Dict[str, int]:
+        """One pass over the accounts this edge made: a changed password is recorded, one nobody changed within
+        ``EDGE_INVITE_TTL_H`` is replaced by a random one nobody sees. A server error leaves an account for the next
+        pass — an account whose state is unknown is never burned; nothing here raises."""
+        out = {"changed": 0, "burned": 0, "errors": 0, "held_removed": 0}
+        self._begin()
+        try:
+            out["held_removed"] = self.purge_holds()
+        except Exception as e:
+            self._log(f"admin: user-invite sweep: holds: {type(e).__name__}")
+        try:
+            names = sorted(os.listdir(os.path.join(self.state, "invited")))
+        except OSError:
+            return out
+        ttl = self._env_float("EDGE_INVITE_TTL_H", 24) * 3600
+        for name in names:
+            if not re.fullmatch(r"[a-z0-9]{26}\.json", name):
+                continue
+            uid = name[:-5]
+            try:
+                rec = self._record(uid)
+                if not rec or rec.get("status"):
+                    continue
+                self._begin()
+                self.action = "user-invite"
+                who = {"login": rec.get("login"), "user_id": uid}
+                try:
+                    changed = self._changed(uid, rec)
+                except urllib.error.HTTPError as e:
+                    if e.code != 404:
+                        raise
+                    self._mark(uid, "gone")
+                    self._log(f"admin: user-invite sweep: @{rec.get('login')} is gone from the server — no longer watched")
+                    continue
+                if changed:
+                    self._mark(uid, "changed")
+                    self.journal(action="user-invite", target=rec.get("request"), result="changed", **who)
+                    out["changed"] += 1
+                elif self.clock() - float(rec.get("at") or 0) >= ttl:
+                    self._burn(uid, rec, who, ttl)
+                    out["burned"] += 1
+            except Exception as e:
+                out["errors"] += 1
+                self._log(f"admin: user-invite sweep: {uid}: {type(e).__name__}")
+            finally:
+                self.action = None
+        return out
+
+    def _burn(self, uid: str, rec: dict, who: dict, ttl: float) -> None:
+        try:
+            rule = (self.api("GET", "/config") or {}).get("PasswordSettings")
+        except Exception:
+            rule = None
+        if not isinstance(rule, dict) or type(rule.get("MinimumLength")) is not int:
+            rule = rec.get("rule") if isinstance(rec.get("rule"), dict) else {"MinimumLength": 64}
+        pw = make_password(rule)
+        self.secrets.add(pw)
+        self.api("PUT", f"/users/{uid}/password", {"new_password": pw})
+        self._mark(uid, "burned")
+        self.journal(action="user-invite", target=rec.get("request"), result="burned", **who)
+        if rec.get("request"):
+            try:
+                os.remove(os.path.join(self.state, INVITE_HELD, f"{rec['request']}.json"))
+            except OSError:
+                pass
+        self.log_post(f"admin: user-invite — the one-time password of @{rec.get('login')} was not changed in "
+                      f"{ttl / 3600:g} h and is burned — replaced by one nobody has; the account stays, an operator gives the "
+                      f"person a new start (request `{rec.get('request')}`)")
+
     def execute_rollback(self, plan):
         of, d = plan["of"], plan["data"]
         self.action = "rollback:" + of
@@ -1494,6 +1756,7 @@ class Admin:
         and every later check (origins, plan, fingerprint, confirmers, window) is the same as for a relayed request.
         → (request post id, the dry run's answer text)."""
         self.secret()
+        self._begin()
         try:
             action, target = validate(req, self.origins())
         except Refused as e:
@@ -1513,7 +1776,7 @@ class Admin:
         except Refused as e:
             self.journal(action=req.get("action"), target=pid, origin=req.get("origin"), result="refused",
                          why=e.detail or str(e))
-            return pid, f"admin: refused — {e}"
+            return pid, f"admin: refused — {self._cl(str(e))}"
 
     def _ask(self, post: dict, rollback: bool, caller_name: str) -> str:
         """The dry run and the confirmation post for a request post that already lies in the log channel."""
@@ -1657,6 +1920,7 @@ class Admin:
 
     def press(self, body: dict) -> dict:
         ctx = body.get("context") or {}
+        self._begin()
         try:
             if ctx.get("kind") != "admin" or not hmac.compare_digest(str(ctx.get("sig") or "").encode(),
                                                                      self.sig(ctx).encode()):
@@ -1722,8 +1986,8 @@ class Admin:
                     plan["target"], plan["name"] = target, target.get("name")
                     done, total = self.execute(action, plan, undo)
             except Exception as e:        # a failure midway — the result, the journal and the rollback data still
-                err = f"{type(e).__name__}: {e}"[:200]
-                self.edge.log(f"admin: {action}: failure midway: {err}")
+                err = self._cl(f"{type(e).__name__}: {e}")[:200]
+                self._log(f"admin: {action}: failure midway: {err}")
             finally:
                 if undo:
                     try:
@@ -1731,7 +1995,7 @@ class Admin:
                     except OSError as e:
                         self.edge.log(f"admin: rollback data not written ({type(e).__name__})")
             made = self.created if action == "user-invite" else None
-            self.fresh_password = None       # STUB (group 2): the password is generated, never kept or shown by group 1
+            handed, self.fresh_password = self.fresh_password, None      # the one place it goes on from: below
             result = "error" if err else ("done" if done == total else "partial")
             line = (f"❌ failure midway ({err}) — see the copy" if err else
                     f"✅ done {done} of {total}" if result == "done" else
@@ -1771,6 +2035,19 @@ class Admin:
                 self.held = None
             elif self.held_note:            # hold() itself failed to issue: the bot stands, the person's way is open
                 line += f" · {self.held_note}"
+            delivery = None
+            if handed and made:
+                # held BEFORE the result is visible: a done request must always be claimable; the value is in the hold
+                # and in the answer below, nowhere else
+                kept = self._hold_write(ctx["post"], user, made["login"], handed)
+                if kept:
+                    self.journal(action="user-invite", target=ctx["post"], origin=req.get("origin"), result="held",
+                                 login=made["login"])
+                delivery = self._delivery(made["login"], handed, ctx["post"]) + (
+                    "" if kept else "\nThe password could not be held: this is the only copy.")
+                line += (f" · the one-time password went to @{by} only"
+                         + (f" — missed it: `/user invite claim {ctx['post']}`" if kept else ""))
+            line = self._cl(line)
             msg = (own.get("message") or "") + f"\n\n{line} · pressed by @{by} · copy {bk}"
             props = {"attachments": [], CONFIRM: (own.get("props") or {}).get(CONFIRM),
                      RESULT: {"action": action, "request": req, "result": result, "done": done, "total": total,
@@ -1788,11 +2065,15 @@ class Admin:
                 self.announce_owner(plan, target)
             if action == "bot-prefix-claim" and (req or {}).get("via") == "command" and result == "done":
                 self.announce_claim(plan, target)
-            return {"update": {"message": msg, "props": props}}
+            answer = {"update": {"message": msg, "props": props}}
+            if delivery:
+                answer["ephemeral_text"] = delivery          # the chat shows it to the presser only and stores no post
+            self.secrets = set()
+            return answer
         except Refused as e:
             self.journal(action=None, target=ctx.get("post"), requester=body.get("user_id"), result="refused",
                          why=e.detail or str(e))
-            return {"ephemeral_text": f"admin: refused — {e}"}
+            return {"ephemeral_text": self._cl(f"admin: refused — {e}")}
 
 
 # where the confirmation buttons call the edge; a server moving from an earlier version keeps its old path
@@ -1832,6 +2113,33 @@ def admin(edge) -> Admin:
 def handler(call) -> str:
     """The slash command (an edge command): the core already resolved the caller; the executor checks the rest."""
     return admin(call.edge).command(call.form, call.args)
+
+
+def sweep(edge, clock=None) -> Dict[str, int]:
+    """One pass of the temporary-password watch with an Admin of its own (the sweep thread shares no per-request state
+    with the press); ``clock`` is injected by tests."""
+    a = Admin(edge)
+    if clock:
+        a.clock = clock
+    return a.sweep_once()
+
+
+def sweep_loop(edge, sleep=time.sleep, rounds: Optional[int] = None) -> None:
+    """The worker of the edge: a pass every ``EDGE_INVITE_SWEEP_S`` (600; 0 — off). A pass that fails is a log line."""
+    try:
+        every = float(edge.env.get("EDGE_INVITE_SWEEP_S", "") or 600)
+    except ValueError:
+        every = 600.0
+    if every <= 0:
+        return
+    n = 0
+    while rounds is None or n < rounds:
+        n += 1
+        try:
+            sweep(edge)
+        except Exception as e:
+            edge.log(f"admin: user-invite sweep: {type(e).__name__}")
+        sleep(every)
 
 
 def startup_check(edge):

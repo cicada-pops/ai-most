@@ -8,6 +8,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import string
 import time
 import unittest
 from unittest import mock
@@ -1608,7 +1609,8 @@ class UserInvite(World):
         self.carol = c.user("carol")
         self.dave = c.user("dave")
         self.c.members[self.pub] |= {self.carol}
-        self.make_edge(EDGE_ADMIN_CONFIRMERS=f"{self.ann},{self.carol}", EDGE_ADMIN_ORIGINS="user-invite=carol|dave|ann")
+        self.env.update(EDGE_ADMIN_CONFIRMERS=f"{self.ann},{self.carol}", EDGE_ADMIN_ORIGINS="user-invite=carol|dave|ann")
+        self.make_edge()
 
     def target(self, **kw):
         t = {"team": "t", "login": "newbie", "email": "Newbie@Example.Test", "role": "member", "channels": ["town"]}
@@ -1700,12 +1702,12 @@ class UserInvite(World):
         self.assertIn(u["id"], self.c.team_members[self.team])
         self.assertIn(u["id"], self.c.members[self.pub])
         j = self.journal()
-        self.assertEqual([x["result"] for x in j], ["ordered", "asked", "started", "done"])
+        self.assertEqual([x["result"] for x in j], ["ordered", "asked", "started", "held", "done"])
         self.assertEqual((j[0]["origin"], j[2]["confirmed_by"]), ("carol", "ann"))
-        done = j[3]
+        done = j[4]
         self.assertEqual((done["login"], done["role"], done["channels"], done["user_id"]),
                          ("newbie", "member", ["town"], u["id"]))
-        # group 1 stops before delivery: the password exists, signs in, and is in no post, journal line or log
+        # the password exists, signs in, goes to the presser only, and is in no post, journal line or log
         pw = self.created_password()
         self.assertTrue(self.c.sign_in("newbie", pw))
         every = json.dumps(list(self.c.posts.values())) + json.dumps(j) + "\n".join(self.lines)
@@ -1855,6 +1857,301 @@ class UserInvite(World):
         self.assertIn("user-invite", executor.ACTIONS)
         self.assertIn("user-invite", executor.ACTIONS_HELP)
         self.assertIn("user-invite", executor.parse_origins("", "ann"))
+
+    # ── group 2: the one-time password — delivery, claim, watch, burn ────────────────────────────────────────────────
+    def request_post(self):
+        return next(p["id"] for p in self.c.posts.values()
+                    if (p["props"] or {}).get(P("admin")) and p["user_id"] == self.c.me)
+
+    def state_files(self):
+        root = self.tmp / "state"
+        return [f for f in root.rglob("*") if f.is_file()] if root.exists() else []
+
+    def hold_file(self, pid=None):
+        return self.tmp / "state" / "invite-held" / f"{pid or self.request_post()}.json"
+
+    def invited(self, uid):
+        return json.loads((self.tmp / "state" / "invited" / f"{uid}.json").read_text())
+
+    def everywhere(self, secret_text):
+        """Every place a value must not reach: posts, journal, log, copies, records (the hold is the one place that has it)."""
+        out = [json.dumps(list(self.c.posts.values())), "\n".join(self.lines)]
+        out += [f.read_text() for f in self.state_files() if "invite-held" not in f.parts]
+        return [i for i, t in enumerate(out) if secret_text in t]
+
+    def sweep(self, at=None, edge=None):
+        return executor.sweep(edge or self.e, clock=(lambda: at) if at is not None else None)
+
+    def pressed(self, who="carol"):
+        """An invitation asked by ``who`` and approved by ann → (the press answer, the password, the user id)."""
+        self.invite(who)
+        r = self.press(user=self.ann)
+        return r, self.created_password(), self.made()["id"]
+
+    # ── group 2: the one-time password ────────────────────────────────────────────────────────────────────────────
+    def test_the_password_generator(self):
+        base = {"MinimumLength": 8, "Lowercase": False, "Uppercase": False, "Number": False, "Symbol": False}
+        pw = executor.make_password(base)
+        self.assertEqual(len(pw), 24)
+        for rule, n in ((base, 24), (dict(base, MinimumLength=40), 40), (dict(base, MinimumLength=72), 72),
+                        (dict(base, MinimumLength=500), 72), (dict(base, Lowercase=True, Uppercase=True, Number=True,
+                                                                  Symbol=True, MinimumLength=20), 24)):
+            for _ in range(20):
+                pw = executor.make_password(rule)
+                self.assertEqual(len(pw), n)
+                self.assertTrue(set(pw) <= set(string.ascii_letters + string.digits + "-_"), "url-safe: it is typed by a person")
+                self.assertTrue(any(ch.islower() for ch in pw) and any(ch.isupper() for ch in pw)
+                                and any(ch.isdigit() for ch in pw) and any(ch in "-_" for ch in pw), "every class is in it")
+        self.assertEqual(len({executor.make_password(base) for _ in range(50)}), 50, "random")
+
+    def test_password_goes_to_the_approver_once(self):
+        r, pw, uid = self.pressed()
+        pid = self.request_post()
+        # the press answer carries it as an ephemeral text, to the presser only; the post update does not
+        self.assertIn(pw, r["ephemeral_text"])
+        self.assertNotIn(pw, json.dumps(r["update"]))
+        for frag in ("@newbie", "outside the chat", "change it at the first sign-in", f"/user invite claim {pid}"):
+            self.assertIn(frag, r["ephemeral_text"])
+        # held in the edge's state for one claim, 0600
+        held = self.hold_file(pid)
+        self.assertTrue(held.exists())
+        self.assertEqual(oct(held.stat().st_mode)[-3:], "600")
+        out = self.adm.invite_claim(self.ann, pid)
+        self.assertIn(pw, out, "the first claim answers once")
+        self.assertFalse(held.exists(), "nothing is left after the claim")
+        self.assertEqual([f for f in self.state_files() if "held" in str(f)], [])
+        again = self.adm.invite_claim(self.ann, pid)
+        self.assertNotIn(pw, again)
+        self.assertIn("nothing is held", again, "the second claim is refused")
+        res = [j["result"] for j in self.journal() if j.get("target") == pid]
+        self.assertIn("claimed", res)
+        self.assertEqual(res[-1], "refused")
+        self.assertTrue(self.c.sign_in("newbie", pw), "the password is the account's own")
+
+    def test_the_claim_is_a_single_use_move(self):
+        _, pw, _ = self.pressed()
+        pid = self.request_post()
+        with mock.patch("os.replace", side_effect=OSError("busy")):
+            out = self.adm.invite_claim(self.ann, pid)
+        self.assertNotIn(pw, out, "nothing is read before the move succeeds")
+        self.assertIn("nothing is held", out)
+        self.assertTrue(self.hold_file(pid).exists(), "the hold is intact for the next try")
+        self.assertIn(pw, self.adm.invite_claim(self.ann, pid))
+
+    def test_password_is_in_no_post_journal_or_log(self):
+        r, pw, uid = self.pressed()
+        pid = self.request_post()
+        shown = [self.adm.invite_claim(self.carol, pid), self.adm.invite_claim(self.bob, pid),
+                 json.dumps(r["update"]), self.invite("carol")]
+        self.adm.invite_claim(self.ann, pid)
+        shown.append(self.adm.invite_claim(self.ann, pid))
+        self.sweep(time.time() + 25 * 3600)                    # the burn: the replacing value is nobody's either
+        newest = self.c.passwords[uid]
+        for text in (pw, newest):
+            self.assertEqual(self.everywhere(text), [], "a post, the log, the journal or a copy holds it")
+            self.assertFalse(any(text in x for x in shown), "an answer holds it")
+        # a server error that echoes what it was sent (a team step, a channel): the text carried is clean too
+        self.make_edge()
+        self.invite(login="second", email="second@example.test")
+        self.c.fail_with = [(rf"POST /teams/{self.team}/members", 400, "api.x", "cannot add: no way")]
+        r2 = self.press(user=self.ann)
+        pw2 = next(b["password"] for m, p, b in self.c.writes if (m, p) == ("POST", "/users") and b["username"] == "second")
+        self.assertEqual(self.everywhere(pw2), [])
+        self.assertNotIn(pw2, json.dumps(r2))
+
+    def test_a_server_error_that_echoes_the_password_is_scrubbed(self):
+        self.invite()
+        a = next(k for k, v in self.c.channels.items() if v["name"] == "town")
+        pw_holder = {}
+        real = self.c.__class__.__call__
+
+        def spy(c, method, path, body=None):
+            if (method, path) == ("POST", "/users"):
+                pw_holder["pw"] = body["password"]
+            if (method, path) == ("POST", f"/channels/{a}/members") and "pw" in pw_holder:
+                c.fail_with = [(rf"POST /channels/{a}/members", 400, "api.echo", f"bad request {pw_holder['pw']} here")]
+            return real(c, method, path, body)
+        with mock.patch.object(self.c.__class__, "__call__", spy):
+            r = self.press(user=self.ann)
+        pw = pw_holder["pw"]
+        self.assertIn("partial", r["update"]["message"])
+        self.assertEqual(self.everywhere(pw), [], "the server's echo of the value is not carried")
+        self.assertNotIn(pw, json.dumps(r["update"]))
+
+    def test_claim_is_for_the_approver_only(self):
+        _, pw, _ = self.pressed("carol")
+        pid = self.request_post()
+        for who, why in ((self.carol, "the asker"), (self.bob, "a stranger"), (self.dave, "another person")):
+            out = self.adm.invite_claim(who, pid)
+            self.assertNotIn(pw, out, why)
+            self.assertIn("refused", out, why)
+        self.assertTrue(self.hold_file(pid).exists(), "the hold is unchanged by a stranger")
+        refusals = [j for j in self.journal() if j.get("result") == "refused" and j.get("target") == pid]
+        self.assertEqual(len(refusals), 3, "a journal line each, naming the request")
+        self.assertNotIn(pw, json.dumps(refusals))
+        self.assertIn("nothing is held", self.adm.invite_claim(self.ann, "x" * 26), "an unknown request")
+        self.assertIn("request post id is needed", self.adm.invite_claim(self.ann, "no"))
+        self.assertIn(pw, self.adm.invite_claim(self.ann, pid), "the approver still gets it")
+
+    def test_a_late_claim_is_refused_and_the_hold_goes(self):
+        self.env["EDGE_INVITE_HOLD_S"] = "60"
+        self.make_edge()
+        _, pw, _ = self.pressed()
+        pid = self.request_post()
+        self.adm.clock = lambda: time.time() + 61
+        out = self.adm.invite_claim(self.ann, pid)
+        self.assertNotIn(pw, out)
+        self.assertIn("expired", out)
+        self.assertFalse(self.hold_file(pid).exists())
+        self.assertEqual(self.journal()[-1]["result"], "refused")
+        self.assertEqual(self.journal()[-1]["target"], pid)
+
+    def test_a_hold_nobody_claims_is_removed_after_the_window(self):
+        _, pw, _ = self.pressed()
+        pid = self.request_post()
+        self.sweep(time.time() + 100)
+        self.assertTrue(self.hold_file(pid).exists(), "inside the window it stays")
+        self.sweep(time.time() + 901)
+        self.assertFalse(self.hold_file(pid).exists(), "a hold is not left after the window")
+        self.assertNotIn(pw, self.adm.invite_claim(self.ann, pid))
+
+    def test_unchanged_password_is_burned(self):
+        _, pw, uid = self.pressed()
+        t0 = time.time()
+        out = self.sweep(t0 + 3600)
+        self.assertEqual((out["burned"], out["changed"]), (0, 0))
+        self.assertTrue(self.c.sign_in("newbie", pw), "inside the term it still works")
+        out = self.sweep(t0 + 24 * 3600 + 5)
+        self.assertEqual(out["burned"], 1)
+        self.assertIsNone(self.c.sign_in("newbie", pw), "the old password stops working")
+        self.assertIsNotNone(self.made(), "the account stays")
+        j = self.journal()[-1]
+        self.assertEqual((j["result"], j["login"], j["user_id"], j["target"]), ("burned", "newbie", uid, self.request_post()))
+        line = [p["message"] for p in self.c.posts.values() if p["channel_id"] == self.log and "burned" in p["message"]]
+        self.assertEqual(len(line), 1, "one line in the log channel")
+        self.assertIn("@newbie", line[0])
+        self.assertEqual(self.invited(uid)["status"], "burned")
+        puts = [w for w in self.c.writes if w[0] == "PUT" and w[1].endswith("/password")]
+        self.sweep(t0 + 48 * 3600)
+        self.assertEqual([w for w in self.c.writes if w[0] == "PUT" and w[1].endswith("/password")], puts, "once")
+        self.assertEqual([j["result"] for j in self.journal()].count("burned"), 1)
+        self.assertNotEqual(self.c.passwords[uid], pw)
+
+    def test_the_term_is_a_setting(self):
+        self.env["EDGE_INVITE_TTL_H"] = "1"
+        self.make_edge()
+        _, pw, _ = self.pressed()
+        self.assertEqual(self.sweep(time.time() + 1800)["burned"], 0)
+        self.assertEqual(self.sweep(time.time() + 3700)["burned"], 1)
+
+    def test_changed_password_is_recorded(self):
+        _, pw, uid = self.pressed()
+        tok = self.c.sign_in("newbie", pw)
+        self.c.change_password(tok, pw, "my-own-new-pass-1")
+        t0 = time.time()
+        out = self.sweep(t0 + 60)
+        self.assertEqual((out["changed"], out["burned"]), (1, 0))
+        j = self.journal()[-1]
+        self.assertEqual((j["result"], j["login"], j["user_id"]), ("changed", "newbie", uid))
+        self.assertEqual(self.invited(uid)["status"], "changed")
+        self.sweep(t0 + 48 * 3600)                              # past the term: a changed password is never burned
+        self.assertTrue(self.c.sign_in("newbie", "my-own-new-pass-1"), "the person's own password stands")
+        self.assertEqual([w for w in self.c.writes if w[0] == "PUT" and w[1].endswith("/password")], [])
+        self.assertEqual([j["result"] for j in self.journal()].count("changed"), 1)
+
+    def test_a_failed_attempt_is_not_a_change(self):
+        _, pw, uid = self.pressed()
+        self.c.audits[uid] = [{"action": f"/api/v4/users/{uid}/password", "extra_info": "attempted", "user_id": uid,
+                               "create_at": int(time.time() * 1000)}]
+        out = self.sweep(time.time() + 25 * 3600)
+        self.assertEqual((out["changed"], out["burned"]), (0, 1), "an attempt alone leaves the password temporary")
+
+    def test_a_change_before_the_account_is_not_a_change(self):
+        _, pw, uid = self.pressed()
+        self.c.audits[uid] = [{"action": f"/api/v4/users/{uid}/password", "extra_info": "completed", "user_id": uid,
+                               "create_at": self.c.users[uid]["create_at"] - 1}]
+        self.assertEqual(self.sweep(time.time() + 25 * 3600)["burned"], 1)
+
+    def test_a_server_error_never_burns_and_never_crashes(self):
+        _, pw, uid = self.pressed()
+        late = time.time() + 25 * 3600
+        self.c.fail_once = [rf"GET /users/{uid}/audits"]
+        out = self.sweep(late)                                       # the read fails: nothing is known, nothing is burned
+        self.assertEqual((out["burned"], out["changed"], out["errors"]), (0, 0, 1))
+        self.assertTrue(self.c.sign_in("newbie", pw))
+        self.assertTrue(any("sweep" in x and "HTTPError" in x for x in self.lines), self.lines)
+        self.c.fail_once = [rf"PUT /users/{uid}/password"]
+        out = self.sweep(late)                                       # the replacement fails: tried again next time
+        self.assertEqual((out["burned"], out["errors"]), (0, 1))
+        self.assertTrue(self.c.sign_in("newbie", pw))
+        self.assertEqual(self.sweep(late)["burned"], 1)
+        self.assertIsNone(self.c.sign_in("newbie", pw))
+
+    def test_the_loop_survives_an_error(self):
+        calls = []
+
+        def sweep(edge, clock=None):
+            calls.append(1)
+            raise OSError("disk")
+        with mock.patch.object(executor, "sweep", sweep):
+            executor.sweep_loop(self.e, sleep=lambda s: None, rounds=3)
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(any("sweep" in x and "OSError" in x for x in self.lines))
+
+    def test_the_sweep_is_registered_as_a_worker(self):
+        import aimost_admin
+        reg = mock.MagicMock()
+        aimost_admin.register(reg)
+        reg.edge_worker.assert_called_once_with(executor.sweep_loop)
+
+    def test_only_an_account_the_edge_made_is_burned(self):
+        old = self.c.user("oldtimer")
+        self.c.passwords[old] = "old-timer-pass-1"
+        _, pw, uid = self.pressed()
+        self.sweep(time.time() + 25 * 3600)
+        self.assertEqual(self.c.passwords[old], "old-timer-pass-1", "an account the edge did not make is not touched")
+        self.assertEqual([w[1] for w in self.c.writes if w[0] == "PUT" and w[1].endswith("/password")], [f"/users/{uid}/password"])
+        # a record that names an account whose file is not its own id is not followed
+        d = self.tmp / "state" / "invited"
+        (d / (old + ".json")).write_text(json.dumps({"user_id": uid, "login": "newbie", "at": 1}))
+        out = self.sweep(time.time() + 25 * 3600)
+        self.assertEqual((self.c.passwords[old], out["errors"], out["burned"]), ("old-timer-pass-1", 0, 0))
+
+    def test_a_failed_team_step_is_not_burned_again(self):
+        self.invite()
+        self.c.fail_once = [rf"POST /teams/{self.team}/members"]
+        self.press(user=self.ann)
+        uid = self.made()["id"]
+        puts = [w for w in self.c.writes if w[1].endswith("/password")]
+        self.assertEqual(len(puts), 1)
+        self.assertEqual(self.sweep(time.time() + 25 * 3600)["burned"], 0, "already replaced, nobody has it")
+        self.assertEqual([w for w in self.c.writes if w[1].endswith("/password")], puts)
+        self.assertFalse(self.hold_file().exists(), "nothing is handed out")
+        self.assertEqual(self.invited(uid)["status"], "replaced")
+
+    def test_audit_reads_are_for_recorded_accounts_only(self):
+        old = self.c.user("oldtimer")
+        i = "a" * 26
+        self.assertTrue(executor.path_ok("GET", f"/users/{i}/audits?page=0&per_page=200", "user-invite"))
+        for act in (None, "bot-create", "posts-delete", "channel-member-add"):
+            self.assertFalse(executor.path_ok("GET", f"/users/{i}/audits", act), act)
+        self.assertFalse(executor.path_ok("GET", f"/users/{i}/audits?x=1", "user-invite"))
+        self.adm.action = "user-invite"
+        with self.assertRaises(executor.Refused):
+            self.adm.api("GET", f"/users/{old}/audits?page=0&per_page=200")
+        self.assertNotIn(("GET", f"/users/{old}/audits?page=0&per_page=200"), self.c.calls, "refused before sending")
+        _, pw, uid = self.pressed()
+        self.adm.action = "user-invite"
+        self.adm.api("GET", f"/users/{uid}/audits?page=0&per_page=200")
+        for m in ("POST", "PUT", "DELETE"):
+            self.assertFalse(executor.path_ok(m, f"/users/{i}/audits", "user-invite"), m)
+
+    def test_a_settled_account_takes_no_more_passwords(self):
+        _, pw, uid = self.pressed()
+        self.sweep(time.time() + 25 * 3600)
+        self.adm.action = "user-invite"
+        with self.assertRaises(executor.Refused):
+            self.adm.api("PUT", f"/users/{uid}/password", {"new_password": "z" * 20})
 
 
 class FakeChatFacts(unittest.TestCase):

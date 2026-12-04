@@ -21,7 +21,7 @@ import urllib.request
 from helpers import IsolatedTest
 from itenv import IT, requires_mattermost
 
-from aimost import cli_bot, connections, mattermost
+from aimost import cli_bot, connections, edge as edgemod, mattermost
 from aimost_admin import executor, request
 
 
@@ -854,6 +854,10 @@ class UserInvite(IsolatedTest):
         changes = [a["extra_info"] for a in audits if a["action"] == f"/api/v4/users/{uid}/password"]
         self.note("the person's audit record, password lines", 200, changes)
         self.assertEqual(sorted(changes), ["attempted", "completed"], "an admin can see that the person changed it")
+        stamps = {a["extra_info"]: a["create_at"] for a in audits if a["action"] == f"/api/v4/users/{uid}/password"}
+        self.assertTrue(all(type(v) is int and v > u["create_at"] for v in stamps.values()), "dated, after the account's creation")
+        _, page = self.call(self.edge, "GET", f"/users/{uid}/audits?page=0&per_page=200")
+        self.assertGreaterEqual(len(page), 2, "the record is paged by page and per_page")
 
         # the edge replaces the password (the burn): all the person's sessions end, the old password is dead,
         # `PUT /users/{id}/password` needs no current password from an admin, and it leaves no line in the
@@ -881,3 +885,45 @@ class UserInvite(IsolatedTest):
         self.assertEqual((code, body["id"]), (400, "app.user.save.email_exists.app_error"))
         code, body, *_ = self.make(name=name)
         self.assertEqual((code, body["id"]), (400, "app.user.save.username_exists.app_error"))
+
+    def test_the_watch_on_a_real_server(self):
+        """The sweep over the real server: a person who changed the password is recorded as `changed` and never burned;
+        a person who did not is `burned` after the term (the clock is injected) and the old password stops signing in."""
+        lines = []
+        env = {"EDGE_MM_URL": IT["AIMOST_IT_URL"], "EDGE_BOT_TOKEN": self.edge, "EDGE_ADMIN_STATE": str(self.tmp / "state"),
+               "EDGE_ADMIN_LOG_CHANNEL": IT["AIMOST_IT_ADMIN_CHANNEL"], "EDGE_OWNER": "owner"}
+        e = edgemod.Edge(env=env, log=lines.append)
+        who = {}
+        for tag in ("changes", "idle"):
+            adm = executor.Admin(e)
+            name = f"w{tag[:2]}{self.sfx}"
+            target = {"team": IT["AIMOST_IT_TEAM"], "login": name, "email": f"{name}@example.test", "role": "member",
+                      "channels": ["agents"]}
+            plan = adm.plan("user-invite", target, "owner")
+            plan["target"], plan["name"] = target, None
+            adm.request = secrets.token_hex(13)
+            self.assertEqual(adm.execute("user-invite", plan, {}), (2, 2))
+            who[tag] = (adm.created["user_id"], name, adm.fresh_password)
+            self.made.append(adm.created["user_id"])
+            code, _, me = self.sign_in(name, adm.fresh_password)
+            self.assertEqual((code, me["id"]), (200, adm.created["user_id"]), "the delivered password signs in")
+        uid, name, pw = who["changes"]
+        _, tok, _ = self.sign_in(name, pw)
+        time.sleep(1.1)
+        code, _ = self.call(tok, "PUT", f"/users/{uid}/password", {"current_password": pw, "new_password": pw + "A"})
+        self.assertEqual(code, 200)
+        out = executor.sweep(e)
+        self.assertEqual((out["changed"], out["burned"], out["errors"]), (1, 0, 0), lines)
+        late = time.time() + 25 * 3600
+        out = executor.sweep(e, clock=lambda: late)
+        self.assertEqual((out["changed"], out["burned"], out["errors"]), (0, 1, 0), lines)
+        self.assertEqual(self.sign_in(name, pw + "A")[0], 200, "a changed password is the person's own and stands")
+        iuid, iname, ipw = who["idle"]
+        self.assertEqual(self.sign_in(iname, ipw)[0], 401, "an unchanged password stops working after the term")
+        self.assertEqual(self.call(self.edge, "GET", f"/users/{iuid}")[1]["username"], iname, "the account stays")
+        journal = [json.loads(x) for x in (self.tmp / "state" / "journal.jsonl").read_text().splitlines()]
+        self.assertEqual([(j["result"], j["login"]) for j in journal if j.get("result") in ("changed", "burned")],
+                         [("changed", name), ("burned", iname)])
+        every = json.dumps(journal) + "\n".join(lines)
+        for secret in (pw, ipw, f"{iname}@example.test", f"{name}@example.test"):
+            self.assertNotIn(secret, every)

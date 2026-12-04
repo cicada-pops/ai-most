@@ -28,3 +28,4 @@ def register(reg) -> None:
                         who=ROLES, handler=executor.handler))
     reg.edge_route(executor.BUTTON_PATH, executor.route)
     reg.startup(executor.startup_check)
+    reg.edge_worker(executor.sweep_loop)        # the watch of one-time passwords (user-invite)

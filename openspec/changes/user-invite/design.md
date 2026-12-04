@@ -44,10 +44,11 @@ Why not a post, a direct message or the log channel: any of them is stored by th
 ### D4. The password is temporary by construction: watched, then burned
 
 The server has no API to force a password change at the first sign-in (the operator's check of 04.12), so the person is asked in words: the card and the answer to the press tell the approver to say so, and the edge watches as the safety net.
-It keeps the created account in its state as having a temporary password, and a sweep (`EDGE_INVITE_SWEEP_S`, default 600) looks for the person's own change: when it is found the journal says `changed`.
-The probe of 04.12 (below) found that no admin token can read `last_password_update` of another person, so the sweep cannot read that field as first written; the signal the server does give an admin is the person's audit record (`GET /users/{id}/audits`), which holds the line `/api/v4/users/{id}/password` `completed` for a change by the person and none for the edge's own `PUT /users/{id}/password`.
-Which signal the sweep uses is decided before group 2 (see "Open after the probe").
-When `EDGE_INVITE_TTL_H` (24) passes without a change, the edge sets a random password nobody sees (`PUT /users/{id}/password`) and records `burned`; the account stays, the person asks an operator, and a password that lives forever in someone's notes does not exist.
+It keeps the created account in its state as having a temporary password, and a sweep (`EDGE_INVITE_SWEEP_S`, default 600) looks for the person's own change.
+The signal is the person's audit record, `GET /users/{id}/audits` read with the edge's own token: the person's own `/api/v4/users/{id}/password` line with `completed`, dated after the account's creation, means "changed" and the journal says `changed`; the edge's own `PUT /users/{id}/password` leaves no line there (the probe of 04.12, below).
+The server hides `last_password_update` of another person from every admin token, so that field cannot be the signal.
+When `EDGE_INVITE_TTL_H` (24) passes without such a line, the edge sets a random password nobody sees (`PUT /users/{id}/password`) and records `burned`; the account stays, the person asks an operator, and a password that lives forever in someone's notes does not exist.
+A server error while reading the record leaves the account for the next pass, because burning an account whose state is unknown could lock out a person who did change it.
 This is the edge's own housekeeping of a credential it issued, not a password reset feature: the path is open only for accounts this edge created and recorded (Q4 asks whether the burn is wanted).
 
 ### D5. The bot's rights: the closed path list is the only boundary
@@ -105,7 +106,7 @@ The password never reaches a line, and the held password file is not the journal
 
 - Unit: `tests/test_admin.py` against the fake chat server — the form, the plan, refusals, the press by the asker, the held password and its single use, the burn, the masking in journal and log and error text, the limits from the journal, the path list; `tests/test_commands.py` for the command; `tests/test_hooks.py` for the peer turn.
 - Mutation: each check is broken once and its test must fail, as for every module.
-- Over the disposable Mattermost (`tests/integration/`): the whole chain, and a probe file recording what a fake cannot say — that an admin-created account signs in with its password (the operator created two accounts on 04.12 and did not try the sign-in), how `last_password_update` moves, what `PUT /users/{id}/password` does to sessions, the answer for an existing address.
+- Over the disposable Mattermost (`tests/integration/`): the whole chain, and a probe file recording what a fake cannot say — that an admin-created account signs in with its password (the operator created two accounts on 04.12 and did not try the sign-in), how the password change shows to an admin, what `PUT /users/{id}/password` does to sessions, the answer for an existing address.
   The probe is `UserInvite.test_probe` in `tests/test_admin_it.py`, run on 04.12; its facts are below and `tests/fakechat.py` answers the same way (`FakeChatFacts` in `tests/test_admin.py` keeps the fake honest).
   The disposable server has SMTP off and `EnableUserCreation` off like the chat host, so the integration test sees the real constraint.
 
@@ -140,11 +141,10 @@ The stand was set to the chat host's settings in `tests/integration/compose.yaml
 - What the edge's replacement does.
   `PUT /users/{id}/password` by the admin takes no current password, ends all the person's sessions, kills the old password and leaves no line in the person's audit record (the line is the admin's own).
 
-### Open after the probe
+### The sweep's signal (decided 04.12, after the probe)
 
-- The sweep (D4, admin spec "The account gets a one-time password that only the approver sees") says it reads `last_password_update`, which the server hides from an admin.
-  The candidates are the person's audit record (a read-only call `GET /users/{id}/audits`, to be added to the path list for `user-invite`) or treating the temporary password as unchanged until a sign-in with it is refused (needs the password kept, which D3 forbids).
-  The spec's wording and path list need one line either way; group 2 waits for it.
+The audit record of the person (`GET /users/{id}/audits`) is the signal, read-only and only for an account the edge recorded; the path is added to the list for `user-invite` (admin spec "An invitation touches only its own paths").
+Each line has `action`, `extra_info`, `create_at` (ms) and the record is paged by `page` and `per_page`; a change by the person is the `completed` line, an attempt alone (`attempted`, as a refused current password leaves) is not a change.
 
 ## Closed questions (the chat host's read-only settings, 04.12)
 

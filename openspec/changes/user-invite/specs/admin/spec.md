@@ -29,7 +29,10 @@ The password SHALL be delivered once, in the answer to the press — an ephemera
 The password MUST NOT appear in any post, journal line, edge log, error text or answer to the asker; a second claim, a claim by anyone else and a late claim SHALL be refused with a journal line naming the request, never the value.
 The approver tells the person the password outside the chat and asks them to change it at the first sign-in, because the server has no way to force a change; the card and the answer to the press say both.
 The generated password SHALL be at least 12 characters and satisfy `PasswordSettings`, whose minimum length the chat host sets to 8 with no other rule.
-After `done` the edge SHALL keep the account in its state as having a temporary password (the login, the user id, the time) and SHALL watch it: when the person's `last_password_update` moves, the journal gets `changed`; when `EDGE_INVITE_TTL_H` (default 24) passes without that, the edge SHALL replace the password with a random one nobody sees (`PUT /users/{id}/password`), record `burned`, and post one line in the log channel — the account stays, and an operator gives the person a new start.
+After `done` the edge SHALL keep the account in its state as having a temporary password (the login, the user id, the time) and SHALL watch it.
+The person's own change is the line `/api/v4/users/{id}/password` with `completed` in the account's audit record (`GET /users/{id}/audits`, read with the edge's own token) dated after the account's creation: when it is found, the journal gets `changed`.
+When `EDGE_INVITE_TTL_H` (default 24) passes without such a line, the edge SHALL replace the password with a random one nobody sees (`PUT /users/{id}/password`), record `burned`, and post one line in the log channel — the account stays, and an operator gives the person a new start.
+A server error while reading the record SHALL leave the account for the next pass: an account whose state is unknown is never burned.
 
 #### Scenario: the approver takes the password once
 - **WHEN** a confirmer presses ✅ and later calls `/user invite claim <request post id>` within 15 minutes, twice
@@ -42,9 +45,9 @@ Test: `tests/test_admin.py` (UserInvite.test_password_goes_to_the_approver_once,
 Test: `tests/test_admin.py` (UserInvite.test_claim_is_for_the_approver_only) — NEW
 
 #### Scenario: the person never signs in
-- **WHEN** 24 hours pass and the account's `last_password_update` has not moved
+- **WHEN** 24 hours pass and the account's audit record holds no `completed` line of the person's own password change after the account's creation
 - **THEN** the temporary password is replaced by a random one, the journal says `burned`, the log channel has one line; the account is still there
-Test: `tests/test_admin.py` (UserInvite.test_unchanged_password_is_burned, UserInvite.test_changed_password_is_recorded) — NEW
+Test: `tests/test_admin.py` (UserInvite.test_unchanged_password_is_burned, UserInvite.test_changed_password_is_recorded, UserInvite.test_a_server_error_never_burns_and_never_crashes) — NEW
 
 ### Requirement: The first version creates members only
 A `member` SHALL be a team member, with no channel required, created by `POST /users` and added by `POST /teams/{id}/members`.
@@ -100,13 +103,13 @@ For one request the journal SHALL hold `ordered` (the asker), `started` (the con
 Test: `tests/test_admin.py` (UserInvite.test_status_lists_only_the_askers_own) — NEW
 
 ### Requirement: An invitation touches only its own paths
-The API paths open to `user-invite` SHALL be `GET /config` (the password rule), `GET /users/email/<address>`, `GET /users/username/<login>`, `POST /users`, `PUT /users/{id}/password`, `POST /teams/{id}/members`, `POST /channels/{id}/members`, `GET /users/{id}`, and the reads the plan already uses; deactivating or deleting a person, a role change, `PUT /users/{id}` and any password path for another action MUST NOT be open to it.
-`PUT /users/{id}/password` SHALL be sent only for an account this edge created and recorded as having a temporary password.
+The API paths open to `user-invite` SHALL be `GET /config` (the password rule), `GET /users/email/<address>`, `GET /users/username/<login>`, `POST /users`, `PUT /users/{id}/password`, `POST /teams/{id}/members`, `POST /channels/{id}/members`, `GET /users/{id}`, `GET /users/{id}/audits` (read-only), and the reads the plan already uses; deactivating or deleting a person, a role change, `PUT /users/{id}` and any password path for another action MUST NOT be open to it.
+`PUT /users/{id}/password` and `GET /users/{id}/audits` SHALL be sent only for an account this edge created and recorded as having a temporary password; an account whose password was changed or replaced is no longer open to them.
 
 #### Scenario: the edge cannot touch an old account
 - **WHEN** a request would set a password for an account the edge did not create
 - **THEN** refused before sending
-Test: `tests/test_admin.py` (UserInvite.test_calls_stay_on_the_invitation_paths, UserInvite.test_a_password_is_set_only_for_its_own_account, Refusals.test_api_paths) — NEW
+Test: `tests/test_admin.py` (UserInvite.test_calls_stay_on_the_invitation_paths, UserInvite.test_a_password_is_set_only_for_its_own_account, UserInvite.test_audit_reads_are_for_recorded_accounts_only, Refusals.test_api_paths) — NEW
 
 ### Requirement: Creating a person is proven over a real server
 The whole chain SHALL be run against the disposable Mattermost: the command, the card, the press as the chat server makes it, the account made, a sign-in with the delivered password, the team and channel membership, the burn of an unchanged password, and the journal.

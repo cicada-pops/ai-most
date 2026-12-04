@@ -3,7 +3,7 @@
 ## 0. Probe the first sign-in before any code (the answers go into design D4 and D12)
 
 - [x] Against the disposable Mattermost of `tests/integration/` (SMTP off, `EnableUserCreation` off, `RequireEmailVerification` off, no licence, like the chat host): create a user with the edge's token and a generated password, add it to the team, and record whether it signs in with that password.
-- [x] Record the answer for an address and a login that are taken, how `last_password_update` moves on a password change by the person and by `PUT /users/{id}/password`, and what the replaced password does to the person's sessions.
+- [x] Record the answer for an address and a login that are taken, how a password change by the person and by `PUT /users/{id}/password` shows to an admin (`last_password_update` is hidden from every admin token; the person's audit record is the signal, design D4), and what the replaced password does to the person's sessions.
 - [x] Record the answers in `design.md` before group 1 starts.
 
 Verify: `AIMOST_IT=1 python3 -m unittest tests.test_admin_it.UserInvite.test_probe -v` — the check must catch: an admin-created account that cannot sign in, a password path that does not change what signs in, a taken address the server accepts, and a recorded answer the server does not give.
@@ -21,10 +21,10 @@ Verify: `AIMOST_IT=0 python3 -m unittest tests.test_admin -v` — the check must
 
 ## 2. The one-time password: delivery, claim, watch, burn (red first)
 
-- [ ] Write the failing tests first: `tests/test_admin.py` (UserInvite: the password goes to the approver once, it is in no post, journal or log, the claim is for the approver only, an unchanged password is burned, a changed one is recorded).
-- [ ] The generator from `PasswordSettings`; the answer to the press carries the value as an ephemeral text; the hold in the edge's state (0600), moved before read, removed after the window.
-- [ ] `/user invite claim`: the approver only, once, within `EDGE_INVITE_HOLD_S`; refusals name the request, never the value.
-- [ ] The temporary-password record and the sweep thread in `edge.py` (`EDGE_INVITE_SWEEP_S`, `EDGE_INVITE_TTL_H`): `changed`, `burned`, the log channel line.
+- [x] Write the failing tests first: `tests/test_admin.py` (UserInvite: the password goes to the approver once, it is in no post, journal or log, the claim is for the approver only, an unchanged password is burned, a changed one is recorded).
+- [x] The generator from `PasswordSettings`; the answer to the press carries the value as an ephemeral text; the hold in the edge's state (0600), moved before read, removed after the window.
+- [x] `/user invite claim`: the approver only, once, within `EDGE_INVITE_HOLD_S`; refusals name the request, never the value.
+- [x] The temporary-password record and the sweep thread in `edge.py` (`EDGE_INVITE_SWEEP_S`, `EDGE_INVITE_TTL_H`): the person's own `completed` password line in `GET /users/{id}/audits` after the account's creation is `changed`, none within the term is `burned`, the log channel line; the path `GET /users/{id}/audits` joins the list for `user-invite`.
 
 Verify: `AIMOST_IT=0 python3 -m unittest tests.test_admin -v` — the check must catch: the password in any post, journal line, edge log or error text, a second claim that answers, a claim by the asker or another confirmer, a hold left after the window, a burn of an account the edge did not make, and a changed password that is burned.
 
