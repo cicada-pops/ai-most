@@ -81,6 +81,11 @@ For a request without `stream`, the same message as one json body.
 `POST /v1/messages/count_tokens` answers `{"input_tokens": 1}`.
 A verdict is recorded when the turn ends in a final text of steps 2 and 5 (`ok`, `target`, `protocol`); the dispatcher reads it by the wake id after `claude -p` returns and forgets it.
 
+### D4a. The observer seam
+
+`wakecourier.observer` is a module variable, `None` in service, that the live check sets to a callable `(request body, turn)`; the handler calls it after the turn is decided and ignores whatever it raises.
+It lets `tests/test_live_claude.py` watch what the real harness sends without a second server, and it is not part of the delivered behaviour.
+
 ### D5. Which failures are the courier's, and what happens
 
 | what the dispatcher sees | whose fault | what it does |
@@ -129,6 +134,11 @@ The courier is a way to make a harness process send one message, so it is closed
 
 What it cannot protect: any local process can reach the port, but with the key unknown (it lives in the 0600 file and in the dispatcher's memory) it gets 401.
 
+### D8a. A gap in the tests
+
+The launch inside a `systemd-run` scope (`AIMOST_WAKE_NO_SCOPE` unset) is not covered: a test would need a live user unit, and the tests do not start units.
+The courier launch passes its environment to the scope through the same `wake_run` as the model launch, and the live check ran without a scope.
+
 ### D9. What does not change
 
 Closed-session launches, the registry and the adapters, the throttle (once in two minutes), the busy rules, "read / NOT read within N s" and the `crossSessionInbound` hint all stay: the courier is a drop-in for the one branch that called a model.
@@ -136,12 +146,18 @@ The idle branch's timeout becomes `wake_timeout()` (60 s) for the courier — a 
 
 ## Open questions for the owners
 
-- Q1. When the role's bot can speak, should the streak alert go to the relay direct message too, or is "the relay only when the role's bot cannot" enough?
+- Q1 (default taken 04.12, awaiting the owner).
+  When the role's bot can speak, should the streak alert go to the relay direct message too, or is "the relay only when the role's bot cannot" enough?
   The design says the latter, so the owner gets one message, not two.
-- Q2. Is the dispatcher thread the right host (D2), or should the courier be a child per wake, keeping the dispatcher free of any listener at the price of a process start and a handshake per wake?
-- Q3. Should a courier fault fall back to the model automatically (D5), spending tokens and needing the provider, or only alert and leave the events waiting?
-- Q4. Should the courier launch skip the owner's hooks and plugins (a bare mode of the harness) if the live check shows they load and cost time?
+- Q2 (default taken 04.12, awaiting the owner).
+  Is the dispatcher thread the right host (D2), or should the courier be a child per wake, keeping the dispatcher free of any listener at the price of a process start and a handshake per wake?
+- Q3 (default taken 04.12, awaiting the owner).
+  Should a courier fault fall back to the model automatically (D5), spending tokens and needing the provider, or only alert and leave the events waiting?
+- Q4 (decided by the live check 04.12, awaiting the owner's word).
+  Should the courier launch skip the owner's hooks and plugins (a bare mode of the harness) if the live check shows they load and cost time?
   The design left them as they are until group 0 showed a need; it did, and the answer is yes, with `disableAllHooks` (D3).
-- Q5. After a version change should the first wake go through the model once as a safe path, instead of only logging?
+- Q5 (default taken 04.12, awaiting the owner).
+  After a version change should the first wake go through the model once as a safe path, instead of only logging?
   The design says no: the fallback covers it and the guard names the cause.
-- Q6. Should the courier fault streak use the same threshold as the other kinds (`AIMOST_WAKE_ALERT_N`, 5), or alert at the first fallback that follows a version change?
+- Q6 (default taken 04.12, awaiting the owner).
+  Should the courier fault streak use the same threshold as the other kinds (`AIMOST_WAKE_ALERT_N`, 5), or alert at the first fallback that follows a version change?
