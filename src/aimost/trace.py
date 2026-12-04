@@ -32,7 +32,9 @@ DEFAULT_MAX_BYTES = 2 * 1024 * 1024
 DEFAULT_PREVIEW = 80
 WHY_MAX = 500
 DATA_STR_MAX = 500
-CUT_MARGIN = 256   # text kept past a cut while redacting: a secret that straddles the cut is still seen whole
+HARD_IN = 4000     # characters of a string that are redacted at all; the rest is dropped before any pattern runs
+CUT_MARGIN = 1024  # dropped from the end of a redacted string that was cut at HARD_IN: a secret that straddles that cut
+#                    is half there, and every pattern's match (URL credentials, e-mail: ~430 at most) is shorter than this
 FILES = ("decisions.jsonl.2", "decisions.jsonl.1", "decisions.jsonl")
 FAIL_EVERY_S = 3600
 
@@ -147,15 +149,28 @@ def _text(v: object) -> str:
         return ""
 
 
+def _cut(text: str, limit: int, flat: bool = False) -> str:
+    """Redact, then cut to ``limit``. At most ``HARD_IN`` characters are redacted; if the string was longer, the end of the
+    redacted text — where a secret cut by the cap is half there — is dropped before the cut."""
+    over = len(text) > HARD_IN
+    s = text[:HARD_IN]
+    if flat:
+        s = " ".join(s.split())
+    out = redact(s)
+    if over:
+        out = out[:-CUT_MARGIN] if len(out) > CUT_MARGIN else ""
+    return out[:limit]
+
+
 def _clean(v: object, limit: int) -> str:
-    return redact(_text(v)[:limit + CUT_MARGIN])[:limit]
+    return _cut(_text(v), limit)
 
 
 def _preview(v: object) -> str:
     n = _int_env("AIMOST_TRACE_PREVIEW", DEFAULT_PREVIEW)
     if n <= 0:
         return ""
-    return redact(" ".join(_text(v)[:4000].split())[:n + CUT_MARGIN])[:n]
+    return _cut(_text(v), n, flat=True)
 
 
 def _data(d: object) -> Dict[str, object]:

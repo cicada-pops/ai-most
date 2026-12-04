@@ -206,6 +206,18 @@ class Redact(IsolatedTest):
             self.assertNotIn("ghp_a", last()["preview"])
             self.assertNotIn("a1B2c3D4", last()["preview"])
 
+    def test_a_secret_far_past_shortened_text_does_not_leak_across_the_cut(self):
+        toks = " ".join("ghp_" + "a1B2c3D4e5" * 4 for _ in range(16))
+        for tail in ('password="Hunter2secret-long-value"', "Authorization: Bearer QWxhZGRpbjpvcGVuIHNlc2FtZQ", "https://alice:Sup3rSecret@host/x",
+                     "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA" + "x" * 300 + "\n-----END RSA PRIVATE KEY-----"):
+            for pad in range(0, 60, 7):
+                text = toks + " " * (1 + pad) + tail
+                trace.record("routed", src="link", why=text, data={"k": text})
+                rec = last()
+                for out in (rec["why"], rec["data"]["k"]):
+                    for bad in ("Hunter", "QWxhZGRp", "alice:Su", "Sup3r", "BEGIN RSA", "MIIEow"):
+                        self.assertNotIn(bad, out, (tail[:20], pad))
+
     def test_the_bridges_own_secrets_wherever_they_appear(self):
         cd = self.tmp / "config"
         (cd / "bots" / "work").mkdir(parents=True)
