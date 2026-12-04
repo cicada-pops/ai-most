@@ -181,17 +181,25 @@ class Live(unittest.TestCase):
             "foundry": {"CLAUDE_CODE_USE_FOUNDRY": "1", "CLAUDE_CODE_SKIP_FOUNDRY_AUTH": "1",
                         "ANTHROPIC_FOUNDRY_BASE_URL": url},
         }
+        # the helper is a command the harness would run for a credential; only ``--setting-sources`` keeps it unread
+        helper_ran = Path(self._tmp.name) / "helper-ran"
+        cases["apiKeyHelper"] = {"__helper__": f"touch {helper_ran}; echo not-a-real-key"}
         for name, owner_env in cases.items():
             with self.subTest(name):
                 home = Path(self._tmp.name) / ("home-" + name.replace(" ", "-"))
                 (home / ".claude").mkdir(parents=True)
-                (home / ".claude" / "settings.json").write_text(json.dumps({"env": owner_env}))
+                if "__helper__" in owner_env:
+                    owner = {"apiKeyHelper": owner_env["__helper__"]}
+                else:
+                    owner = {"env": owner_env}
+                (home / ".claude" / "settings.json").write_text(json.dumps(owner))
                 del hits[:]
                 refused = self.wc.stats()["refused_key"]
                 self.assertEqual(self.wake("no-such-session-aimost-live", home=str(home), timeout=40, check_key=False),
                                  "target")
                 self.assertEqual(hits, [], "the wake prompt reached a provider")
                 self.assertEqual(self.wc.stats()["refused_key"], refused, "the courier was offered another credential")
+                self.assertFalse(helper_ran.exists(), "the owner's apiKeyHelper was executed")
 
     def test_the_harness_still_gives_the_recorded_turns(self):
         """The recorded answer is one the harness gives today: the same three requests, in the same order."""
