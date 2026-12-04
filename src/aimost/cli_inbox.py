@@ -80,7 +80,7 @@ def main(argv: List[str]) -> int:
             box.put(a.text, sender=a.sender or inbox.session_name() or "", kind=a.kind, via=a.via, role=a.sender_role, channel=a.channel,
                     thread=a.thread, post=a.post)
             if inbox.mode_of(a.role)[0] == "cli":
-                print(f"aimost inbox: {a.role} is in CLI mode — it answers when its owner runs /inbox (event stored)",
+                print(f"aimost inbox: {a.role} is in CLI mode — it is woken if idle and live, otherwise it answers when its owner runs /inbox (event stored)",
                       file=sys.stderr)
             return 0
         if a.cmd == "unread":

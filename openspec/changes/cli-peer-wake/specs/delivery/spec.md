@@ -13,6 +13,16 @@ The peer guard MUST act in `cli` as in `chat`.
 - **THEN** `aimost inbox mode foo` prints `cli (auto: default)`; chat events do not wake it
 Test: `tests/test_inbox.py` (SessionMode)
 
+#### Scenario: an unlabelled role with a bot
+- **WHEN** `foo` has its own bot and no label
+- **THEN** `aimost inbox mode foo` prints `chat (auto: own bot; questions where the owner spoke last …)` — the first word stays the delivery mode, callers read it
+NEW. Test: `tests/test_inbox.py` (SessionMode)
+
+#### Scenario: another session writes to a cli session
+- **WHEN** a session calls `aimost inbox put foo --from hash "…"`, and `foo` is in `cli`
+- **THEN** the event is stored, the sender sees "foo is in CLI mode — it is woken if idle and live, otherwise it answers when its owner runs /inbox", exit 0
+Test: `tests/test_inbox.py` (SessionMode)
+
 #### Scenario: a peer's message wakes an idle cli session
 - **WHEN** a session on the same machine puts a message into the inbox of an idle live `cli` session, along with a chat event
 - **THEN** the dispatcher wakes it once with "1 new in inbox — /inbox" (the peer events only); the session reads its inbox itself

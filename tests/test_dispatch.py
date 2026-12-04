@@ -1220,6 +1220,31 @@ class CliPeerWake(DispatchTest):
         self.live("busy")
         self.once()
         self.assertEqual(self.calls(), "")
+        self.assertEqual(self.skips_of("busy"), 1)
+
+    def test_a_busy_cli_session_with_an_ended_turn_is_woken(self):
+        self.hand.put("from a peer", sender="peer-a")
+        self.live("busy")
+        self.append(self.sid, {"type": "assistant"}, {"type": "system", "subtype": "turn_duration"},
+                    {"type": "queue-operation"})
+        self.once()
+        self.assertEqual(self.n("named 'hand'"), 1)
+        self.assertIn("hand: busy, but the turn has ended", self.dlog())
+
+    def test_a_waiting_cli_session_is_not_woken(self):
+        self.hand.put("from a peer", sender="peer-a")
+        self.live("waiting")
+        self.once()
+        self.assertEqual(self.calls(), "")
+        self.assertEqual(self.skips_of("waiting"), 1)
+
+    def test_a_chat_event_before_the_peer_one_is_not_counted(self):
+        self.hand.put("from chat", sender="owner1", via="conn")
+        self.hand.put("from a peer", sender="peer-a")
+        self.live()
+        self.once()
+        self.assertEqual(self.n("named 'hand'"), 1)
+        self.assertIn("hand: 1 new in inbox", self.calls())
 
     def test_a_held_peer_event_does_not_count(self):
         self.hand.put("held", sender="peer-a", held=True)

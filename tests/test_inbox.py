@@ -215,6 +215,8 @@ class SessionMode(IsolatedTest):
         r = self.aimost("inbox", "put", "mp-harness", "--from", "hash", "hi")
         self.assertEqual(r.returncode, 0)
         self.assertIn("mp-harness is in CLI mode", r.stderr)
+        self.assertIn("woken if idle and live", r.stderr)
+        self.assertIn("/inbox", r.stderr)
         self.assertEqual(inbox.Inbox("mp-harness").count(), 1)
 
 
