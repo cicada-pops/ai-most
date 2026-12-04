@@ -119,7 +119,10 @@ for _ in range(6):
             text += data["delta"].get("text", "")
             frag += data["delta"].get("partial_json", "")
     if block["type"] == "text":
-        print(text); sys.exit(0)
+        print(text, flush=True)
+        if f("slow"):   # the process lingers after its last turn, as a harness that is slow to exit
+            time.sleep(30)
+        sys.exit(0)
     inp = json.loads(frag)
     msgs.append({"role": "assistant", "content": [{"type": "tool_use", "id": block["id"], "name": block["name"], "input": inp}]})
     if block["name"] == "ToolSearch":
@@ -337,6 +340,33 @@ class Courier(DispatchTest):
         self.assertRegex(self.dlog(), r"wake steward \(1\) — claude -p failed.*No agent named 'steward' is reachable")
         self.once()
         self.assertEqual(self.p_calls(), 2, "retried on the next pass, as a failed wake is")
+
+    def test_a_refused_target_resets_the_courier_streak(self):
+        """The courier did its whole turn; only the target said no — so the courier's own streak starts again."""
+        (paths.private_dir(paths.inbox_dir()) / "wake-failures.json").write_text(json.dumps({
+            "steward" + SEP + "courier": {"streak": 3, "alerted": 0}}))
+        self.mode("target")
+        self.once()
+        self.assertEqual((self.streak("courier"), self.streak("-p")), (0, 1))
+
+    def test_a_claude_that_is_slow_to_exit_after_its_final_turn_is_not_a_courier_fault(self):
+        """The message was delivered and the courier saw the success: a timeout after that must not send a second one."""
+        (self.tmp / "claude" / "slow").write_text("1")
+        t = time.time()
+        self.once(AIMOST_WAKE_TIMEOUT_S="1")
+        self.assertLess(time.time() - t, 20)
+        self.assertEqual(self.n("--model haiku"), 0, "no model fallback")
+        self.assertEqual(len(self.file("delivered").splitlines()), 1, "one message, not two")
+        self.assertEqual((self.streak("courier"), self.streak("-p")), (0, 0))
+
+    def test_two_streaks_reaching_the_threshold_in_one_pass_are_one_message(self):
+        (paths.private_dir(paths.inbox_dir()) / "wake-failures.json").write_text(json.dumps({
+            "steward" + SEP + "courier": {"streak": 4, "alerted": 0}, "steward" + SEP + "-p": {"streak": 4, "alerted": 0}}))
+        self.mode("garbage")
+        (self.tmp / "claude" / "model_rc").write_text("1")
+        self.wake_n()
+        self.assertEqual(self.dlog().count("ALERT wake steward"), 2, "each streak keeps its line in the log")
+        self.assertEqual(self.posted().count("in a row"), 1, "the owner gets one message for the role")
 
     def test_a_courier_success_resets_the_streaks_of_both_kinds(self):
         (paths.private_dir(paths.inbox_dir()) / "wake-failures.json").write_text(json.dumps({

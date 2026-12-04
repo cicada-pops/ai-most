@@ -67,7 +67,7 @@ Test: `tests/test_wakecourier.py` (Server.test_a_flood_of_silent_connections_is_
 ### Requirement: A fault of the courier falls back to the model, a fault of the target does not
 When the verdict of an idle wake is `target`, the wake SHALL count as failed, kind `-p`, and the dispatcher SHALL NOT run the model messenger.
 When there is no verdict, or the verdict is `protocol`, or `claude -p` ended nonzero or timed out without one, the dispatcher SHALL count a failure of kind `courier` and, in the same pass, run the model messenger with the role's flags and settings, whose own result is then the wake's: success kind `-p` or failure kind `-p`.
-A success of the courier SHALL reset the `courier` streak; the `courier` streak SHALL alert as any other kind does.
+A success of the courier, and a verdict `target` (the courier did its whole turn), SHALL reset the `courier` streak; the `courier` streak SHALL alert as any other kind does.
 
 #### Scenario: the harness changed its protocol
 - **WHEN** the fake `claude` makes the courier answer with the verdict `protocol` and the model messenger works
@@ -129,7 +129,8 @@ A successful wake of that kind SHALL reset the streak.
 Failing to post the alert MUST NOT stop the dispatcher.
 The kinds include `courier`, the failures of the courier counted even when the model fallback woke the session.
 When the role's bot cannot post the alert (the role names no connection, or the post failed), the dispatcher SHALL send it as the relay direct message the registry alerts use, once for that streak; the alert is never left only in `dispatch.log`.
-After a change of the installed harness version the alert text SHALL name it.
+After a change of the installed harness version the alert text of a `courier` streak SHALL name it; the alerts of the other kinds do not, because the courier is the part coupled to the harness's protocol.
+Two streaks of one role that reach the threshold in the same pass SHALL give the owner one message, not two; each keeps its `ALERT` line.
 
 #### Scenario: the provider is down for the messenger
 - **WHEN** the `-p` wake fails five passes in a row for a role with unread events

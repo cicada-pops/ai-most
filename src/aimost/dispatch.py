@@ -467,6 +467,9 @@ def _streaks() -> dict:
         return {}
 
 
+_alerted_in_pass: set = set()   # the roles the owner was already told about in this pass
+
+
 def wake_ok(name: str, kind: str) -> None:
     st = _streaks()
     if st.pop(f"{name}{kind}", None) is not None:
@@ -485,11 +488,16 @@ def wake_failed(name: str, kind: str, box: inbox.Inbox, n: int, note: str = "") 
     if rec["streak"] >= int(_env_f("AIMOST_WAKE_ALERT_N", 5)) and now - rec.get("alerted", 0) >= _env_f(
             "AIMOST_WAKE_ALERT_COOLDOWN_S", 3600):
         rec["alerted"] = now
+        first = name not in _alerted_in_pass
+        _alerted_in_pass.add(name)
         log(f"ALERT wake {name}: {rec['streak']} failures in a row ({kind}) — events are not delivered"
             if kind != "courier" else
             f"ALERT wake {name}: {rec['streak']} failures in a row ({kind}) — the courier is at fault"
             + (f", {note}" if note else "") + "; the model messenger wakes it meanwhile")
-        _alert_owner(name, box, _alert_text(name, kind, rec["streak"], note))
+        if first:   # two kinds of streak reaching the threshold in one pass are one message for the role, not two
+            _alert_owner(name, box, _alert_text(name, kind, rec["streak"], note))
+        else:
+            log(f"wake {name}: no second alert in this pass (the first one covers it)")
     _save_streaks(st)
 
 
@@ -545,6 +553,7 @@ def pass_once() -> None:
     if not d.is_dir():
         return
     _reap()
+    _alerted_in_pass.clear()
     agents = agents_list()
     from . import services
     if agents is None:
@@ -877,6 +886,7 @@ def _courier_wake(box: inbox.Inbox, n: int, name: str) -> str:
         _record_version()
         return "ok"
     if v is not None and v[0] == "target":
+        wake_ok(name, "courier")   # the courier did its whole turn; the refusal is the target's
         return v[1] or "no detail"
     if not why:
         why = f"protocol: {v[1]}" if v is not None else \
