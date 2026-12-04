@@ -5,9 +5,11 @@ admin token."""
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
+import string
 import time
 import unittest
 from unittest import mock
@@ -1184,6 +1186,8 @@ class Refusals(World):
         self.assertTrue(executor.path_ok("GET", "/bots?page=0&per_page=200", None), "the plain list stays open")
         self.assertFalse(executor.path_ok("POST", f"/bots/{'a' * 26}/enable", "bot-prefix-rename"), "never enabled")
         self.assertFalse(executor.path_ok("POST", f"/bots/{'a' * 26}/disable", "bot-prefix-rename"))
+        self.assertTrue(executor.path_ok("POST", "/users", "user-invite"), "an invitation makes an account")
+        self.assertFalse(executor.path_ok("PUT", f"/users/{'a' * 26}/password", "bot-create"), "no password path for another action")
 
     def test_origins_setting(self):
         o = executor.parse_origins("posts-delete=ann|steward;*=ann", "ann")
@@ -1591,3 +1595,1050 @@ class ButtonPath(unittest.TestCase):
         self.assertEqual(run("").stdout.strip(), "/admin-press")
         self.assertEqual(run("/admin").stdout.strip(), "/admin")
         self.assertNotEqual(run("/../x").returncode, 0)
+
+
+class UserInvite(World):
+    """``user-invite`` (admin spec): a person is created only by a request the edge formed itself from a slash command,
+    approved by a confirmer who is not the asker; group 1 — the dry run, the press, the creation (the delivery of the
+    one-time password is group 2: here it is only generated and kept out of every post, journal line and log)."""
+
+    COMMON = "that address or login is already in use"
+
+    def setUp(self):
+        super().setUp()
+        c = self.c
+        self.carol = c.user("carol")
+        self.dave = c.user("dave")
+        self.c.members[self.pub] |= {self.carol}
+        self.env.update(EDGE_ADMIN_CONFIRMERS=f"{self.ann},{self.carol}", EDGE_ADMIN_ORIGINS="user-invite=carol|dave|ann")
+        self.make_edge()
+
+    def target(self, **kw):
+        t = {"team": "t", "login": "newbie", "email": "Newbie@Example.Test", "role": "member", "channels": ["town"]}
+        t.update(kw)
+        return t
+
+    def invite(self, origin="carol", **kw):
+        """The command's way: the edge forms the request itself. → the answer text (a refusal as text too)."""
+        req = {"action": "user-invite", "origin": origin, "why": "/user invite: a colleague", "target": self.target(**kw)}
+        try:
+            return self.adm.command_request(req, origin)[1]
+        except executor.Refused as e:
+            return f"refused — {e}"
+
+    def cards(self):
+        return [p for p in self.c.posts.values() if (p["props"] or {}).get(P("admin_confirm"))]
+
+    def made(self, login="newbie"):
+        return next((u for u in self.c.users.values() if u["username"] == login), None)
+
+    def created_password(self):
+        return next(b["password"] for m, p, b in self.c.writes if (m, p) == ("POST", "/users"))
+
+    def refusals(self):
+        return [j for j in self.journal() if j.get("result") == "refused"]
+
+    def test_only_the_edge_forms_it(self):
+        # a session of the admin role posts the request itself and calls the command
+        out = self.ask("user-invite", self.target(), origin="carol")[1]
+        self.assertIn("refused — a person is invited from `/user invite` in the chat", out)
+        self.assertEqual(self.cards(), [], "no card, no buttons")
+        self.assertEqual(len(self.refusals()), 1)
+        # the same with the field a command sets: only the edge's own post counts
+        req = {"action": "user-invite", "origin": "carol", "why": "x", "target": self.target(), "via": "command"}
+        pid = self.c.post(self.log, self.req_bot, "request", props={P("admin"): req})
+        out = self.adm.command({"user_id": self.req_bot, "token": TOK}, [pid])
+        self.assertIn("a person is invited from `/user invite`", out)
+        self.assertEqual(self.cards(), [])
+        # a card the edge made, whose request post is then replaced by a session's: the press re-checks the author
+        self.invite()
+        post = next(p for p in self.c.posts.values() if (p["props"] or {}).get(P("admin")) and p["user_id"] == self.c.me)
+        post["user_id"] = self.req_bot
+        r = self.press(user=self.ann)
+        self.assertIn("refused", r["ephemeral_text"])
+        self.assertIsNone(self.made(), "nobody was created")
+        self.assertNotIn(("POST", "/users"), [(m, p) for m, p, _ in self.c.writes])
+        # the edge's own post without the mark a command sets is not a request it formed either
+        post["user_id"] = self.c.me
+        post["props"][P("admin")].pop("via")
+        r = self.press(user=self.ann, ctx=self.confirm_post()["props"]["attachments"][0]["actions"][0]["integration"]["context"])
+        self.assertIn("refused", r["ephemeral_text"])
+        self.assertIsNone(self.made())
+
+    def test_the_asker_does_not_approve_themselves(self):
+        self.invite("carol")
+        r = self.press(user=self.carol)
+        self.assertIn("refused", r["ephemeral_text"])
+        self.assertIn("another confirmer", r["ephemeral_text"])
+        self.assertIsNone(self.made(), "nothing is created by the asker's press")
+        used = self.tmp / "state" / "used"
+        self.assertFalse(used.exists() and list(used.iterdir()), "the card is not spent")
+        r = self.press(user=self.ann)                      # another confirmer's press executes the same card
+        self.assertIn("✅ done", r["update"]["message"])
+        self.assertTrue(self.made())
+
+    def test_the_edge_owner_may_approve_their_own(self):
+        self.invite("ann")
+        r = self.press(user=self.ann)
+        self.assertIn("✅ done", r["update"]["message"], "the operator who is both must still work alone")
+
+    def test_the_asker_may_decline_their_own(self):
+        self.invite("carol")
+        r = self.press(user=self.carol, answer="no")
+        self.assertIn("declined", r["update"]["message"])
+        self.assertIsNone(self.made())
+
+    def test_member_end_to_end(self):
+        out = self.invite("carol")
+        self.assertIn("dry run ready", out)
+        card = self.confirm_post()["message"]
+        for frag in ("`carol`", "newbie", "newbie@example.test", "member", "~town", "one-time password",
+                     "change it", "no rollback exists", "Can press"):
+            self.assertIn(frag, card)
+        self.assertNotIn("rollback — `/admin rollback", card)
+        r = self.press(user=self.ann)
+        self.assertIn("✅ done 2 of 2", r["update"]["message"])
+        u = self.made()
+        self.assertEqual((u["email"], u["is_bot"]), ("newbie@example.test", False), "lower-cased address, a person")
+        self.assertIn(u["id"], self.c.team_members[self.team])
+        self.assertIn(u["id"], self.c.members[self.pub])
+        j = self.journal()
+        self.assertEqual([x["result"] for x in j], ["ordered", "asked", "started", "held", "done"])
+        self.assertEqual((j[0]["origin"], j[2]["confirmed_by"]), ("carol", "ann"))
+        done = j[4]
+        self.assertEqual((done["login"], done["role"], done["channels"], done["user_id"]),
+                         ("newbie", "member", ["town"], u["id"]))
+        # the password exists, signs in, goes to the presser only, and is in no post, journal line or log
+        pw = self.created_password()
+        self.assertTrue(self.c.sign_in("newbie", pw))
+        every = json.dumps(list(self.c.posts.values())) + json.dumps(j) + "\n".join(self.lines)
+        self.assertNotIn(pw, every)
+        self.assertEqual([m for m, p, b in self.c.writes if p == "/users"], ["POST"])
+        self.assertFalse(any(b and b.get("disable_welcome_email") is not True for m, p, b in self.c.writes if p == "/users"),
+                         "no welcome mail")
+
+    def test_guest_is_refused_clearly(self):
+        out = self.invite(role="guest")
+        self.assertIn("guest accounts need a licensed server edition and are not offered", out)
+        self.assertIn("--role member", out)
+        self.assertIn("`member`", self.invite(role="admin"))
+        self.assertIn("member", self.invite(role=None))
+        self.assertEqual(self.cards(), [])
+        self.assertEqual([m for m, p, b in self.c.writes if p == "/users"], [])
+        self.assertEqual(len(self.refusals()), 3, "each refusal is a journal line")
+
+    def test_channels_are_public_and_few(self):
+        out = self.invite(channels=["secret"])
+        self.assertIn("ask a member of that channel", out)
+        t2 = self.c.team("other")
+        self.c.channel(t2, "elsewhere", "O", set())
+        self.assertIn("no channel ~elsewhere", self.invite(channels=["elsewhere"]), "a channel of another team")
+        self.assertIn("no channel ~nope", self.invite(channels=["nope"]))
+        many = [f"c{i}" for i in range(11)]
+        for n in many:
+            self.c.channel(self.team, n, "O", set())
+        self.assertIn("channels", self.invite(channels=many))
+        self.assertEqual(self.cards(), [])
+        self.assertIsNone(self.made())
+        # none is fine: a member needs no channel
+        self.assertIn("dry run ready", self.invite(channels=[]))
+        r = self.press(user=self.ann)
+        self.assertIn("✅ done 1 of 1", r["update"]["message"])
+
+    def test_existing_person_is_refused_the_same_way(self):
+        c = self.c
+        c("POST", "/users", {"username": "bob2", "email": "bob2@example.test", "password": "pw-bob2-1234"})
+        gone = c("POST", "/users", {"username": "old", "email": "old@example.test", "password": "pw-old-12345"})
+        gone["delete_at"] = 5
+        asked = [self.invite(email="BOB2@example.test"), self.invite(login="bob2"), self.invite(email="old@example.test"),
+                 self.invite(login="old")]
+        for out in asked:
+            self.assertIn(self.COMMON, out)
+        self.assertEqual(len({o.replace("admin: ", "") for o in asked}), 1, "one answer for every case")
+        self.assertNotIn("bob2@", " ".join(asked))
+        why = [j["why"] for j in self.refusals()]
+        self.assertEqual(len(why), 4)
+        self.assertIn("address in use", why[0])
+        self.assertIn("login in use", why[1])
+        self.assertEqual(self.cards(), [])
+        self.assertFalse(any(m == "POST" and p == "/users" for m, p, b in self.c.writes if b and b.get("username") == "newbie"))
+
+    def test_channels_are_deduplicated_before_they_are_counted(self):
+        """Review of #109 (M10): ``len(channels) > 10`` was checked before the duplicates were dropped."""
+        base = {"action": "user-invite", "origin": "carol", "why": "x"}
+        ok = executor.validate(dict(base, target=self.target(channels=["town"] * 11 + ["lounge"])))
+        self.assertEqual(ok[1]["channels"], ["lounge", "town"])
+        names = [f"c{i}" for i in range(10)]
+        self.assertEqual(executor.validate(dict(base, target=self.target(channels=names + names)))[1]["channels"], sorted(names))
+        with self.assertRaises(executor.Refused):
+            executor.validate(dict(base, target=self.target(channels=names + ["c10"])))
+        with self.assertRaises(executor.Refused):
+            executor.validate(dict(base, target=self.target(channels=[["town"], "town"])))      # not a list of names
+        with self.assertRaises(executor.Refused):
+            executor.validate(dict(base, target=self.target(channels=[1])))
+
+    def test_a_later_operation_does_not_inherit_the_addresses(self):
+        """Review of #109 (M10): the cached ``Admin`` kept ``addrs`` of the previous operation, and a later ``/admin
+        <post id>`` masked that address in its lines."""
+        self.invite()
+        self.assertTrue(self.adm.addrs, "the invitation's address is masked while it is handled")
+        self.adm.command({"user_id": self.req_bot, "token": TOK}, ["help"])
+        self.assertEqual((self.adm.addrs, self.adm.secrets), (set(), set()))
+        self.adm.addrs.add("stale@example.test")
+        pid, _ = self.ask("channel-member-add", {"team": "t", "channel": "town", "user": "bob"})
+        self.assertEqual(self.adm.addrs, set())
+        self.assertEqual(self.adm._cl("stale@example.test"), "stale@example.test")
+
+    def test_a_failed_team_step_leaves_no_reach(self):
+        self.invite()
+        self.c.fail_once = [rf"POST /teams/{self.team}/members"]
+        r = self.press(user=self.ann)
+        msg = r["update"]["message"]
+        u = self.made()
+        self.assertIsNotNone(u, "the account exists for an operator to remove")
+        self.assertIn("@newbie", msg)
+        self.assertIn("failure midway", msg, "the result is an error")
+        self.assertNotIn(u["id"], self.c.team_members.get(self.team, set()))
+        self.assertNotIn(u["id"], self.c.members[self.pub])
+        self.assertIsNone(self.c.sign_in("newbie", self.created_password()), "the password was replaced at once")
+        self.assertIn(("PUT", f"/users/{u['id']}/password"), [(m, p) for m, p, _ in self.c.writes])
+        self.assertEqual(self.journal()[-1]["result"], "error")
+
+    def test_a_failed_channel_is_partial(self):
+        for n in ("a1", "a2"):
+            self.c.channel(self.team, n, "O", set())
+        self.invite(channels=["a1", "a2"])
+        a1 = next(k for k, v in self.c.channels.items() if v["name"] == "a1")
+        self.c.fail_once = [rf"POST /channels/{a1}/members"]
+        r = self.press(user=self.ann)
+        self.assertIn("partial 2 of 3", r["update"]["message"])
+        u = self.made()
+        self.assertIn(u["id"], self.c.team_members[self.team])
+        self.assertTrue(self.c.sign_in("newbie", self.created_password()), "the password stands: it is handed out as usual")
+        self.assertEqual(self.journal()[-1]["result"], "partial")
+
+    def test_any_person_origin_is_refused(self):
+        self.make_edge(EDGE_ADMIN_ORIGINS="*=ann;user-invite=*")
+        out = self.invite("bob")
+        self.assertIn("does not accept the origin `*`", out)
+        self.assertEqual(self.cards(), [])
+        self.make_edge(EDGE_ADMIN_ORIGINS="user-invite=*|carol")
+        self.assertIn("dry run ready", self.invite("carol"), "named too: allowed as for the bot actions")
+        self.assertIn("does not accept the origin `*`", self.invite("bob"))
+
+    def test_the_password_rule_must_be_readable(self):
+        self.c.config_forbidden = True
+        out = self.invite()
+        self.assertIn("PasswordSettings", out)
+        self.assertEqual(self.cards(), [])
+
+    def test_calls_stay_on_the_invitation_paths(self):
+        self.invite()
+        self.press(user=self.ann)
+        for m, p in self.c.calls:
+            self.assertTrue(executor.path_ok(m, p, "user-invite") or executor.path_ok(m, p, None), f"{m} {p}")
+        writes = {(m, p.split("/")[1] if p != "/users" else "users") for m, p, _ in self.c.writes}
+        self.assertEqual(writes, {("POST", "posts"), ("POST", "users"), ("POST", "teams"), ("POST", "channels")},
+                         "create, team, channels and the edge's own posts — nothing else")
+        i = "a" * 26
+        for m, p in (("PUT", f"/users/{i}"), ("DELETE", f"/users/{i}"), ("PUT", f"/users/{i}/roles"),
+                     ("POST", f"/users/{i}/convert_to_bot"), ("PUT", f"/users/{i}/active"), ("PUT", f"/users/{i}/patch")):
+            self.assertFalse(executor.path_ok(m, p, "user-invite"), f"{m} {p}")
+        for act in ("user-invite", None):
+            self.assertEqual(executor.path_ok("POST", "/users", act), act == "user-invite")
+        for act in ("bot-create", "posts-delete", "channel-member-add", "bot-rename", None):
+            self.assertFalse(executor.path_ok("GET", "/users/email/x@example.test", act), act)
+            self.assertFalse(executor.path_ok("PUT", f"/users/{i}/password", act), act)
+        self.assertTrue(executor.path_ok("GET", "/users/email/x%2Bt@example.test", "user-invite"))
+        self.assertTrue(executor.path_ok("PUT", f"/users/{i}/password", "user-invite"))
+
+    def test_a_password_is_set_only_for_its_own_account(self):
+        old = self.c.user("oldtimer")
+        self.adm.action = "user-invite"
+        with self.assertRaises(executor.Refused):
+            self.adm.api("PUT", f"/users/{old}/password", {"new_password": "x" * 20})
+        self.assertEqual([w for w in self.c.writes if w[1].endswith("/password")], [], "refused before sending")
+        self.invite()
+        self.press(user=self.ann)
+        uid = self.made()["id"]
+        self.adm.action = "user-invite"
+        self.adm.api("PUT", f"/users/{uid}/password", {"new_password": "y" * 20})
+        self.assertEqual(self.c.passwords[uid], "y" * 20, "an account the edge made is its own")
+        with self.assertRaises(executor.Refused):
+            self.adm.api("PUT", f"/users/{old}/password", {"new_password": "x" * 20})
+
+    def test_form(self):
+        o = self.adm.origins()
+        base = {"action": "user-invite", "origin": "carol", "why": "w"}
+        for bad in (dict(login="All"), dict(login="system"), dict(login="a b"), dict(email="no-at"), dict(email="a@b@c"),
+                    dict(email="a b@c.d"), dict(email="a@c.d\u200b"), dict(email="a" * 250 + "@c.d"), dict(channels="town"),
+                    dict(channels=["Town!"]), dict(team="")):
+            with self.assertRaises(executor.Refused, msg=str(bad)):
+                executor.validate(dict(base, target=self.target(**bad)), o)
+        a, t = executor.validate(dict(base, target=self.target(channels=["town", "town"])), o)
+        self.assertEqual((a, t["email"], t["channels"], t["role"]), ("user-invite", "newbie@example.test", ["town"], "member"))
+        with self.assertRaises(executor.Refused):
+            executor.validate(dict(base, origin="bob", target=self.target()), o)     # not named for user-invite
+
+    def test_the_help_names_the_action(self):
+        self.assertIn("user-invite", executor.ACTIONS)
+        self.assertIn("user-invite", executor.ACTIONS_HELP)
+        self.assertIn("user-invite", executor.parse_origins("", "ann"))
+
+    # ── groups 2 and 3: the one-time password, the masked address, the limits and the journal ───────────────────────
+    def request_post(self):
+        return next(p["id"] for p in self.c.posts.values()
+                    if (p["props"] or {}).get(P("admin")) and p["user_id"] == self.c.me)
+
+    def state_files(self):
+        root = self.tmp / "state"
+        return [f for f in root.rglob("*") if f.is_file()] if root.exists() else []
+
+    def hold_file(self, pid=None):
+        return self.tmp / "state" / "invite-held" / f"{pid or self.request_post()}.json"
+
+    def invited(self, uid):
+        return json.loads((self.tmp / "state" / "invited" / f"{uid}.json").read_text())
+
+    def everywhere(self, secret_text):
+        """Every place a value must not reach: posts, journal, log, copies, records (the hold is the one place that has it)."""
+        out = [json.dumps(list(self.c.posts.values())), "\n".join(self.lines)]
+        out += [f.read_text() for f in self.state_files() if "invite-held" not in f.parts]
+        return [i for i, t in enumerate(out) if secret_text in t]
+
+    def sweep(self, at=None, edge=None):
+        return executor.sweep(edge or self.e, clock=(lambda: at) if at is not None else None)
+
+    def pressed(self, who="carol"):
+        """An invitation asked by ``who`` and approved by ann → (the press answer, the password, the user id)."""
+        self.invite(who)
+        r = self.press(user=self.ann)
+        return r, self.created_password(), self.made()["id"]
+
+    # ── group 2: the one-time password ────────────────────────────────────────────────────────────────────────────
+    def test_the_password_generator(self):
+        base = {"MinimumLength": 8, "Lowercase": False, "Uppercase": False, "Number": False, "Symbol": False}
+        pw = executor.make_password(base)
+        self.assertEqual(len(pw), 24)
+        for rule, n in ((base, 24), (dict(base, MinimumLength=40), 40), (dict(base, MinimumLength=72), 72),
+                        (dict(base, MinimumLength=500), 72), (dict(base, Lowercase=True, Uppercase=True, Number=True,
+                                                                  Symbol=True, MinimumLength=20), 24)):
+            for _ in range(20):
+                pw = executor.make_password(rule)
+                self.assertEqual(len(pw), n)
+                self.assertTrue(set(pw) <= set(string.ascii_letters + string.digits + "-_"), "url-safe: it is typed by a person")
+                self.assertTrue(any(ch.islower() for ch in pw) and any(ch.isupper() for ch in pw)
+                                and any(ch.isdigit() for ch in pw) and any(ch in "-_" for ch in pw), "every class is in it")
+        self.assertEqual(len({executor.make_password(base) for _ in range(50)}), 50, "random")
+
+    def test_password_goes_to_the_approver_once(self):
+        r, pw, uid = self.pressed()
+        pid = self.request_post()
+        # the press answer carries it as an ephemeral text, to the presser only; the post update does not
+        self.assertIn(pw, r["ephemeral_text"])
+        self.assertNotIn(pw, json.dumps(r["update"]))
+        for frag in ("@newbie", "outside the chat", "change it at the first sign-in", f"/user invite claim {pid}"):
+            self.assertIn(frag, r["ephemeral_text"])
+        # held in the edge's state for one claim, 0600
+        held = self.hold_file(pid)
+        self.assertTrue(held.exists())
+        self.assertEqual(oct(held.stat().st_mode)[-3:], "600")
+        out = self.adm.invite_claim(self.ann, pid)
+        self.assertIn(pw, out, "the first claim answers once")
+        self.assertFalse(held.exists(), "nothing is left after the claim")
+        self.assertEqual([f for f in self.state_files() if "held" in str(f)], [])
+        again = self.adm.invite_claim(self.ann, pid)
+        self.assertNotIn(pw, again)
+        self.assertIn("nothing is held", again, "the second claim is refused")
+        res = [j["result"] for j in self.journal() if j.get("target") == pid]
+        self.assertIn("claimed", res)
+        self.assertEqual(res[-1], "refused")
+        self.assertTrue(self.c.sign_in("newbie", pw), "the password is the account's own")
+
+    def test_the_claim_is_a_single_use_move(self):
+        _, pw, _ = self.pressed()
+        pid = self.request_post()
+        with mock.patch("os.replace", side_effect=OSError("busy")):
+            out = self.adm.invite_claim(self.ann, pid)
+        self.assertNotIn(pw, out, "nothing is read before the move succeeds")
+        self.assertIn("nothing is held", out)
+        self.assertTrue(self.hold_file(pid).exists(), "the hold is intact for the next try")
+        self.assertIn(pw, self.adm.invite_claim(self.ann, pid))
+
+    def test_password_is_in_no_post_journal_or_log(self):
+        r, pw, uid = self.pressed()
+        pid = self.request_post()
+        shown = [self.adm.invite_claim(self.carol, pid), self.adm.invite_claim(self.bob, pid),
+                 self.adm.invite_status("carol"), json.dumps(r["update"]), self.invite("carol")]
+        self.adm.invite_claim(self.ann, pid)
+        shown.append(self.adm.invite_claim(self.ann, pid))
+        self.sweep(time.time() + 25 * 3600)                    # the burn: the replacing value is nobody's either
+        newest = self.c.passwords[uid]
+        for text in (pw, newest):
+            self.assertEqual(self.everywhere(text), [], "a post, the log, the journal or a copy holds it")
+            self.assertFalse(any(text in x for x in shown), "an answer holds it")
+        # a server error that echoes what it was sent (a team step, a channel): the text carried is clean too
+        self.make_edge()
+        self.invite(login="second", email="second@example.test")
+        self.c.fail_with = [(rf"POST /teams/{self.team}/members", 400, "api.x", "cannot add: no way")]
+        r2 = self.press(user=self.ann)
+        pw2 = next(b["password"] for m, p, b in self.c.writes if (m, p) == ("POST", "/users") and b["username"] == "second")
+        self.assertEqual(self.everywhere(pw2), [])
+        self.assertNotIn(pw2, json.dumps(r2))
+
+    def test_a_server_error_that_echoes_the_password_is_scrubbed(self):
+        self.invite()
+        a = next(k for k, v in self.c.channels.items() if v["name"] == "town")
+        pw_holder = {}
+        real = self.c.__class__.__call__
+
+        def spy(c, method, path, body=None):
+            if (method, path) == ("POST", "/users"):
+                pw_holder["pw"] = body["password"]
+            if (method, path) == ("POST", f"/channels/{a}/members") and "pw" in pw_holder:
+                c.fail_with = [(rf"POST /channels/{a}/members", 400, "api.echo", f"bad request {pw_holder['pw']} here")]
+            return real(c, method, path, body)
+        with mock.patch.object(self.c.__class__, "__call__", spy):
+            r = self.press(user=self.ann)
+        pw = pw_holder["pw"]
+        self.assertIn("partial", r["update"]["message"])
+        self.assertEqual(self.everywhere(pw), [], "the server's echo of the value is not carried")
+        self.assertNotIn(pw, json.dumps(r["update"]))
+
+    def test_claim_is_for_the_approver_only(self):
+        _, pw, _ = self.pressed("carol")
+        pid = self.request_post()
+        for who, why in ((self.carol, "the asker"), (self.bob, "a stranger"), (self.dave, "another person")):
+            out = self.adm.invite_claim(who, pid)
+            self.assertNotIn(pw, out, why)
+            self.assertIn("refused", out, why)
+        self.assertTrue(self.hold_file(pid).exists(), "the hold is unchanged by a stranger")
+        refusals = [j for j in self.journal() if j.get("result") == "refused" and j.get("target") == pid]
+        self.assertEqual(len(refusals), 3, "a journal line each, naming the request")
+        self.assertNotIn(pw, json.dumps(refusals))
+        self.assertIn("nothing is held", self.adm.invite_claim(self.ann, "x" * 26), "an unknown request")
+        self.assertIn("request post id is needed", self.adm.invite_claim(self.ann, "no"))
+        self.assertIn(pw, self.adm.invite_claim(self.ann, pid), "the approver still gets it")
+
+    def test_a_late_claim_is_refused_and_the_hold_goes(self):
+        self.env["EDGE_INVITE_HOLD_S"] = "60"
+        self.make_edge()
+        _, pw, _ = self.pressed()
+        pid = self.request_post()
+        self.adm.clock = lambda: time.time() + 61
+        out = self.adm.invite_claim(self.ann, pid)
+        self.assertNotIn(pw, out)
+        self.assertIn("expired", out)
+        self.assertFalse(self.hold_file(pid).exists())
+        self.assertEqual(self.journal()[-1]["result"], "refused")
+        self.assertEqual(self.journal()[-1]["target"], pid)
+
+    def test_a_hold_nobody_claims_is_removed_after_the_window(self):
+        _, pw, _ = self.pressed()
+        pid = self.request_post()
+        self.sweep(time.time() + 100)
+        self.assertTrue(self.hold_file(pid).exists(), "inside the window it stays")
+        self.sweep(time.time() + 901)
+        self.assertFalse(self.hold_file(pid).exists(), "a hold is not left after the window")
+        self.assertNotIn(pw, self.adm.invite_claim(self.ann, pid))
+
+    def test_unchanged_password_is_burned(self):
+        _, pw, uid = self.pressed()
+        t0 = time.time()
+        out = self.sweep(t0 + 3600)
+        self.assertEqual((out["burned"], out["changed"]), (0, 0))
+        self.assertTrue(self.c.sign_in("newbie", pw), "inside the term it still works")
+        out = self.sweep(t0 + 24 * 3600 + 5)
+        self.assertEqual(out["burned"], 1)
+        self.assertIsNone(self.c.sign_in("newbie", pw), "the old password stops working")
+        self.assertIsNotNone(self.made(), "the account stays")
+        j = self.journal()[-1]
+        self.assertEqual((j["result"], j["login"], j["user_id"], j["target"]), ("burned", "newbie", uid, self.request_post()))
+        line = [p["message"] for p in self.c.posts.values() if p["channel_id"] == self.log and "burned" in p["message"]]
+        self.assertEqual(len(line), 1, "one line in the log channel")
+        self.assertIn("@newbie", line[0])
+        self.assertEqual(self.invited(uid)["status"], "burned")
+        puts = [w for w in self.c.writes if w[0] == "PUT" and w[1].endswith("/password")]
+        self.sweep(t0 + 48 * 3600)
+        self.assertEqual([w for w in self.c.writes if w[0] == "PUT" and w[1].endswith("/password")], puts, "once")
+        self.assertEqual([j["result"] for j in self.journal()].count("burned"), 1)
+        self.assertNotEqual(self.c.passwords[uid], pw)
+
+    def test_the_term_is_a_setting(self):
+        self.env["EDGE_INVITE_TTL_H"] = "1"
+        self.make_edge()
+        _, pw, _ = self.pressed()
+        self.assertEqual(self.sweep(time.time() + 1800)["burned"], 0)
+        self.assertEqual(self.sweep(time.time() + 3700)["burned"], 1)
+
+    def test_changed_password_is_recorded(self):
+        _, pw, uid = self.pressed()
+        tok = self.c.sign_in("newbie", pw)
+        self.c.change_password(tok, pw, "my-own-new-pass-1")
+        t0 = time.time()
+        out = self.sweep(t0 + 60)
+        self.assertEqual((out["changed"], out["burned"]), (1, 0))
+        j = self.journal()[-1]
+        self.assertEqual((j["result"], j["login"], j["user_id"]), ("changed", "newbie", uid))
+        self.assertEqual(self.invited(uid)["status"], "changed")
+        self.sweep(t0 + 48 * 3600)                              # past the term: a changed password is never burned
+        self.assertTrue(self.c.sign_in("newbie", "my-own-new-pass-1"), "the person's own password stands")
+        self.assertEqual([w for w in self.c.writes if w[0] == "PUT" and w[1].endswith("/password")], [])
+        self.assertEqual([j["result"] for j in self.journal()].count("changed"), 1)
+
+    def test_a_change_through_users_me_is_recorded(self):
+        """Review of #109 (M6): a client that changes the password through ``PUT /users/me/password`` leaves ``me`` in
+        the audit line instead of the id (probed on Mattermost 12.1.0); the watch recognises both forms."""
+        _, pw, uid = self.pressed()
+        tok = self.c.sign_in("newbie", pw)
+        self.c.change_password(tok, pw, "my-own-new-pass-1", via="me")
+        self.assertEqual([a["action"] for a in self.c.audits[uid]], ["/api/v4/users/me/password"] * 2)
+        out = self.sweep(time.time() + 60)
+        self.assertEqual((out["changed"], out["burned"]), (1, 0))
+        self.assertEqual(self.journal()[-1]["result"], "changed")
+        self.sweep(time.time() + 48 * 3600)
+        self.assertTrue(self.c.sign_in("newbie", "my-own-new-pass-1"), "the person's own password stands")
+
+    def test_a_line_about_another_account_is_not_a_change(self):
+        _, pw, uid = self.pressed()
+        for other in (f"/api/v4/users/{'b' * 26}/password", "/api/v4/users/me/passwords", "/api/v4/users/mex/password"):
+            self.c.audits.setdefault(uid, []).append({"action": other, "extra_info": "completed", "user_id": uid,
+                                                      "create_at": int(time.time() * 1000) + 1000})
+        self.assertEqual(self.sweep(time.time() + 60)["changed"], 0)
+
+    def test_a_change_between_the_read_and_the_burn_is_not_overwritten(self):
+        """Review of #109 (M5): the person changed the password after the audit read of the pass and before the
+        burn's ``PUT``, and the new password was overwritten. The record is read again right before the ``PUT``."""
+        _, pw, uid = self.pressed()
+        line = {"action": f"/api/v4/users/{uid}/password", "extra_info": "completed", "user_id": uid,
+                "create_at": int(time.time() * 1000) + 5000}
+        reads = []
+
+        class Audits(dict):
+            def get(self, key, default=None):
+                reads.append(key)
+                return [] if len(reads) == 1 else [line]            # the person changes it right after the first read
+        self.c.audits = Audits()
+        out = self.sweep(time.time() + 25 * 3600)
+        self.assertEqual(len(reads), 2, "read again right before the PUT")
+        self.assertEqual((out["burned"], out["changed"], out["errors"]), (0, 1, 0))
+        self.assertEqual([w for w in self.c.writes if w[0] == "PUT" and w[1].endswith("/password")], [], "nothing overwritten")
+        self.assertEqual(self.invited(uid)["status"], "changed")
+        self.assertEqual([j["result"] for j in self.journal() if j["result"] in ("changed", "burned")], ["changed"])
+        self.assertFalse([p for p in self.c.posts.values() if "burned" in p["message"]])
+
+    def test_a_watch_that_keeps_failing_tells_the_owner_once(self):
+        """Review of #109 (M7): a permanent 403 or 500 on the audit read was only an edge log line; after
+        ``EDGE_INVITE_WATCH_FAILS`` (6) passes in a row the log channel gets one line naming the account."""
+        _, pw, uid = self.pressed()
+        late = time.time() + 25 * 3600
+        self.c.fail_always = [(rf"GET /users/{uid}/audits", 403)]
+        told = lambda: [p["message"] for p in self.c.posts.values() if "is not being watched" in p["message"]]  # noqa: E731
+        for i in range(5):
+            self.assertEqual(self.sweep(late)["errors"], 1)
+            self.assertEqual(told(), [], f"pass {i + 1}")
+        self.sweep(late)
+        self.assertEqual(len(told()), 1, "the sixth pass tells")
+        self.assertIn("@newbie", told()[0])
+        self.assertIn("403", told()[0])
+        self.assertIn("n***@example.test", told()[0], "the address, masked")
+        self.assertNotIn("newbie@example.test", told()[0].lower())
+        for _ in range(3):
+            self.sweep(late)
+        self.assertEqual(len(told()), 1, "once per account")
+        self.assertEqual([w for w in self.c.writes if w[0] == "PUT" and w[1].endswith("/password")], [], "still not burned")
+        self.assertTrue(self.c.sign_in("newbie", pw))
+        self.assertEqual(self.invited(uid).get("fails"), 9)
+        self.make_edge()                                            # the count is in the record: a restart keeps it
+        self.assertEqual(self.sweep(late)["errors"], 1)
+        self.assertEqual(self.invited(uid).get("fails"), 10)
+        self.c.fail_always = []                                     # the chat answers again: burned, the count is reset
+        self.assertEqual(self.sweep(late)["burned"], 1)
+
+    def test_the_failure_count_is_for_consecutive_passes_and_the_threshold_is_a_setting(self):
+        self.env["EDGE_INVITE_WATCH_FAILS"] = "2"
+        self.make_edge()
+        _, pw, uid = self.pressed()
+        self.c.fail_always = [(rf"GET /users/{uid}/audits", 500)]
+        self.sweep()
+        self.c.fail_always = []
+        self.sweep()                                                # a pass that works resets the count
+        self.assertEqual(self.invited(uid).get("fails"), 0)
+        self.c.fail_always = [(rf"GET /users/{uid}/audits", 500)]
+        self.sweep()
+        self.assertFalse([p for p in self.c.posts.values() if "is not being watched" in p["message"]])
+        self.sweep()
+        self.assertEqual(len([p for p in self.c.posts.values() if "is not being watched" in p["message"]]), 1)
+
+    def test_a_change_on_a_later_page_of_the_audit_record_is_found(self):
+        _, pw, uid = self.pressed()
+        noise = [{"action": f"/api/v4/users/{uid}/other", "extra_info": "completed", "user_id": uid,
+                  "create_at": int(time.time() * 1000) + 10} for _ in range(450)]
+        line = {"action": f"/api/v4/users/{uid}/password", "extra_info": "completed", "user_id": uid,
+                "create_at": int(time.time() * 1000) + 5000}
+        self.c.audits[uid] = noise + [line]
+        self.assertEqual(self.sweep(time.time() + 60)["changed"], 1)
+
+    def test_a_failed_attempt_is_not_a_change(self):
+        _, pw, uid = self.pressed()
+        self.c.audits[uid] = [{"action": f"/api/v4/users/{uid}/password", "extra_info": "attempted", "user_id": uid,
+                               "create_at": int(time.time() * 1000)}]
+        out = self.sweep(time.time() + 25 * 3600)
+        self.assertEqual((out["changed"], out["burned"]), (0, 1), "an attempt alone leaves the password temporary")
+
+    def test_a_change_before_the_account_is_not_a_change(self):
+        _, pw, uid = self.pressed()
+        self.c.audits[uid] = [{"action": f"/api/v4/users/{uid}/password", "extra_info": "completed", "user_id": uid,
+                               "create_at": self.c.users[uid]["create_at"] - 1}]
+        self.assertEqual(self.sweep(time.time() + 25 * 3600)["burned"], 1)
+
+    def test_a_server_error_never_burns_and_never_crashes(self):
+        _, pw, uid = self.pressed()
+        late = time.time() + 25 * 3600
+        self.c.fail_once = [rf"GET /users/{uid}/audits"]
+        out = self.sweep(late)                                       # the read fails: nothing is known, nothing is burned
+        self.assertEqual((out["burned"], out["changed"], out["errors"]), (0, 0, 1))
+        self.assertTrue(self.c.sign_in("newbie", pw))
+        self.assertTrue(any("sweep" in x and "HTTPError" in x for x in self.lines), self.lines)
+        self.c.fail_once = [rf"PUT /users/{uid}/password"]
+        out = self.sweep(late)                                       # the replacement fails: tried again next time
+        self.assertEqual((out["burned"], out["errors"]), (0, 1))
+        self.assertTrue(self.c.sign_in("newbie", pw))
+        self.assertEqual(self.sweep(late)["burned"], 1)
+        self.assertIsNone(self.c.sign_in("newbie", pw))
+
+    def test_the_loop_survives_an_error(self):
+        calls = []
+
+        def sweep(edge, clock=None):
+            calls.append(1)
+            raise OSError("disk")
+        with mock.patch.object(executor, "sweep", sweep):
+            executor.sweep_loop(self.e, sleep=lambda s: None, rounds=3)
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(any("sweep" in x and "OSError" in x for x in self.lines))
+
+    def test_the_sweep_is_registered_as_a_worker(self):
+        import aimost_admin
+        reg = mock.MagicMock()
+        aimost_admin.register(reg)
+        reg.edge_worker.assert_called_once_with(executor.sweep_loop)
+
+    def test_a_sweep_that_is_switched_off_still_removes_a_held_password(self):
+        """Review of #109 (M3): ``EDGE_INVITE_SWEEP_S=0`` was suggested as "never", and then the plain password stayed
+        on disk past its window unless somebody claimed it; the watch is never off and a start of the edge passes once."""
+        self.env["EDGE_INVITE_SWEEP_S"] = "0"
+        self.env["EDGE_INVITE_HOLD_S"] = "0.001"
+        self.make_edge()
+        self.invite()
+        self.press(user=self.ann)
+        self.assertTrue(self.hold_file().exists())
+        time.sleep(0.05)
+        slept = []
+        executor.sweep_loop(self.e, sleep=slept.append, rounds=2)
+        self.assertFalse(self.hold_file().exists(), "the hold is removed by the first pass of the loop")
+        self.assertEqual(slept, [600.0, 600.0], "0 is the default, not 'never'")
+        self.assertTrue(any("EDGE_INVITE_SWEEP_S" in x and "600" in x for x in self.lines), "and the edge log says so")
+
+    def test_the_sweep_interval_is_validated(self):
+        """Review of #109 (M4): ``inf`` or ``nan`` ended the thread silently; a value outside 1..86400 seconds is the
+        default with a log line, and a failing pass or sleep does not end the loop."""
+        for raw, want, logged in (("", 600.0, False), ("30", 30.0, False), ("1", 1.0, False), ("86400", 86400.0, False),
+                                  ("0", 600.0, True), ("-5", 600.0, True), ("0.5", 600.0, True), ("86401", 600.0, True),
+                                  ("inf", 600.0, True), ("-inf", 600.0, True), ("nan", 600.0, True), ("soon", 600.0, True)):
+            self.env["EDGE_INVITE_SWEEP_S"] = raw
+            self.make_edge()
+            before = len(self.lines)
+            slept = []
+            executor.sweep_loop(self.e, sleep=slept.append, rounds=1)
+            self.assertEqual(slept, [want], raw)
+            self.assertEqual(any("EDGE_INVITE_SWEEP_S" in x for x in self.lines[before:]), logged, raw)
+        self.env["EDGE_INVITE_SWEEP_S"] = "inf"
+        self.make_edge()
+        try:
+            executor.sweep_loop(self.e, sleep=lambda s: None, rounds=1)
+        except Exception as e:                                  # pragma: no cover - the review's probe
+            self.fail(f"the worker thread dies: {type(e).__name__}: {e}")
+
+    def test_a_failing_sleep_does_not_end_the_loop(self):
+        calls = []
+
+        def sleep(s):
+            calls.append(s)
+            raise OverflowError("too large")
+        with mock.patch.object(executor.time, "sleep") as real:
+            executor.sweep_loop(self.e, sleep=sleep, rounds=2)
+        self.assertEqual(len(calls), 2, "both rounds ran")
+        self.assertEqual(real.call_count, 2, "a pause is still taken, no busy loop")
+        self.assertTrue(any("sleep: OverflowError" in x for x in self.lines))
+
+    def test_only_an_account_the_edge_made_is_burned(self):
+        old = self.c.user("oldtimer")
+        self.c.passwords[old] = "old-timer-pass-1"
+        _, pw, uid = self.pressed()
+        self.sweep(time.time() + 25 * 3600)
+        self.assertEqual(self.c.passwords[old], "old-timer-pass-1", "an account the edge did not make is not touched")
+        self.assertEqual([w[1] for w in self.c.writes if w[0] == "PUT" and w[1].endswith("/password")], [f"/users/{uid}/password"])
+        # a record that names an account whose file is not its own id is not followed
+        d = self.tmp / "state" / "invited"
+        (d / (old + ".json")).write_text(json.dumps({"user_id": uid, "login": "newbie", "at": 1}))
+        out = self.sweep(time.time() + 25 * 3600)
+        self.assertEqual((self.c.passwords[old], out["errors"], out["burned"]), ("old-timer-pass-1", 0, 0))
+
+    def test_a_failed_team_step_is_not_burned_again(self):
+        self.invite()
+        self.c.fail_once = [rf"POST /teams/{self.team}/members"]
+        self.press(user=self.ann)
+        uid = self.made()["id"]
+        puts = [w for w in self.c.writes if w[1].endswith("/password")]
+        self.assertEqual(len(puts), 1)
+        self.assertEqual(self.sweep(time.time() + 25 * 3600)["burned"], 0, "already replaced, nobody has it")
+        self.assertEqual([w for w in self.c.writes if w[1].endswith("/password")], puts)
+        self.assertFalse(self.hold_file().exists(), "nothing is handed out")
+        self.assertEqual(self.invited(uid)["status"], "replaced")
+
+    def test_audit_reads_are_for_recorded_accounts_only(self):
+        old = self.c.user("oldtimer")
+        i = "a" * 26
+        self.assertTrue(executor.path_ok("GET", f"/users/{i}/audits?page=0&per_page=200", "user-invite"))
+        for act in (None, "bot-create", "posts-delete", "channel-member-add"):
+            self.assertFalse(executor.path_ok("GET", f"/users/{i}/audits", act), act)
+        self.assertFalse(executor.path_ok("GET", f"/users/{i}/audits?x=1", "user-invite"))
+        self.adm.action = "user-invite"
+        with self.assertRaises(executor.Refused):
+            self.adm.api("GET", f"/users/{old}/audits?page=0&per_page=200")
+        self.assertNotIn(("GET", f"/users/{old}/audits?page=0&per_page=200"), self.c.calls, "refused before sending")
+        _, pw, uid = self.pressed()
+        self.adm.action = "user-invite"
+        self.adm.api("GET", f"/users/{uid}/audits?page=0&per_page=200")
+        for m in ("POST", "PUT", "DELETE"):
+            self.assertFalse(executor.path_ok(m, f"/users/{i}/audits", "user-invite"), m)
+
+    def test_a_settled_account_takes_no_more_passwords(self):
+        _, pw, uid = self.pressed()
+        self.sweep(time.time() + 25 * 3600)
+        self.adm.action = "user-invite"
+        with self.assertRaises(executor.Refused):
+            self.adm.api("PUT", f"/users/{uid}/password", {"new_password": "z" * 20})
+
+    # ── group 3: the address, the limits, the journal ─────────────────────────────────────────────────────────────
+    def test_the_mask_and_the_digest(self):
+        self.assertEqual(executor.mask_address("Bob@Example.Org"), "b***@example.org")
+        self.assertEqual(executor.mask_address("x@y.zz"), "x***@y.zz")
+        self.assertEqual(executor.address_digest("Bob@Example.Org"), hashlib.sha256(b"bob@example.org").hexdigest()[:12])
+        self.assertEqual(len(executor.address_digest("a@b.cc")), 12)
+        self.assertNotIn("bob", executor.mask_address("bob@example.org").split("@")[0][1:])
+
+    def test_address_is_masked_in_journal_log_and_errors(self):
+        full = ("newbie@example.test", "Newbie@Example.Test")
+        masked = executor.mask_address("newbie@example.test")
+        digest = executor.address_digest("newbie@example.test")
+        # the account creation fails and the server's words carry the address
+        self.c.fail_with = [("POST /users", 400, "app.user.save.x", "cannot save Newbie@Example.Test: nope")]
+        self.invite("carol")
+        card = self.confirm_post()["message"]
+        r = self.press(user=self.ann)
+        shown = [(self.tmp / "state" / "journal.jsonl").read_text(), "\n".join(self.lines), r.get("ephemeral_text", ""),
+                 r["update"]["message"].replace(card, "")]
+        shown += [p["message"] for p in self.c.posts.values() if p["message"].startswith("admin: user-invite")]
+        for text in shown:
+            for a in full:
+                self.assertNotIn(a, text)
+                self.assertNotIn(a.lower(), text.lower())
+        self.assertIn(masked, shown[0])
+        self.assertIn(digest, shown[0])
+        self.assertTrue(any(masked in t for t in shown[1:]), "the carried error shows the masked form")
+        # a failing channel step with the address in the words
+        self.make_edge()
+        self.c.fail_with = []
+        self.invite("carol", login="other", email="Other@Example.Test")
+        ch = next(k for k, v in self.c.channels.items() if v["name"] == "town")
+        self.c.fail_with = [(rf"POST /channels/{ch}/members", 400, "api.y", "no way for Other@Example.Test")]
+        card = self.confirm_post()["message"]
+        r = self.press(user=self.ann)
+        for text in ((self.tmp / "state" / "journal.jsonl").read_text(), "\n".join(self.lines),
+                     r["update"]["message"].replace(card, ""), json.dumps(r.get("ephemeral_text"))):
+            self.assertNotIn("other@example.test", text.lower())
+        # the lines of the journal carry the masked address and the digest; the answer to the asker too
+        j = self.journal()
+        self.assertEqual({x["address"] for x in j if x.get("result") == "ordered"}, {masked, executor.mask_address("other@example.test")})
+        done = [x for x in j if x.get("result") in ("done", "partial")]
+        self.assertTrue(all(x.get("address") and len(x.get("digest", "")) == 12 for x in done), done)
+        self.assertNotIn("example.test", "".join(str(self.invite("carol", email="x@y.zz"))))
+        # the in-use refusal and the validation texts do not carry it either
+        c = self.c
+        c("POST", "/users", {"username": "bob2", "email": "bob2@example.test", "password": "pw-bob2-1234"})
+        out = self.invite(email="bob2@example.test", login="fresh")
+        self.assertNotIn("bob2@example.test", out)
+        self.assertNotIn("bob2@example.test", (self.tmp / "state" / "journal.jsonl").read_text())
+        self.assertEqual(self.refusals()[-1]["address"], executor.mask_address("bob2@example.test"))
+        # the copy before: the address is masked there too
+        for f in (self.tmp / "state" / "backup").iterdir():
+            self.assertNotIn("example.test@", f.read_text())
+            self.assertNotRegex(f.read_text(), r"[a-z0-9]+@example\.test")
+
+    def test_a_journal_line_of_the_action_is_masked_at_the_write(self):
+        self.adm.addrs.add("newbie@example.test")
+        self.adm.journal(action="user-invite", result="refused", why="the chat said: no Newbie@Example.Test here")
+        self.adm.journal(action="user-invite", result="refused", why="a stray other@example.org in a text")
+        text = (self.tmp / "state" / "journal.jsonl").read_text()
+        self.assertNotIn("ewbie@", text)
+        self.assertNotIn("other@", text, "an address nobody told the edge about is masked too")
+        self.assertIn(executor.address_digest("newbie@example.test"), text)
+
+    def test_the_open_card_limit_is_counted_from_the_journal(self):
+        for i in range(3):
+            self.assertIn("dry run ready", self.invite("carol", login=f"n{i}", email=f"n{i}@example.test"))
+        posts = len(self.c.posts)
+        out = self.invite("carol", login="n3", email="n3@example.test")
+        self.assertIn("3 open", out)
+        self.assertEqual(len(self.cards()), 3, "no fourth card")
+        self.assertEqual(len(self.c.posts), posts, "no request post either")
+        last = self.refusals()[-1]
+        self.assertIn("EDGE_INVITE_OPEN_MAX", last["why"])
+        self.assertEqual(last["origin"], "carol")
+        self.make_edge()                                              # a restart does not reset it
+        self.assertIn("3 open", self.invite("carol", login="n3", email="n3@example.test"))
+        self.assertIn("dry run ready", self.invite("dave", login="d1", email="d1@example.test"), "another asker has their own")
+        # pressing one (or declining) frees a place
+        self.press(post=self.cards()[0], user=self.ann)
+        self.assertIn("dry run ready", self.invite("carol", login="n3", email="n3@example.test"))
+        self.assertIn("3 open", self.invite("carol", login="n4", email="n4@example.test"))
+        self.press(post=self.cards()[1], user=self.ann, answer="no")
+        self.assertIn("dry run ready", self.invite("carol", login="n4", email="n4@example.test"))
+        # an expired card frees a place
+        self.assertIn("3 open", self.invite("carol", login="n5", email="n5@example.test"))
+        self.adm.clock = lambda: time.time() + 16 * 60
+        self.assertIn("dry run ready", self.invite("carol", login="n5", email="n5@example.test"))
+
+    def test_the_open_limit_is_a_setting(self):
+        self.env["EDGE_INVITE_OPEN_MAX"] = "1"
+        self.make_edge()
+        self.assertIn("dry run ready", self.invite("carol", login="n0", email="n0@example.test"))
+        self.assertIn("1 open", self.invite("carol", login="n1", email="n1@example.test"))
+
+    def test_limits_are_counted_from_the_journal(self):
+        self.env["EDGE_INVITE_DAILY_MAX"] = "2"
+        self.make_edge()
+        for i in range(2):
+            self.invite("carol", login=f"p{i}", email=f"p{i}@example.test")
+            self.press(post=self.cards()[-1], user=self.ann)
+        self.assertEqual(len([u for u in self.c.users.values() if u["username"].startswith("p")]), 2)
+        n = len(self.cards())
+        out = self.invite("dave", login="p2", email="p2@example.test")
+        self.assertIn("2 accounts", out)
+        self.assertEqual(len(self.cards()), n, "no card for a refused request")
+        self.assertIn("EDGE_INVITE_DAILY_MAX", self.refusals()[-1]["why"])
+        self.make_edge()                                              # a restart does not reset it
+        self.assertIn("2 accounts", self.invite("dave", login="p2", email="p2@example.test"))
+        self.adm.clock = lambda: time.time() + 25 * 3600              # a day later
+        self.assertIn("dry run ready", self.invite("dave", login="p2", email="p2@example.test"))
+
+    def test_the_daily_limit_holds_at_the_press_too(self):
+        self.env["EDGE_INVITE_DAILY_MAX"] = "1"
+        self.make_edge()
+        self.invite("carol", login="q0", email="q0@example.test")
+        self.invite("dave", login="q1", email="q1@example.test")
+        first, second = self.cards()
+        self.press(post=first, user=self.ann)
+        r = self.press(post=second, user=self.ann)
+        self.assertIn("EDGE_INVITE_DAILY_MAX", r["ephemeral_text"])
+        self.assertIsNone(self.made("q1"))
+        used = self.tmp / "state" / "used"
+        self.assertEqual(len(list(used.iterdir())), 1, "the refused press spent nothing")
+        self.adm.clock = lambda: time.time() + 25 * 3600
+        self.assertIn("done", self.press(post=second, user=self.ann)["update"]["message"])
+
+    def test_a_taken_plus_address_is_refused(self):
+        """Review of #109 (M9): the address goes into the path with ``+`` as ``%2B``; the check was run against a fake
+        that did not decode it, so a taken plus-address was checked nowhere."""
+        self.c.users[self.c.user("plusser")]["email"] = "bob+tag@corp.test"
+        out = self.invite("carol", login="fresh", email="Bob+Tag@Corp.Test")
+        self.assertIn(self.COMMON, out)
+        self.assertIn("address in use", self.refusals()[-1]["why"])
+        self.assertEqual(self.cards(), [])
+        self.assertIn("/users/email/bob%2Btag@corp.test", [p for m, p in self.c.calls if p.startswith("/users/email/")])
+
+    def test_every_refusal_is_a_journal_line(self):
+        self.env["EDGE_INVITE_OPEN_MAX"] = "0"
+        self.make_edge()
+        self.invite("carol")
+        self.assertEqual(len(self.refusals()), 1)
+        self.assertEqual(self.refusals()[0]["action"], "user-invite")
+        self.assertEqual(self.cards(), [])
+
+    def log_requests(self):
+        return [p for p in self.c.posts.values() if p["channel_id"] == self.log and (p["props"] or {}).get(P("admin"))]
+
+    def taken(self, n):
+        """``n`` accounts whose addresses are ``x<i>@corp.test``: what an asker would probe."""
+        for i in range(n):
+            self.c.users[self.c.user(f"exists{i}")]["email"] = f"x{i}@corp.test"
+
+    def test_a_refusal_of_the_dry_run_leaves_no_request_post_and_no_address(self):
+        """Review of #109 (S1): the dry run's refusals ("already in use") posted a request with the full address into
+        the log channel and counted nowhere — an asker could probe without limit and leave every address there."""
+        self.taken(2)
+        for i in range(2):
+            self.assertIn(self.COMMON, self.invite("carol", login=f"fresh{i}", email=f"x{i}@corp.test"))
+        self.assertEqual(self.log_requests(), [], "no request post for a refusal")
+        self.assertNotIn("@corp.test", json.dumps(list(self.c.posts.values())), "the address is in no post")
+        self.assertEqual(self.cards(), [])
+        self.assertEqual([j["result"] for j in self.journal()], ["refused", "refused"], "the journal has the refusals only")
+        j = self.refusals()[0]
+        self.assertEqual((j["origin"], j["stage"], j["address"]), ("carol", "dry-run", "x***@corp.test"))
+        self.assertIn("address in use", j["why"], "the journal keeps the precise reason")
+        self.assertNotIn("x0@corp.test", json.dumps(self.journal()))
+        self.assertIn("refused", self.adm.invite_status("carol"), "the asker sees them in status")
+
+    def test_refusals_are_limited_per_asker(self):
+        """Review of #109 (S1): a listed asker probes addresses by the refusals; each asker has
+        ``EDGE_INVITE_REFUSED_MAX`` (10) of them in 24 hours, and past it the answer is the same for a taken and a free
+        address, so nothing is learned from it."""
+        self.env["EDGE_INVITE_REFUSED_MAX"] = "3"
+        self.make_edge()
+        self.taken(5)
+        answers = [self.invite("carol", login=f"fresh{i}", email=f"x{i}@corp.test") for i in range(5)]
+        free = self.invite("carol", login="fresh9", email="nobody@corp.test")
+        self.assertTrue(all(self.COMMON in a for a in answers[:3]), answers)
+        for a in answers[3:] + [free]:
+            self.assertIn("too many invitation requests today", a)
+            self.assertNotIn("in use", a)
+            self.assertEqual(a, free, "a taken and a free address are answered alike")
+        self.assertEqual(self.log_requests(), [], "no request post, no card")
+        self.assertEqual(len(self.refusals()), 6, "every refusal is a line")
+        self.assertIn("EDGE_INVITE_REFUSED_MAX", self.refusals()[-1]["why"])
+        for i in list(range(5)) + ["nobody"]:
+            self.assertNotIn(f"x{i}@corp.test" if i != "nobody" else "nobody@corp.test", json.dumps(self.journal()))
+        n = len(self.refusals())
+        self.make_edge()                                                # a restart does not reset it
+        self.assertIn("too many", self.invite("carol", login="fresh9", email="nobody@corp.test"))
+        self.assertEqual(len(self.refusals()), n + 1)
+        self.assertIn("dry run ready", self.invite("dave", login="d1", email="d1@example.test"), "another asker has their own")
+        self.adm.clock = lambda: time.time() + 25 * 3600                # a day later
+        self.assertIn("dry run ready", self.invite("carol", login="fresh9", email="nobody@corp.test"))
+
+    def test_only_refusals_that_tell_something_count(self):
+        """A typo (a bad address, a guest role) reveals nothing about the server and does not use up the day."""
+        self.env["EDGE_INVITE_REFUSED_MAX"] = "1"
+        self.make_edge()
+        for _ in range(3):
+            self.assertIn("one address", self.invite("carol", email="no-at-sign"))
+            self.assertIn("guest", self.invite("carol", role="guest"))
+        self.assertIn("dry run ready", self.invite("carol"))
+
+    def test_the_refusal_limit_defaults_to_ten(self):
+        self.taken(11)
+        outs = [self.invite("carol", login=f"fresh{i}", email=f"x{i}@corp.test") for i in range(11)]
+        self.assertEqual([("in use" in o) for o in outs], [True] * 10 + [False])
+        self.assertIn("too many", outs[-1])
+
+    def test_status_lists_only_the_askers_own(self):
+        self.invite("carol", login="c1", email="c1@example.test")
+        self.press(post=self.cards()[-1], user=self.ann)
+        self.invite("carol", role="guest")
+        self.invite("dave", login="d1", email="d1@example.test")
+        self.invite("carol", email="c1@example.test", login="again")
+        out = self.adm.invite_status("carol")
+        rows = [x for x in out.splitlines() if x.startswith("- ")]
+        self.assertEqual(len(rows), 3, out)
+        self.assertTrue(any("created" in x and "`c***@example.test`" in x for x in rows), rows)
+        self.assertTrue(any("refused" in x and "guest accounts" in x for x in rows), rows)
+        self.assertTrue(any("refused" in x and self.COMMON in x for x in rows), "the asker sees the common text")
+        self.assertNotIn("address in use", out)
+        self.assertNotIn("d1", out)
+        self.assertNotIn("dave", out)
+        self.assertNotIn("c1@example.test", out)
+        d = self.adm.invite_status("dave")
+        self.assertIn("recorded", d)
+        self.assertNotIn("c1", d)
+        self.assertIn("Nothing recorded", self.adm.invite_status("bob"))
+        # the later states: the password changed, burned
+        tok = self.c.sign_in("c1", self.created_password())
+        self.c.change_password(tok, self.created_password(), "c1-own-new-pass")
+        self.sweep(time.time() + 60)
+        self.assertIn("password changed", self.adm.invite_status("carol"))
+        self.invite("carol", login="c2", email="c2@example.test")
+        self.press(post=self.cards()[-1], user=self.ann)
+        self.sweep(time.time() + 26 * 3600)
+        self.assertIn("password burned", self.adm.invite_status("carol"))
+        self.assertIn("recorded", self.adm.invite_status("dave"))
+
+
+class FakeChatFacts(unittest.TestCase):
+    """The fake server answers about an account the edge makes the way the real one did (user-invite design, probe of
+    04.12; the same facts are asserted over the real server by `UserInvite.test_probe`)."""
+
+    def setUp(self):
+        self.c = Chat()
+
+    def make(self, name="bob", email="Bob@Example.Test", password="pw-bob-1234"):
+        return self.c("POST", "/users", {"username": name, "email": email, "password": password})
+
+    def refusal(self, call, *a, **k):
+        try:
+            call(*a, **k)
+        except Exception as e:
+            return e.code, json.loads(e.read())["id"]
+        self.fail("the server accepted it")
+
+    def test_an_address_in_the_path_is_decoded(self):
+        """Review of #109 (M9): the fake did not decode ``%2B``, so a taken plus-address was never found."""
+        self.make(name="plus", email="Bob+Tag@Example.Test")
+        for path in ("/users/email/bob%2Btag@example.test", "/users/email/BOB%2BTAG@EXAMPLE.TEST",
+                     "/users/email/bob%2Btag%40example.test"):
+            self.assertEqual(self.c("GET", path)["username"], "plus", path)
+        self.assertEqual(self.refusal(self.c, "GET", "/users/email/bob%2Bother@example.test"),
+                         (404, "app.user.missing_account.const"))
+
+    def test_audits_are_paged(self):
+        """Review of #109 (M9): the fake ignored ``page`` and ``per_page``; the real record is paged."""
+        uid = self.make()["id"]
+        self.c.audits[uid] = [{"action": f"/a/{i}", "extra_info": "completed", "create_at": i} for i in range(450)]
+        pages = [self.c("GET", f"/users/{uid}/audits?page={n}&per_page=200") for n in range(4)]
+        self.assertEqual([len(x) for x in pages], [200, 200, 50, 0])
+        self.assertEqual([x["action"] for x in pages[2]][:1], ["/a/400"])
+        self.assertEqual(len(self.c("GET", f"/users/{uid}/audits?per_page=10")), 10)
+        self.assertEqual(len(self.c("GET", f"/users/{uid}/audits")), 60, "the server's default page")
+
+    def test_an_account_signs_in_with_its_password(self):
+        u = self.make()
+        self.assertEqual(u["email"], "bob@example.test", "the address is stored lower-cased")
+        self.assertTrue(self.c.sign_in("bob", "pw-bob-1234"))
+        self.assertTrue(self.c.sign_in("bob@example.test", "pw-bob-1234"), "the address is a login too")
+        self.assertIsNone(self.c.sign_in("bob", "pw-bob-12345"))
+
+    def test_a_taken_address_or_login(self):
+        self.make()
+        self.assertEqual(self.refusal(self.make, name="bob2", email="BOB@example.test"),
+                         (400, "app.user.save.email_exists.app_error"))
+        self.assertEqual(self.refusal(self.make, name="BOB", email="x@example.test"),
+                         (400, "app.user.save.username_exists.app_error"))
+        self.assertEqual(self.refusal(self.make), (400, "app.user.save.username_exists.app_error"), "the login first")
+        self.assertEqual(self.refusal(self.make, name="n", email="nomail"), (400, "model.user.is_valid.email.app_error"))
+        self.assertEqual(self.c("GET", "/users/email/BOB@example.test")["username"], "bob")
+        self.assertEqual(self.refusal(self.c, "GET", "/users/email/no@example.test"),
+                         (404, "app.user.missing_account.const"))
+        self.assertEqual(self.refusal(self.c, "GET", "/users/username/nobody"),
+                         (404, "app.user.get_by_username.app_error"))
+
+    def test_the_password_rule(self):
+        for n, code in ((7, "model.user.is_valid.pwd_min_length.app_error"), (73, "model.user.is_valid.pwd_max_length.app_error")):
+            self.assertEqual(self.refusal(self.make, password="a" * n), (400, code))
+        self.make(password="a" * 72)
+        rule = self.c("GET", "/config")["PasswordSettings"]
+        self.assertEqual((rule["MinimumLength"], rule["Symbol"]), (8, False))
+
+    def test_a_change_and_a_replacement_end_sessions(self):
+        uid = self.make()["id"]
+        a, b = self.c.sign_in("bob", "pw-bob-1234"), self.c.sign_in("bob", "pw-bob-1234")
+        self.c.change_password(a, "pw-bob-1234", "pw-bob-new-1")
+        self.assertTrue(self.c.alive(a))
+        self.assertFalse(self.c.alive(b), "the person's change ends the other sessions")
+        self.assertIsNone(self.c.sign_in("bob", "pw-bob-1234"))
+        self.assertEqual([x["extra_info"] for x in self.c("GET", f"/users/{uid}/audits")], ["completed", "attempted"])
+        self.assertNotIn("last_password_update", self.c("GET", f"/users/{uid}"), "hidden from an admin")
+        self.c("PUT", f"/users/{uid}/password", {"new_password": "random-nobody-knows"})
+        self.assertFalse(self.c.alive(a), "the replacement ends all of them")
+        self.assertIsNone(self.c.sign_in("bob", "pw-bob-new-1"))
+        self.assertEqual(len(self.c("GET", f"/users/{uid}/audits")), 2, "the edge's own set is not the person's line")

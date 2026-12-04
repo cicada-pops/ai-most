@@ -5,7 +5,7 @@
 The [edge](../../../../../docs/glossary.md#edge) SHALL accept `user-invite` only from a request it formed itself from a slash command: the [origin](../../../../../docs/glossary.md#origin) is the user the callback carried, and the request post MUST be authored by the edge's own bot.
 A request that arrives through `aimost admin request`, from any other bot, from a session or from a file SHALL be refused with a `refused` [journal](../../../../../docs/glossary.md#journal) line and no card — so a turn started by a peer's post, which may only read, cannot create a person.
 The execution SHALL happen only on a press by a [confirmer](../../../../../docs/glossary.md#confirmer) on that card, within the window, once, under the fingerprint rules of every admin action; the fingerprint covers the address, the login, the role and the channels.
-The card SHALL show who asks, the login, the address, the role, the channels, that the account is created at once with a one-time password handed to the one who presses and that the person is asked in words to change it at the first sign-in (the server cannot force it), that **no rollback exists**, and who can press.
+The card SHALL show who asks, the login, the address, the role, the channels, that the account is created at once with a [one-time password](../../../../../docs/glossary.md#one-time-password) handed to the one who presses and that the person is asked in words to change it at the first sign-in (the server cannot force it), that **no rollback exists**, and who can press.
 A press by the origin itself SHALL be refused, without spending the card, unless the origin is the edge owner (`EDGE_OWNER`).
 
 #### Scenario: a request from a session is not a card
@@ -29,7 +29,13 @@ The password SHALL be delivered once, in the answer to the press — an ephemera
 The password MUST NOT appear in any post, journal line, edge log, error text or answer to the asker; a second claim, a claim by anyone else and a late claim SHALL be refused with a journal line naming the request, never the value.
 The approver tells the person the password outside the chat and asks them to change it at the first sign-in, because the server has no way to force a change; the card and the answer to the press say both.
 The generated password SHALL be at least 12 characters and satisfy `PasswordSettings`, whose minimum length the chat host sets to 8 with no other rule.
-After `done` the edge SHALL keep the account in its state as having a temporary password (the login, the user id, the time) and SHALL watch it: when the person's `last_password_update` moves, the journal gets `changed`; when `EDGE_INVITE_TTL_H` (default 24) passes without that, the edge SHALL replace the password with a random one nobody sees (`PUT /users/{id}/password`), record `burned`, and post one line in the log channel — the account stays, and an operator gives the person a new start.
+After `done` the edge SHALL keep the account in its state as having a temporary password (the login, the user id, the time) and SHALL watch it.
+The person's own change is the line `/api/v4/users/{id}/password` (or `/api/v4/users/me/password`, the path as the client sent it) with `completed` in the account's audit record (`GET /users/{id}/audits`, read with the edge's own token) dated after the account's creation: when it is found, the journal gets `changed`.
+When `EDGE_INVITE_TTL_H` (default 24) passes without such a line, the edge SHALL replace the password with a random one nobody sees (`PUT /users/{id}/password`), record `burned`, and post one line in the log channel — the account stays, and an operator gives the person a new start.
+A server error while reading the record SHALL leave the account for the next pass: an account whose state is unknown is never burned.
+The audit record SHALL be read again right before the burn's `PUT`, and a `completed` line found then SHALL record `changed` and skip the burn.
+After `EDGE_INVITE_WATCH_FAILS` (default 6) passes in a row that failed for one account the edge SHALL post one line in the log channel naming the account (the login and the masked address) and the last answer, once per account, and SHALL still not burn it.
+The watch SHALL pass once when the edge starts, which also removes every hold past `EDGE_INVITE_HOLD_S`, and then every `EDGE_INVITE_SWEEP_S` seconds (default 600; a value that is not a finite number from 1 to 86400, `0` included, is the default with a line in the edge log, so the watch is never off); a pass or a pause that fails SHALL be a log line and SHALL NOT end the watch.
 
 #### Scenario: the approver takes the password once
 - **WHEN** a confirmer presses ✅ and later calls `/user invite claim <request post id>` within 15 minutes, twice
@@ -42,20 +48,35 @@ Test: `tests/test_admin.py` (UserInvite.test_password_goes_to_the_approver_once,
 Test: `tests/test_admin.py` (UserInvite.test_claim_is_for_the_approver_only) — NEW
 
 #### Scenario: the person never signs in
-- **WHEN** 24 hours pass and the account's `last_password_update` has not moved
+- **WHEN** 24 hours pass and the account's audit record holds no `completed` line of the person's own password change after the account's creation
 - **THEN** the temporary password is replaced by a random one, the journal says `burned`, the log channel has one line; the account is still there
-Test: `tests/test_admin.py` (UserInvite.test_unchanged_password_is_burned, UserInvite.test_changed_password_is_recorded) — NEW
+Test: `tests/test_admin.py` (UserInvite.test_unchanged_password_is_burned, UserInvite.test_changed_password_is_recorded, UserInvite.test_a_server_error_never_burns_and_never_crashes) — NEW
+
+#### Scenario: the person changes the password through `me`
+- **WHEN** the person changes the password through `PUT /users/me/password`, or right after the pass's first read and before the burn
+- **THEN** the journal says `changed` and nothing is overwritten
+Test: `tests/test_admin.py` (UserInvite.test_a_change_through_users_me_is_recorded, UserInvite.test_a_line_about_another_account_is_not_a_change, UserInvite.test_a_change_between_the_read_and_the_burn_is_not_overwritten), `tests/test_admin_it.py` (UserInvite.test_probe_a_change_through_users_me, UserInvite.test_the_watch_on_a_real_server) — NEW
+
+#### Scenario: the watch cannot read an account
+- **WHEN** the audit read of one account answers 403 on six passes in a row
+- **THEN** one line in the log channel names the account and the answer; nothing is burned; later passes post nothing more
+Test: `tests/test_admin.py` (UserInvite.test_a_watch_that_keeps_failing_tells_the_owner_once, UserInvite.test_the_failure_count_is_for_consecutive_passes_and_the_threshold_is_a_setting) — NEW
+
+#### Scenario: the sweep is switched off or set to nonsense
+- **WHEN** `EDGE_INVITE_SWEEP_S` is `0`, `inf`, `nan` or text, and a hold is past its window
+- **THEN** the edge log says the default 600 is used, the first pass at the start removes the hold, and the watch goes on
+Test: `tests/test_admin.py` (UserInvite.test_a_sweep_that_is_switched_off_still_removes_a_held_password, UserInvite.test_the_sweep_interval_is_validated, UserInvite.test_a_failing_sleep_does_not_end_the_loop) — NEW
 
 ### Requirement: The first version creates members only
 A `member` SHALL be a team member, with no channel required, created by `POST /users` and added by `POST /teams/{id}/members`.
 `--role` SHALL be given; `guest` SHALL be refused before any card with the message that guest accounts need a licensed server edition and are not offered, and any other value SHALL be refused naming `member` as the only role.
-The channels SHALL be public channels of the command's team that exist at the dry run; a private channel, a channel of another team and more than 10 channels SHALL be refused ("ask a member of that channel" for a private one).
+The channels SHALL be public channels of the command's team that exist at the dry run; a private channel, a channel of another team and more than 10 distinct channels (a channel named twice counts once) SHALL be refused ("ask a member of that channel" for a private one).
 When the team step fails after the account was created, the password SHALL NOT be handed out, SHALL be replaced by a random one at once, and the result SHALL be `error` naming the account that exists without a team, for an operator to remove; a failure only at a channel SHALL be `partial N of M`, the password handed out as usual.
 
 #### Scenario: a guest is refused
 - **WHEN** a request has `--role guest`
 - **THEN** refused before the card: "guest accounts are not offered on this server — `--role member`", nothing recorded but a `refused` journal line
-Test: `tests/test_admin.py` (UserInvite.test_guest_is_refused_clearly, UserInvite.test_channels_are_public_and_few), `tests/test_commands.py` (UserInvite.test_usage_and_refusals) — NEW
+Test: `tests/test_admin.py` (UserInvite.test_guest_is_refused_clearly, UserInvite.test_channels_are_public_and_few, UserInvite.test_channels_are_deduplicated_before_they_are_counted), `tests/test_commands.py` (UserInvite.test_usage_and_refusals) — NEW
 
 #### Scenario: the team step fails
 - **WHEN** adding the new account to the team answers an error after the account was created
@@ -64,22 +85,29 @@ Test: `tests/test_admin.py` (UserInvite.test_a_failed_team_step_leaves_no_reach)
 
 ### Requirement: A person who is already in the chat is not created again
 The dry run SHALL read the address and the login with the edge's own rights and refuse when either belongs to an account, active or deactivated, naming the way out: `channel-member-add` for a person already in the chat, an operator for a deactivated one.
-The answer to the asker SHALL be the same for a taken address and for a taken login ("that address or login is already in use"), so a request cannot be used to learn which addresses have accounts; the journal and the card keep the precise reason.
+The answer to the asker SHALL be the same for a taken address and for a taken login ("that address or login is already in use"), so a request cannot be used to learn which addresses have accounts; the journal keeps the precise reason.
 The login SHALL be one `NAME` login and not a reserved one; the address SHALL be one address as in "The address is personal data".
 
 #### Scenario: the address has an account
 - **WHEN** alice asks for `bob@example.org` and the server already has a user with that address
 - **THEN** the asker's answer is the common one; the journal line names "address in use"; no card
-Test: `tests/test_admin.py` (UserInvite.test_existing_person_is_refused_the_same_way) — NEW
+Test: `tests/test_admin.py` (UserInvite.test_existing_person_is_refused_the_same_way, UserInvite.test_a_taken_plus_address_is_refused), `tests/test_admin_it.py` (UserInvite.test_probe_a_plus_address) — NEW
 
 ### Requirement: Creating people is rate-limited
 `user-invite` SHALL refuse the request when its asker already has `EDGE_INVITE_OPEN_MAX` (default 3) cards not yet pressed or expired, or when `EDGE_INVITE_DAILY_MAX` (default 10) accounts have been created in the last 24 hours on this server, each time with a `refused` journal line naming the limit.
+`user-invite` SHALL also refuse the request, with the answer "too many invitation requests today" (the same for a taken and a free address) and a `refused` journal line naming the limit, when its asker already has `EDGE_INVITE_REFUSED_MAX` (default 10) `refused` journal lines of the dry run (`stage: dry-run`) in the last 24 hours.
+The dry run SHALL run before the request post is written: a request it refuses MUST leave no request post, so the address does not accumulate in the log channel, and no card.
 A refused request MUST NOT post a card, and the limits MUST be counted from the journal, so a restart does not reset them.
 
 #### Scenario: a fourth open card
 - **WHEN** alice has three unpressed cards and asks again
 - **THEN** refused: the limit of open requests; no fourth card
 Test: `tests/test_admin.py` (UserInvite.test_limits_are_counted_from_the_journal) — NEW
+
+#### Scenario: probing addresses
+- **WHEN** alice asks eleven times for addresses that already have accounts
+- **THEN** the first ten are answered "already in use" with no request post and no card, each with a `refused` journal line of the dry run; the eleventh and every later one, for a taken or a free address, is answered "too many invitation requests today"
+Test: `tests/test_admin.py` (UserInvite.test_a_refusal_of_the_dry_run_leaves_no_request_post_and_no_address, UserInvite.test_refusals_are_limited_per_asker, UserInvite.test_only_refusals_that_tell_something_count, UserInvite.test_the_refusal_limit_defaults_to_ten) — NEW
 
 ### Requirement: The address is personal data and is masked outside the card
 The address SHALL be checked as one address (one `@`, no whitespace, control or invisible characters, at most 254 characters, lower-cased) and SHALL appear in full only on the request card and the request post, which live in the private log channel.
@@ -100,13 +128,13 @@ For one request the journal SHALL hold `ordered` (the asker), `started` (the con
 Test: `tests/test_admin.py` (UserInvite.test_status_lists_only_the_askers_own) — NEW
 
 ### Requirement: An invitation touches only its own paths
-The API paths open to `user-invite` SHALL be `GET /config` (the password rule), `GET /users/email/<address>`, `GET /users/username/<login>`, `POST /users`, `PUT /users/{id}/password`, `POST /teams/{id}/members`, `POST /channels/{id}/members`, `GET /users/{id}`, and the reads the plan already uses; deactivating or deleting a person, a role change, `PUT /users/{id}` and any password path for another action MUST NOT be open to it.
-`PUT /users/{id}/password` SHALL be sent only for an account this edge created and recorded as having a temporary password.
+The API paths open to `user-invite` SHALL be `GET /config` (the password rule), `GET /users/email/<address>`, `GET /users/username/<login>`, `POST /users`, `PUT /users/{id}/password`, `POST /teams/{id}/members`, `POST /channels/{id}/members`, `GET /users/{id}`, `GET /users/{id}/audits` (read-only), and the reads the plan already uses; deactivating or deleting a person, a role change, `PUT /users/{id}` and any password path for another action MUST NOT be open to it.
+`PUT /users/{id}/password` and `GET /users/{id}/audits` SHALL be sent only for an account this edge created and recorded as having a temporary password; an account whose password was changed or replaced is no longer open to them.
 
 #### Scenario: the edge cannot touch an old account
 - **WHEN** a request would set a password for an account the edge did not create
 - **THEN** refused before sending
-Test: `tests/test_admin.py` (UserInvite.test_calls_stay_on_the_invitation_paths, UserInvite.test_a_password_is_set_only_for_its_own_account, Refusals.test_api_paths) — NEW
+Test: `tests/test_admin.py` (UserInvite.test_calls_stay_on_the_invitation_paths, UserInvite.test_a_password_is_set_only_for_its_own_account, UserInvite.test_audit_reads_are_for_recorded_accounts_only, Refusals.test_api_paths) — NEW
 
 ### Requirement: Creating a person is proven over a real server
 The whole chain SHALL be run against the disposable Mattermost: the command, the card, the press as the chat server makes it, the account made, a sign-in with the delivered password, the team and channel membership, the burn of an unchanged password, and the journal.

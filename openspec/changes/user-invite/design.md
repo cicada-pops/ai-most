@@ -44,8 +44,15 @@ Why not a post, a direct message or the log channel: any of them is stored by th
 ### D4. The password is temporary by construction: watched, then burned
 
 The server has no API to force a password change at the first sign-in (the operator's check of 04.12), so the person is asked in words: the card and the answer to the press tell the approver to say so, and the edge watches as the safety net.
-It keeps the created account in its state as having a temporary password, and a sweep (`EDGE_INVITE_SWEEP_S`, default 600) reads the user's `last_password_update`: when it moves the journal says `changed`.
-When `EDGE_INVITE_TTL_H` (24) passes without a change, the edge sets a random password nobody sees (`PUT /users/{id}/password`) and records `burned`; the account stays, the person asks an operator, and a password that lives forever in someone's notes does not exist.
+It keeps the created account in its state as having a temporary password, and a sweep (`EDGE_INVITE_SWEEP_S`, default 600) looks for the person's own change.
+The sweep passes once when the edge starts (it removes the holds past their window too) and is never off: a value that is not a finite number from 1 to 86400 seconds, `0` included, is the default with a line in the edge log.
+The signal is the person's audit record, `GET /users/{id}/audits` read with the edge's own token: the person's own `/api/v4/users/{id}/password` line with `completed`, dated after the account's creation, means "changed" and the journal says `changed`; the edge's own `PUT /users/{id}/password` leaves no line there (the probe of 04.12, below).
+The line holds the path as the client sent it, so a change through `PUT /users/me/password` leaves `/api/v4/users/me/password` in the person's own record: both forms count (the probe of 04.12, below).
+The server hides `last_password_update` of another person from every admin token, so that field cannot be the signal.
+When `EDGE_INVITE_TTL_H` (24) passes without such a line, the edge sets a random password nobody sees (`PUT /users/{id}/password`) and records `burned`; the account stays, the person asks an operator, and a password that lives forever in someone's notes does not exist.
+A server error while reading the record leaves the account for the next pass, because burning an account whose state is unknown could lock out a person who did change it.
+The record is read once more right before the burn's `PUT`, and the burn is skipped (`changed`) when a `completed` line appeared; what stays open is the one request between that last read and the `PUT`, in which a change by the person is overwritten and the person asks an operator for a new start.
+A pass that fails for an account (a 403 or a 500 on its audit record that does not go away) is counted in the account's record; after `EDGE_INVITE_WATCH_FAILS` (6) passes in a row the edge posts one line in the log channel naming the account (the login and the masked address), the request and the last answer, once per account, and goes on not burning it; a pass that works resets the count.
 This is the edge's own housekeeping of a credential it issued, not a password reset feature: the path is open only for accounts this edge created and recorded (Q4 asks whether the burn is wanted).
 
 ### D5. The bot's rights: the closed path list is the only boundary
@@ -79,19 +86,21 @@ The press is refused without spending the card, as the owner-only presses of the
 The dry run reads the address (`GET /users/email/<address>`) and the login with the edge's own rights.
 A taken address or login, active or deactivated, refuses before any card.
 The asker gets one answer for both ("that address or login is already in use"): an asker who is not an admin must not be able to probe which addresses have accounts; the card-less refusal is in the journal with the precise reason for the admins.
+That answer still tells a taken address from a free one, so the refusals themselves are limited (D9): the dry run runs before the request post is written, a refusal leaves no post and no card, and each asker has `EDGE_INVITE_REFUSED_MAX` (10) such refusals in 24 hours, after which the answer is "too many invitation requests today" for a taken and a free address alike.
 Adding an existing person to channels is `channel-member-add`'s job; reactivating is an operator's.
 
 ### D9. Limits
 
-Three open cards per asker and ten accounts per day on the server, both counted from the journal so a restart does not reset them, both refusing before a card exists.
-The numbers are defaults of environment settings; Q10 asks the owners.
-The origin `*` refusal (D7) is the first flood control; the open-card cap bounds a single asker; the daily cap bounds a compromised asker.
+Three open cards per asker, ten accounts per day on the server and ten dry-run refusals per asker in 24 hours, all counted from the journal so a restart does not reset them, all refusing before a card exists.
+The numbers are defaults of environment settings (`EDGE_INVITE_OPEN_MAX`, `EDGE_INVITE_DAILY_MAX`, `EDGE_INVITE_REFUSED_MAX`); Q10 asks the owners.
+The refusals counted are the `refused` journal lines the dry run writes (marked `stage: dry-run`: a taken address or login, an unknown team, a private channel, an unreadable password rule); a malformed command or the guest role reveals nothing about the server and is not counted, and the refusal of the limit itself is not counted either, so it ends 24 hours after the last counted one.
+The origin `*` refusal (D7) is the first flood control; the open-card cap bounds a single asker; the refusal cap bounds probing by a listed asker; the daily cap bounds a compromised asker.
 
 ### D10. The address is personal data
 
-It must be on the card (a confirmer cannot approve what they cannot read) and in the request post's props (the executor reads the request from the post, as for every action) — both in the private log channel.
+It must be on the card (a confirmer cannot approve what they cannot read) and in the request post's props (the executor reads the request from the post, as for every action) — both in the private log channel; the post is written only after the dry run found the request possible, so a refused request leaves no post and the address does not accumulate there.
 Everywhere else it is masked (`b***@example.org`) with a 12-hex digest to match lines: the journal, the edge log, the answer to the asker, and error texts carried from the server, which may echo it.
-Q11 asks whether the address may stay in the request post after the account is made or should be rewritten to the masked form at `done`.
+Q11 asks whether the address may stay in the request post after the account is made or should be rewritten to the masked form at `done`; until the owners answer, it stays (the executor reads the request from that post, and the post lives in the private log channel), while the copy before the execution keeps it masked.
 
 ### D11. The journal is the edge's, and `status` reads it
 
@@ -103,14 +112,49 @@ The password never reaches a line, and the held password file is not the journal
 
 - Unit: `tests/test_admin.py` against the fake chat server — the form, the plan, refusals, the press by the asker, the held password and its single use, the burn, the masking in journal and log and error text, the limits from the journal, the path list; `tests/test_commands.py` for the command; `tests/test_hooks.py` for the peer turn.
 - Mutation: each check is broken once and its test must fail, as for every module.
-- Over the disposable Mattermost (`tests/integration/`): the whole chain, and a probe file recording what a fake cannot say — that an admin-created account signs in with its password (the operator created two accounts on 04.12 and did not try the sign-in), how `last_password_update` moves, what `PUT /users/{id}/password` does to sessions, the answer for an existing address.
+- Over the disposable Mattermost (`tests/integration/`): the whole chain, and a probe file recording what a fake cannot say — that an admin-created account signs in with its password (the operator created two accounts on 04.12 and did not try the sign-in), how the password change shows to an admin, what `PUT /users/{id}/password` does to sessions, the answer for an existing address.
+  The probe is `UserInvite.test_probe` in `tests/test_admin_it.py`, run on 04.12; its facts are below and `tests/fakechat.py` answers the same way (`FakeChatFacts` in `tests/test_admin.py` keeps the fake honest).
   The disposable server has SMTP off and `EnableUserCreation` off like the chat host, so the integration test sees the real constraint.
 
 ### D13. The command
 
 `/user invite` under a new trigger `user`: Mattermost's own commands do not include it as far as known, and the operator registers it once (`aimost commands register`), which needs the slash command's token on the edge as for the others (Q12).
 Flags are `--email`, `--role`, `--channel` (repeatable); the positional is the login; `status` and `claim <request post id>` are the other subcommands.
+The words `status`, `claim` and `help` are the command's own: `/user invite status --email …` is answered with a message that such a login cannot be invited from the chat, not with the list of requests.
 The team is the team of the channel where the command was typed, as for `/bot add`.
+
+## Probe of 04.12 (the disposable Mattermost 12.1.0: sign-up, mail and email verification off, no licence)
+
+The stand was set to the chat host's settings in `tests/integration/compose.yaml` (`EnableUserCreation` was on by default there and is now off); every answer below is from the edge's own system-admin token unless said otherwise, and `UserInvite.test_probe` asserts each one.
+
+- Sign-in.
+  `POST /users` with a login, an address, a password and `disable_welcome_email` answers 201 with the role `system_user`; the account signs in at once with that password, by login or by address, before any team and after the team and channel were added.
+  The server lower-cases the address it stores.
+- A taken address or login.
+  `POST /users` answers 400 with the error id `app.user.save.email_exists.app_error` or `app.user.save.username_exists.app_error`; the text is fixed and does not carry the address.
+  The comparison ignores case for both, a deactivated account still holds both, and when both are taken the login is named.
+  `GET /users/email/<address>` (case-insensitive) and `GET /users/username/<login>` answer 200 with the account, deactivated included (`delete_at` above zero), and 404 with `app.user.missing_account.const` or `app.user.get_by_username.app_error` when nobody has it.
+- The password rule.
+  `PasswordSettings` on the stand: minimum 8, no case, number or symbol rule.
+  The server also refuses more than 72 characters (`model.user.is_valid.pwd_max_length.app_error`), which `GET /config` does not say; below 8 is `model.user.is_valid.pwd_min_length.app_error`.
+  A 24-character url-safe password is accepted, so the generator's length is 12 to 72 and its alphabet is letters, digits, `-` and `_`.
+  With `Lowercase`, `Uppercase`, `Number` and `Symbol` all on and a minimum of 20, a password with one of each class including `-` or `_` is accepted, and `-` and `_` count as symbols (a password with none is refused with `model.user.is_valid.pwd_symbol.app_error`).
+- What the person's change does.
+  A change by the person (`PUT /users/{id}/password` with `current_password`) ends every other session of the person and keeps the one that made it; the old password stops signing in.
+  The person's own record (`last_password_update` at sign-in) holds the creation time before the change and a later time after it.
+  `last_password_update` is absent from `GET /users/{id}` for the admin and the edge, from `POST /users/ids` and from the list calls: the server shows it only to the person.
+  `update_at` moves on a change but also on other things (a second sign-in moved it), so it is not a signal.
+  `GET /users/{id}/audits` as an admin lists the person's own actions, and a change by the person leaves `attempted` and `completed` lines for `/api/v4/users/{id}/password` there.
+  A change through `PUT /users/me/password` leaves the same two lines with the path `/api/v4/users/me/password`, in the person's own record.
+- The login.
+  The server accepts 1 to 64 characters of `a-z0-9._-` as a login with no rule on a leading digit, a leading or trailing dot or dash or a doubled dot (`GET /users/username/<login>` answers 404 for each, `POST /users` 201), refuses 65 characters and the reserved words (`all`, `channel`, `matterbot`, `system`) with 400, and accepts `status`, `claim` and `help`; the invitation's rule is the same, so the words of the command are the only logins the command cannot carry (D13).
+- What the edge's replacement does.
+  `PUT /users/{id}/password` by the admin takes no current password, ends all the person's sessions, kills the old password and leaves no line in the person's audit record (the line is the admin's own).
+
+### The sweep's signal (decided 04.12, after the probe)
+
+The audit record of the person (`GET /users/{id}/audits`) is the signal, read-only and only for an account the edge recorded; the path is added to the list for `user-invite` (admin spec "An invitation touches only its own paths").
+Each line has `action`, `extra_info`, `create_at` (ms) and the record is paged by `page` and `per_page`; a change by the person is the `completed` line, an attempt alone (`attempted`, as a refused current password leaves) is not a change.
 
 ## Closed questions (the chat host's read-only settings, 04.12)
 
@@ -133,6 +177,6 @@ The team is the team of the channel where the command was typed, as for `/bot ad
 - Q5. Do the people who approve invitations equal the confirmers of every other action, or is a separate list wanted?
   Is "the asker does not approve themselves, except the edge owner" the right rule?
 - Q6. Who are the first askers (the logins for `user-invite=` in `EDGE_ADMIN_ORIGINS`), and who are the confirmers?
-- Q10. Are three open cards per asker and ten accounts per day right?
+- Q10. Are three open cards per asker, ten accounts per day and ten dry-run refusals per asker per day right?
 - Q11. May the address stay in the request post after the account exists, or should the edge rewrite it to the masked form at `done`?
 - Q12. Is the trigger name `user` free on the chat server, and who registers the command (the operator, with `aimost commands register`)?

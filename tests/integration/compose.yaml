@@ -34,6 +34,10 @@ services:
       MM_LOGSETTINGS_ENABLEDIAGNOSTICS: "false"
       MM_LOGSETTINGS_CONSOLELEVEL: "ERROR"
       MM_TEAMSETTINGS_ENABLEOPENSERVER: "false"
+      MM_TEAMSETTINGS_ENABLEUSERCREATION: "false"          # like the chat host: sign-up is closed, only an admin makes an account
+      MM_EMAILSETTINGS_REQUIREEMAILVERIFICATION: "false"
+      MM_EMAILSETTINGS_SENDEMAILNOTIFICATIONS: "false"
+      MM_SERVICESETTINGS_ENABLEEMAILINVITATIONS: "false"
       MM_PLUGINSETTINGS_ENABLE: "false"
     healthcheck:
       test: ["CMD", "/mattermost/bin/mmctl", "--local", "system", "status"]   # the image has no shell or curl
