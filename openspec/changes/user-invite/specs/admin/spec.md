@@ -91,7 +91,7 @@ The login SHALL be one `NAME` login and not a reserved one; the address SHALL be
 #### Scenario: the address has an account
 - **WHEN** alice asks for `bob@example.org` and the server already has a user with that address
 - **THEN** the asker's answer is the common one; the journal line names "address in use"; no card
-Test: `tests/test_admin.py` (UserInvite.test_existing_person_is_refused_the_same_way) — NEW
+Test: `tests/test_admin.py` (UserInvite.test_existing_person_is_refused_the_same_way, UserInvite.test_a_taken_plus_address_is_refused), `tests/test_admin_it.py` (UserInvite.test_probe_a_plus_address) — NEW
 
 ### Requirement: Creating people is rate-limited
 `user-invite` SHALL refuse the request when its asker already has `EDGE_INVITE_OPEN_MAX` (default 3) cards not yet pressed or expired, or when `EDGE_INVITE_DAILY_MAX` (default 10) accounts have been created in the last 24 hours on this server, each time with a `refused` journal line naming the limit.

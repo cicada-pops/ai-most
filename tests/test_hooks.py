@@ -161,7 +161,11 @@ class PeerGuard(HookTest):
 
     def test_an_admin_request_in_a_peer_turn_is_refused(self):
         """A person is created only by a card the edge itself formed; a turn a peer's post started cannot ask for one
-        (admin spec, "a request that arrives through `aimost admin request` is refused")."""
+        (admin spec, "a request that arrives through `aimost admin request` is refused").
+
+        A regression guard, not red-first: the guard already refused every `aimost admin request` in a peer turn before
+        `user-invite` existed, so this test passes on the code without the change; it fails if that refusal is ever
+        narrowed (to a list of actions, say) and a request for a person slips through."""
         self.peer_post()
         for c in ["aimost admin request --spec req.json", "aimost admin request --spec - < req.json",
                   "echo '{}' | aimost admin request --spec -", "aimost admin request --spec req.json --dry",

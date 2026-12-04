@@ -2144,6 +2144,15 @@ class UserInvite(World):
         self.sweep()
         self.assertEqual(len([p for p in self.c.posts.values() if "is not being watched" in p["message"]]), 1)
 
+    def test_a_change_on_a_later_page_of_the_audit_record_is_found(self):
+        _, pw, uid = self.pressed()
+        noise = [{"action": f"/api/v4/users/{uid}/other", "extra_info": "completed", "user_id": uid,
+                  "create_at": int(time.time() * 1000) + 10} for _ in range(450)]
+        line = {"action": f"/api/v4/users/{uid}/password", "extra_info": "completed", "user_id": uid,
+                "create_at": int(time.time() * 1000) + 5000}
+        self.c.audits[uid] = noise + [line]
+        self.assertEqual(self.sweep(time.time() + 60)["changed"], 1)
+
     def test_a_failed_attempt_is_not_a_change(self):
         _, pw, uid = self.pressed()
         self.c.audits[uid] = [{"action": f"/api/v4/users/{uid}/password", "extra_info": "attempted", "user_id": uid,
@@ -2414,6 +2423,16 @@ class UserInvite(World):
         self.adm.clock = lambda: time.time() + 25 * 3600
         self.assertIn("done", self.press(post=second, user=self.ann)["update"]["message"])
 
+    def test_a_taken_plus_address_is_refused(self):
+        """Review of #109 (M9): the address goes into the path with ``+`` as ``%2B``; the check was run against a fake
+        that did not decode it, so a taken plus-address was checked nowhere."""
+        self.c.users[self.c.user("plusser")]["email"] = "bob+tag@corp.test"
+        out = self.invite("carol", login="fresh", email="Bob+Tag@Corp.Test")
+        self.assertIn(self.COMMON, out)
+        self.assertIn("address in use", self.refusals()[-1]["why"])
+        self.assertEqual(self.cards(), [])
+        self.assertIn("/users/email/bob%2Btag@corp.test", [p for m, p in self.c.calls if p.startswith("/users/email/")])
+
     def test_every_refusal_is_a_journal_line(self):
         self.env["EDGE_INVITE_OPEN_MAX"] = "0"
         self.make_edge()
@@ -2536,6 +2555,25 @@ class FakeChatFacts(unittest.TestCase):
         except Exception as e:
             return e.code, json.loads(e.read())["id"]
         self.fail("the server accepted it")
+
+    def test_an_address_in_the_path_is_decoded(self):
+        """Review of #109 (M9): the fake did not decode ``%2B``, so a taken plus-address was never found."""
+        self.make(name="plus", email="Bob+Tag@Example.Test")
+        for path in ("/users/email/bob%2Btag@example.test", "/users/email/BOB%2BTAG@EXAMPLE.TEST",
+                     "/users/email/bob%2Btag%40example.test"):
+            self.assertEqual(self.c("GET", path)["username"], "plus", path)
+        self.assertEqual(self.refusal(self.c, "GET", "/users/email/bob%2Bother@example.test"),
+                         (404, "app.user.missing_account.const"))
+
+    def test_audits_are_paged(self):
+        """Review of #109 (M9): the fake ignored ``page`` and ``per_page``; the real record is paged."""
+        uid = self.make()["id"]
+        self.c.audits[uid] = [{"action": f"/a/{i}", "extra_info": "completed", "create_at": i} for i in range(450)]
+        pages = [self.c("GET", f"/users/{uid}/audits?page={n}&per_page=200") for n in range(4)]
+        self.assertEqual([len(x) for x in pages], [200, 200, 50, 0])
+        self.assertEqual([x["action"] for x in pages[2]][:1], ["/a/400"])
+        self.assertEqual(len(self.c("GET", f"/users/{uid}/audits?per_page=10")), 10)
+        self.assertEqual(len(self.c("GET", f"/users/{uid}/audits")), 60, "the server's default page")
 
     def test_an_account_signs_in_with_its_password(self):
         u = self.make()

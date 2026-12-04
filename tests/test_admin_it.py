@@ -16,6 +16,7 @@ import threading
 import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from helpers import IsolatedTest
@@ -901,6 +902,20 @@ class UserInvite(IsolatedTest):
         self.note("the person's audit record, password lines", 200, lines)
         self.assertEqual(lines, [("/api/v4/users/me/password", "attempted"), ("/api/v4/users/me/password", "completed")])
         self.assertEqual(self.sign_in(name, pw + "A")[0], 200)
+
+    def test_probe_a_plus_address(self):
+        """A taken address with a ``+`` is found by the path the executor builds (``%2B``, review of #109, M9) and the
+        server compares it case-insensitively; a fake that does not decode it checked nothing."""
+        email = f"plus+{self.sfx}@example.test"
+        code, u, *_ = self.make(email=email.upper())
+        self.assertEqual(code, 200)
+        path = "/users/email/" + urllib.parse.quote(email, safe="@")
+        self.assertIn("%2B", path)
+        code, body = self.call(self.edge, "GET", path)
+        self.note("GET by an address with a plus", code, body.get("id"))
+        self.assertEqual((code, body["id"]), (200, u["id"]))
+        code, body = self.call(self.edge, "GET", "/users/email/" + urllib.parse.quote(f"plus+x{self.sfx}@example.test", safe="@"))
+        self.assertEqual((code, body["id"]), (404, "app.user.missing_account.const"))
 
     def test_probe_the_login_rule(self):
         """The login rule of the server against the invitation's (review of #109, M8): 1 to 64 of a-z0-9._- with no

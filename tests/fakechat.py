@@ -100,7 +100,7 @@ class Chat:
                     return u
             raise err(path, 404, "app.user.get_by_username.app_error")
         if method == "GET" and m(r"/users/email/([^/]+)"):
-            n = m(r"/users/email/([^/]+)").group(1).lower()
+            n = urllib.parse.unquote(m(r"/users/email/([^/]+)").group(1)).lower()      # the server decodes %2B and friends
             for u in self.users.values():
                 if u.get("email") == n:
                     return u
@@ -116,7 +116,9 @@ class Chat:
         if method == "GET" and m(rf"/users/{I}/audits"):
             if m(rf"/users/{I}/audits").group(1) not in self.users:
                 raise err(path, 404, "app.user.missing_account.const")
-            return list(self.audits.get(m(rf"/users/{I}/audits").group(1)) or [])   # the person's own actions only
+            lines = list(self.audits.get(m(rf"/users/{I}/audits").group(1)) or [])   # the person's own actions only
+            page, per = int((qs.get("page") or ["0"])[0]), int((qs.get("per_page") or ["60"])[0])    # the server pages them
+            return lines[page * per:(page + 1) * per]
         # a bot's own token reads no bot record at all (design Q13, probed on Mattermost 12.1.0): 403 on the list, 404 on
         # a bot — its own too; the admin's token (any non-bot caller here) reads them
         caller_is_bot = self.users[self.me]["is_bot"] and self.me != self.edge
