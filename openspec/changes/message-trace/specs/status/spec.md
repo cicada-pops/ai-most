@@ -2,7 +2,7 @@
 
 ### Requirement: `aimost trace` tells the story of a message or of a role
 `aimost trace <role|post-id|thread-id> [--since <when>]` SHALL print, from the [decision log](../../../../../docs/glossary.md#decision-log) and the role's inbox files, either the story of one post or thread across every role it reached — in time order, one line per decision, each with its reason code — or the recent decisions of one role preceded by the role's present state (mode and its source, unread count, last event, last wake).
-The last line SHALL be one sentence that answers "why was it not woken / not delivered" from the newest fact: `delivered and read`, `read` where only the cursor proves it, `held until the hours open`, `not delivered: <reason>`, `not woken: <reason>`, `woken at <time>, not read`, or `waiting for the next dispatcher pass`; a reason of `mode-cli` SHALL name the mode's source and the command that changes it (`aimost inbox mode <role> chat`).
+The last line SHALL be one sentence that answers "why was it not woken / not delivered" from the newest fact: `delivered and read`, `read` where only the cursor proves it, `held until the hours open`, `not delivered: <reason>`, `not woken: <reason>`, `woken at <time>, not read`, `woken at <time>, waiting for the check` (the check has not run yet), `waiting for the next dispatcher pass`, or `unread; the log has no wake or skip record for it (it may predate the log)` (an older unread event the log says nothing about); a reason of `mode-cli` SHALL name the mode's source and the command that changes it (`aimost inbox mode <role> chat`).
 An argument that is both a role name and an id present in the log MUST be refused as ambiguous until `--as role|id` is given.
 The command MUST NOT write anything, MUST show no message body beyond the recorded preview, and exits 0 when it found something, 1 when it found nothing (saying whether the log is off, empty or has no such id), 2 on a usage error.
 
@@ -46,7 +46,7 @@ Test: `tests/test_web.py` (Host)
 Test: `tests/test_web.py` (Methods)
 
 ### Requirement: The viewer shows roles, decisions and the services' logs
-The viewer SHALL have a roles page — one row per role with its mode and the mode's source, unread count, last event, last wake and whether the session is live (`unknown` when the liveness query does not answer) — a timeline page of the decision log with filters by role, reason code, post id, thread id, time and a word, a story page that shows what `aimost trace` shows for one id, and a logs page with the tail of the bridge's service logs: the journal of the two core units, by fixed unit names, and the dispatcher's own log file.
+The viewer SHALL have a roles page — one row per role with its mode and the mode's source, unread count, last event, last wake with how it ended (`waiting for the check` until the check has run) and whether the session is live (`unknown` when the liveness query does not answer) — a timeline page of the decision log with filters by role, reason code, post id, thread id, time and a word, a story page that shows what `aimost trace` shows for one id, and a logs page with the tail of the bridge's service logs: the journal of the two core units, by fixed unit names, and the dispatcher's own log file.
 Every value on a page SHALL be redacted as the decision log is and escaped as text, whatever its source; a page view MUST NOT create or touch any file of the state directory.
 
 #### Scenario: the roles table

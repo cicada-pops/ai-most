@@ -44,6 +44,7 @@ It writes nothing and asks no chat server.
 | `woken at <time>, not read` | A wake was sent and the cursor did not move within the check window. |
 | `woken at <time>, waiting for the check` | A wake was sent and the check has not run yet. |
 | `waiting for the next dispatcher pass` | The event is a few seconds old. |
+| `unread; the log has no wake or skip record for it (it may predate the log)` | The event is older than a dispatcher pass, unread, and the log holds no wake or skip for it: it was written before the log existed, or the dispatcher has not seen it. |
 
 For a role in mode `cli` the `not woken` sentence names the mode's source and the command that changes it, `aimost inbox mode <role> chat`.
 
@@ -72,9 +73,10 @@ The dispatcher's two-minute wake floor writes nothing: every five-second pass wo
 aimost web
 ```
 
-Serves a read-only viewer at `http://127.0.0.1:8731/` for the owner's browser: the roles with their mode, unread count and last wake, the timeline of decisions with filters, the story of an id, and the tail of the bridge's logs.
+Serves a read-only viewer at `http://127.0.0.1:8731/` for the owner's browser: the roles with their mode, unread count and last wake (with how it ended, or `waiting for the check`), the timeline of decisions with filters, the story of an id, and the tail of the bridge's logs.
 It binds a loopback address only, answers `GET` and `HEAD` only, refuses a `Host` header that is not its own, and writes nothing.
 `--port` and `--bind` (`127.0.0.1` or `::1`) change the address.
+A search word is at most 200 characters, a request has 5 seconds to arrive, and at most 32 connections are served at once.
 On a machine other people log in to, `--token` asks for a one-off token that the command prints in the address.
 
 ## Settings
