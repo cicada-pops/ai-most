@@ -491,8 +491,9 @@ def wake_failed(name: str, kind: str, box: inbox.Inbox, n: int, note: str = "") 
         if kind == "courier":
             # whether the model messenger really delivers is known only when the pass is over: the alert waits for it
             _pending_courier[name] = (box, key, rec["streak"], note)
-        elif name in _alerted_in_pass:
-            log(f"wake {name}: no second alert in this pass (the first one covers it)")   # not stamped: nothing was sent
+        elif name in _alerted_in_pass:   # not stamped: nothing was sent
+            log(f"ALERT wake {name}: {rec['streak']} failures in a row ({kind}) — events are not delivered")
+            log(f"wake {name}: no second alert in this pass (the first one covers it)")
         else:
             rec["alerted"] = now
             _alerted_in_pass.add(name)
