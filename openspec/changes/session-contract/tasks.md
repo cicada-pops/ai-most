@@ -83,8 +83,8 @@ Verify: `AIMOST_IT=0 python3 -m unittest discover -s tests -t tests -k test_adap
 
 ## 6d. The bundled adapters are documented, and a test keeps it so (red first) — this repo
 
-- [ ] Write the failing tests first: `tests/test_adapters.py` (BundledDocs: `test_every_bundled_adapter_has_a_column` — for each name in `adapters.BUNDLED`, the table "The two adapters side by side" of `docs/adapters.md` has a column headed by that name; `test_the_documented_methods_equal_the_code` — for each such column, the rows named `wake`, `live`, `find`, `hint`, `sessions`, `nudge` whose cell does not begin with "Absent" equal the callables the module defines among them, so a function added to `claude.py` with the document unchanged is red, and a documented function the module lacks is red; a fixture module with an extra `sessions` proves the comparison is not vacuous).
-- [ ] Keep the section in step with each group that changes a bundled adapter: groups 1, 6, 6b, 6c and 7 edit it in the same commit as the code.
+- [x] Write the failing tests first: `tests/test_adapters.py` (BundledDocs: `test_every_bundled_adapter_has_a_column` — for each name in `adapters.BUNDLED`, the table "The two adapters side by side" of `docs/adapters.md` has a column headed by that name; `test_the_documented_methods_equal_the_code` — for each such column, the rows named `wake`, `live`, `find`, `hint`, `sessions`, `nudge` whose cell does not begin with "Absent" equal the callables the module defines among them, so a function added to `claude.py` with the document unchanged is red, and a documented function the module lacks is red; a fixture module with an extra `sessions` proves the comparison is not vacuous).
+- [x] Keep the section in step with each group that changes a bundled adapter: groups 1, 6, 6b, 6c and 7 edit it in the same commit as the code.
 
 Verify: `AIMOST_IT=0 python3 -m unittest discover -s tests -t tests -k test_adapters` — the check must catch: a bundled function missing from the document, a documented function the module does not define, and a bundled adapter with no column.
 

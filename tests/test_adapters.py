@@ -582,5 +582,108 @@ class Shadow(td.DispatchTest):
         self.assertEqual(self.calls(), "", "the turn ended in the transcript, but the adapter says busy")
 
 
+class BundledDocs(unittest.TestCase):
+    """The table of methods by harness in docs/adapters.md keeps step with the bundled modules
+    (spec: delivery — "The bundled adapters are peers, shown in one table of methods by harness")."""
+
+    METHODS = ("wake", "live", "find", "hint", "sessions", "nudge")
+    DOC = Path(__file__).resolve().parent.parent / "docs" / "adapters.md"
+    SECTION = "The bundled adapters, exactly"
+
+    @classmethod
+    def section(cls) -> str:
+        text = cls.DOC.read_text()
+        out, inside = [], False
+        for line in text.splitlines():
+            if line.startswith("## "):
+                inside = line[3:].strip() == cls.SECTION
+            elif inside:
+                out.append(line)
+        return "\n".join(out)
+
+    @staticmethod
+    def cells(line: str) -> list:
+        return [c.strip() for c in line.strip().strip("|").split("|")]
+
+    @classmethod
+    def tables(cls, text: str) -> list:
+        """Every markdown table of the text as a list of rows (lists of cells), the separator row dropped."""
+        found, cur = [], []
+        for line in text.splitlines() + [""]:
+            if line.lstrip().startswith("|"):
+                cur.append(cls.cells(line))
+            elif cur:
+                found.append([r for r in cur if not all(set(c) <= set("-: ") for c in r)])
+                cur = []
+        return found
+
+    @classmethod
+    def methods_table(cls, text: str) -> list:
+        """The table whose header row has a column for a bundled adapter, whatever its heading is called."""
+        for t in cls.tables(text):
+            if t and any(f"`{n}`" in c for n in adapters.BUNDLED for c in t[0][1:]):
+                return t
+        raise AssertionError(f"no table of methods by harness in the section {cls.SECTION!r}")
+
+    @classmethod
+    def column(cls, table: list, name: str) -> int:
+        cols = [i for i, c in enumerate(table[0]) if i and c.startswith(f"`{name}`")]
+        if len(cols) != 1:
+            raise AssertionError(f"the table has {len(cols)} columns headed by {name!r}, one is wanted")
+        return cols[0]
+
+    @classmethod
+    def documented(cls, text: str, name: str) -> set:
+        """The methods whose cell in the adapter's column does not begin with "Absent"."""
+        table = cls.methods_table(text)
+        col, named = cls.column(table, name), set()
+        for row in table[1:]:
+            m = next((x for x in cls.METHODS if row[0].startswith(f"`{x}(") or row[0] == f"`{x}`"), None)
+            if m and not row[col].startswith("Absent"):
+                named.add(m)
+        return named
+
+    @classmethod
+    def defined(cls, module) -> set:
+        return {m for m in cls.METHODS if callable(getattr(module, m, None))}
+
+    def test_every_bundled_adapter_has_a_column(self):
+        table = self.methods_table(self.section())
+        for name in adapters.BUNDLED:
+            self.column(table, name)
+        self.assertEqual(sum(1 for c in table[0][1:] if c.startswith("`")), len(adapters.BUNDLED))
+
+    def test_the_documented_methods_equal_the_code(self):
+        text = self.section()
+        for name in adapters.BUNDLED:
+            with self.subTest(adapter=name):
+                self.assertEqual(self.documented(text, name), self.defined(adapters.load(name)))
+
+    def test_the_constants_outside_the_interface_are_named_in_the_section(self):
+        text = self.section()
+        for name in adapters.BUNDLED:
+            module = adapters.load(name)
+            for const in ("LIFECYCLE", "UNREAD_HINT"):
+                if hasattr(module, const):
+                    self.assertTrue(f"`{const}`" in text, f"{name} defines {const}, the section does not name it")
+
+    def test_the_comparison_is_not_vacuous(self):
+        import types
+        text = self.section()
+        claude = adapters.load("claude")
+        extra = types.ModuleType("codex_plus")
+        for m in self.defined(adapters.load("codex")) | {"sessions"}:
+            setattr(extra, m, lambda *a, **k: None)
+        self.assertNotEqual(self.documented(text, "codex"), self.defined(extra))
+        lacking = types.ModuleType("claude_minus")
+        for m in self.defined(claude) - {"nudge"}:
+            setattr(lacking, m, lambda *a, **k: None)
+        self.assertNotEqual(self.documented(text, "claude"), self.defined(lacking))
+        self.assertEqual(self.documented(text.replace("| Absent: a live Codex", "| Present: a live Codex"), "codex")
+                         - self.documented(text, "codex"), {"nudge"})
+        with self.assertRaises(AssertionError):
+            self.column(self.methods_table(text), "gemini")
+
+
 if __name__ == "__main__":
     unittest.main()
