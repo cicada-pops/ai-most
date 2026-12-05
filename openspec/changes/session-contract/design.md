@@ -61,11 +61,46 @@ A foreground chat-mode session that asks through `aimost post --ask` and ends it
 
 - "The adapters package is not on `main`": it is, since 0.1.25 (`src/aimost/adapters/`, `docs/adapters.md`, the registry as TOML).
 - "The dispatcher's idle nudge is a `claude -p` with a model": that is only the model messenger, now the fallback and the choice `AIMOST_WAKE_COURIER=model`; the default is the courier, a loopback server inside the dispatcher (`wakecourier.py`, delivery spec).
-  The survey proposed moving the model messenger behind `nudge`; the courier, its credential isolation and its version guard are what would move.
+  The survey proposed moving the model messenger behind `nudge`; the courier, its credential isolation and its version guard are what would move, and they move into the bundled `claude` adapter only, because they are Claude's way of sending a message (D11).
 - Several line numbers moved (`inbox.transcript_of` 438 to 512, `inbox.session_name` 465 to 548, `link._mode` 836 to 912, `hooks.py` ask-guard text 280 to 292); the claims stayed true.
 - New, not in the survey: a `claude.py` an owner puts into the adapters directory shadows the bundled one in discovery, but for `claude` the dispatcher still reads the list itself, so the shadow's `live()` is never called (`dispatch.py:797`).
 - New: the plugin's `claude.run` takes `env_drop` from the plugin's own `restart.env_drop` setting (`tab.py:411`), so the `AIMOST_ROLE` leak can already be closed by configuration; only the default is missing.
 - Held as the survey says: five transcript readers, the rename disagreement, the missing pin move on a bridge resume, the hard-coded lifecycle words, the two guards, the refusal of `cli` for a background session living outside `aimost inbox mode`.
+
+## What the bridge needs from a harness
+
+The contract is written in capabilities, not in the mechanics of any one harness.
+The dispatcher asks "what can this adapter do", never "which harness is this": it holds no list of harness names, no session list of any harness, and no knowledge of how a harness sends a message.
+Each capability is a noun of the contract, one optional adapter function, and an absent function is the shape of a harness, never a fault.
+
+| Capability | Adapter function | What the dispatcher does with the answer | When absent |
+| --- | --- | --- | --- |
+| STATE of the role's session: live or not, idle, busy or waiting | `live(name)`, and `sessions()` for the whole list | `none` allows a closed launch as `relaunch` says; `idle` allows a nudge; `busy` and `waiting` leave the role alone; `None` (no answer) leaves that harness alone this pass; `sessions()` feeds the bot status, the waiting reminder and the refusal of `cli` for a background session | The role is treated as closed and fire-and-forget; the three features that read `sessions()` have no input for it |
+| DELIVER to a live idle session, the nudge: get it to read its inbox now | `nudge(name, text, *, fallback=False)` | `ok` arms the cursor check; `target` (the session is not there) is a failure of kind `-p` and nothing more is run; `fault` (the way itself is broken) is a failure of kind `courier` and, when the signature accepts it, the nudge is tried again with `fallback=True` | A live idle session is left alone, the log says its own hooks deliver, and the role reads its inbox on its next turn |
+| BRING BACK a closed session, the wake, which is a resume | `wake(name, *, model, args, flags, unread)` | `(argv, cwd)` is run as `relaunch` allows and the cursor proves it; `None` is "nobody to wake" and the owner gets the hint; a raise is an `adapter` failure of this role | A closed role of that adapter is never launched; the owner gets the same "nobody to wake" message with the hint, and the role reads its inbox when its owner starts it |
+| FIND which harness session the role is | `find(name)` | The answer names the session the role is, for the owner's `aimost wake show` and for the adapter's own use | The bridge does not know which session the role is and claims nothing about it |
+| HINT how the owner starts the session by hand | `hint(name)` | The text goes into the "nobody to wake" and the `relaunch` warning messages after "Start it:" | The default text names `aimost wake add <role>` |
+
+(f) A harness with none of the first three still works.
+Its own hooks read the inbox on the role's next turn, so the events are delivered fire-and-forget, with no help from the bridge and no cost to it; the cursor of the inbox is the proof that they were read.
+For such a harness the registry entry, if the owner writes one, is a record of the role's name and its hint, nothing more.
+
+What the dispatcher decides for itself and never asks a harness: when a role is due (the unread count and the floors `AIMOST_WAKE_MIN_S` and `AIMOST_RESUME_RETRY_S`), the failure streaks and their alerts, the `relaunch` policy, the owner's "nobody to wake" message, and the verdict that a nudge or a wake worked.
+That verdict is harness-neutral by construction: the inbox cursor moved (`verify`, `dispatch.py:435`; the nudge arms it with `armed(box, "message")`, `dispatch.py:927` and `:958`).
+A harness never says "delivered"; the session reading its inbox says it, through the same hook for every harness.
+
+### What exists today, and what each harness has
+
+| Capability | `claude` | `codex` | A third harness, for example a model run in a harness of its own |
+| --- | --- | --- | --- |
+| STATE | `live` and the list, from `claude agents --json` (`adapters/claude.py:47`, `dispatch.py:249`) | Absent: `adapters/codex.py` defines no `live`; whether Codex keeps a source of state is not verified (Q-codex-state) | Whatever the adapter's author finds in that harness, or absent |
+| DELIVER | The courier, then the model messenger, both run by the dispatcher itself today (`_wake_idle`, `dispatch.py:916-958`); they work because Claude Code has a cross-session message tool and speaks the Anthropic API | Absent: `adapters/codex.py` defines no `nudge`, and the dispatcher sends nothing to a live session of an adapter that is not `claude` (`dispatch.py:837-838`); a live Codex role reads its inbox through its hook, on `UserPromptSubmit` and at the end of its turn (`hooks.py:3`, `hooks.py:164-179`) | Absent unless the harness has a way to be told; the interface does not say what that way is |
+| BRING BACK | `claude --bg ... --resume <id> /inbox` (`adapters/claude.py:58`) | `codex exec resume <session> <prompt>`, detached (`adapters/codex.py:96`) | The adapter's `wake`, or absent |
+| FIND | The newest transcript whose title is the role (`adapters/claude.py:15`) | The adapter's own map of role to session (`adapters/codex.py:73`) | The adapter's own rule, or absent |
+| HINT | `adapters/claude.py:54` | `adapters/codex.py:77` | The adapter's own, or the default |
+
+Nothing here invents a way to message a Codex session.
+Codex has none that the bridge uses, and its nudge is written "absent" until a harness-side mechanism is found and verified (Q-nudge-without-a-message-tool).
 
 ## Decisions
 
@@ -80,11 +115,11 @@ The bridge never runs a plugin command by itself; the one place a plugin's comma
 
 | Function | Required | Why it is in the contract |
 | --- | --- | --- |
-| `wake(name, *, model, args, flags, unread)` | yes | The one thing every harness must be able to say: how the role's closed session starts again. Launch and resume are one function because the bridge never launches a session that never existed: `None` means there is no session behind the name. |
+| `wake(name, *, model, args, flags, unread)` | no | How the role's closed session starts again: the capability BRING BACK. Launch and resume are one function because the bridge never launches a session that never existed: `None` means there is no session behind the name. A harness whose sessions are only ever started by its owner has no `wake`, and its closed role gets the "nobody to wake" message with the hint (Q-wake-optional). |
 | `live(name)` | no | The answer to "may the bridge launch, nudge or leave alone". Without it a harness is fire-and-forget, a shape and not a fault. New: the dispatcher asks it for every harness, Claude Code included. |
 | `find(name)`, `hint(name)` | no | As today. |
 | `sessions()` | no | The live sessions of the harness in one neutral row each: `name`, `status` (`idle`, `busy`, `waiting`), `waiting_for`, `cwd`, `background`, `role_session`. Three bridge features need the whole list without a role asking: the bot's status, the waiting reminder and the refusal of `cli` for a background session. Without it those features have no input for that harness, which is a shape. |
-| `nudge(name, text, *, fallback=False)` | no | Tell a live idle session to read its inbox: `"ok"`, `"target"` (the session is not there, the target's fault) or `"fault"` (the way itself is broken). The dispatcher calls it again with `fallback=True` after a `fault` when the signature accepts it, which is today's order of the courier and the model messenger. Without it a live session of that harness is left to its own hooks, as today for every harness but Claude Code. |
+| `nudge(name, text, *, fallback=False)` | no | The capability DELIVER: tell a live idle session to read its inbox, `"ok"`, `"target"` (the session is not there, the target's fault) or `"fault"` (the way itself is broken), optionally as a pair with a one-line note for the owner's alert. The dispatcher calls it again with `fallback=True` after a `fault` when the signature accepts it. How the message travels is the adapter's own business and the contract names no mechanism; the bundled `claude` adapter uses the courier and the model messenger (D11). Without `nudge` a live session of that harness is left to its own hooks, as today for every harness but Claude Code. |
 
 Not in the contract: `name_of(session)` and `turn_info(session)` (Q1).
 The hooks that need them run in the harness's process, on every tool call, from the hook input the harness hands them; an adapter that a plugin installs would be a subprocess per tool call there.
@@ -151,6 +186,29 @@ It is bounded by the dispatcher's wake timeout like any adapter.
 It must treat a missing optional function as a shape and must not fail when the bridge is older than it expects (Q4).
 The bridge ships no knowledge of it beyond the interface.
 
+### D11. The courier and the model messenger are the `claude` adapter's, and the policy stays with the dispatcher
+
+The courier (a loopback stand-in for the model API, `wakecourier.py`) and the model messenger (`claude -p` told to send one `SendMessage`) are the Claude adapter's private implementation of `nudge`.
+They work only because Claude Code has a tool that sends a message to another session and speaks the Anthropic API; no other harness has either, and each harness needs its own way.
+Today the dispatcher calls them by name; after this change only the bundled `claude` adapter does, and any other module that is not the `claude` adapter has no reason to import `wakecourier`.
+
+What stays in the dispatcher, because it is policy and harness-neutral:
+
+- the streaks and their alerts: `wake_failed` and `wake_ok` (`dispatch.py:527-556`), the streak count `AIMOST_WAKE_ALERT_N`, the cooldown, the one-alert-per-pass rule `_alerted_in_pass`;
+- the held-back alert of kind `courier`, `_pending_courier` and `_flush_courier_alerts` (`dispatch.py:524, 559`), which waits to learn at the end of the pass whether the fallback delivered;
+- the floors: `AIMOST_WAKE_MIN_S`, the one nudge per batch, the busy skip;
+- the verdict `read`: `armed`, `verify`, `_verdict` (`dispatch.py:413-470`), judged by the inbox cursor;
+- the order of the two tries: a `target` ends the attempt as a failure of kind `-p`, a `fault` is a failure of kind `courier` and is followed by `nudge(..., fallback=True)` when the adapter accepts the keyword (today `_wake_idle`, `dispatch.py:916-935`).
+
+What moves into the bundled `claude` adapter, because it is how a message is sent:
+
+- the launch of the courier, `_courier_wake` (`dispatch.py:1013-1042`), with `wakecourier.launch_argv`, `wakecourier.launch_env`, `wakecourier.take`, and the version guard `_version_change` and `_record_version` (`dispatch.py:983-1007`), whose change note becomes the note of the verdict;
+- the model messenger, the `claude -p` run with `AIMOST_WAKE_MODEL` and the prompt that loads `SendMessage` (`dispatch.py:936-958`), and the choice `AIMOST_WAKE_COURIER=model` between the two;
+- the `crossSessionInbound` hint of a message that was not read (`dispatch.py:455-457`, `dispatch.py:418`): it is Claude Code's gate, so the adapter supplies it and a nudge of another harness gets none;
+- the text of the courier alert (`_alert_text`, `dispatch.py:575-580`), supplied by the adapter as the note of the verdict; the generic alert for a failing nudge names the adapter and says unread events are not delivered.
+
+The failure kinds `-p` and `courier` and their streak keys keep their names, so a streak file written before this change still counts and an owner sees no difference with the bundled adapter; they are the dispatcher's names for "the target refused" and "the way is broken", and the log line of the sent wake carries the adapter's name instead of the literal `claude` (`_sent`, `dispatch.py:924` and `:955`).
+
 ## Questions
 
 Each default below was taken on 05.12 and awaits the owner's answer.
@@ -159,8 +217,9 @@ Each default below was taken on 05.12 and awaits the owner's answer.
   Default taken 05.12: yes (D2, D5); the one real owner of "how a Claude Code session lives" is then the adapter for everything the dispatcher asks and `claude_store` for everything a hook reads, and the plugin keeps its own readers for its own commands.
   The alternative, `name_of` and `turn_info` as adapter functions, puts a subprocess on every tool call.
 - Q2. Does `nudge` belong in this change?
-  Default taken 05.12: yes, as the last group (6c), with no change an owner can see; the courier and the model messenger move behind the bundled adapter's `nudge`, the failure kinds `courier` and `-p` and their alerts stay as they are.
-  The alternative is to leave the courier in the dispatcher and name it as the one exception to "only through the adapter".
+  Answered 05.12 by the owner's point on harness-neutrality: yes, and as part of the core interface group, not a last optional one.
+  Without it the contract would name Claude Code's mechanics, because telling a live session to read its inbox is done today through Claude (the courier and the model messenger).
+  The courier and the model messenger move behind the bundled `claude` adapter's `nudge` (D11); the failure kinds `courier` and `-p` and their alerts stay as they are.
 - Q3. Does the plugin's adapter call its command as a subprocess or import the plugin?
   Default taken 05.12: subprocess with JSON on stdout; an import ties the plugin's Python environment to the dispatcher's.
 - Q4. Does the interface get a version marker?
@@ -185,6 +244,24 @@ Each default below was taken on 05.12 and awaits the owner's answer.
   Default taken 05.12: the bridge only; the plugin may ask the session's name through `aimost inbox name` and nothing else.
 - Q13. Is "frozen" (D9) what the owner means by the bundled adapter staying as the fallback?
   Default taken 05.12: yes, bug fixes and Claude Code's format changes only, no new features; features go to the plugin's adapter.
+- Q-wake-optional.
+  Is `wake` optional in the interface?
+  Default taken 05.12: yes, because a harness with none of state, deliver and bring back still works through its own hooks (the section "What the bridge needs from a harness"); an adapter without `wake` answers a closed role as `None` does.
+  Today `wake` is required (`docs/adapters.md`, the delivery spec).
+- Q-unlisted-default.
+  What does the dispatcher assume for a role with no registry entry?
+  Today it takes the role for a Claude Code session: `has_live = (not registered) or ...`
+  and `own_list = (not registered) or aname == "claude"` (`dispatch.py:796-797`), and its "nobody to wake" message carries the `claude` hint.
+  That is a Claude assumption in the dispatcher, outside the adapter seam; D3 turns it into "the adapter `claude`" and no more.
+  Whether the default adapter should be an owner's setting (for example `AIMOST_DEFAULT_ADAPTER`) is not decided; default taken 05.12: no change in this change.
+- Q-nudge-without-a-message-tool.
+  How is a live session of a harness with no cross-session message tool nudged?
+  Options:
+  - Hook polling: the harness's hook reads the inbox at the start of each turn (what the `codex` role does today through `UserPromptSubmit` and at its `Stop`); a live idle session that has no turn coming reads it only at its next one.
+  - A resume as a new turn: the adapter's `wake` runs a new turn of the same session, as `codex exec resume` does for a closed one; whether the harness accepts a resume of a session that is open elsewhere is not verified for any harness here.
+  - A socket or a command of the harness itself, if it has one: an adapter would implement it in its `nudge`; none is known or claimed for Codex.
+    Default taken 05.12: the hook at the next turn, plus the resume when the session is closed; `nudge` is absent for such a harness.
+    A `nudge` is added to an adapter only when its author has verified a mechanism of that harness.
 
 ## Questions of the owner, answered in full
 
@@ -218,7 +295,7 @@ That is why an adapter without `live` is treated as closed and fire-and-forget, 
 Today that is not so.
 In `_one` the line `own_list = (not registered) or aname == "claude"` makes the dispatcher read `claude agents --json` itself for Claude Code, a role not in the registry included, and run its own courier; the bundled `claude.live` is a copy of that code that the dispatcher does not call, and a `claude.py` of the owner in the adapters directory is asked only whether it has `live`, never for the answer.
 Every other adapter is asked `live` and is never nudged.
-This change removes the special case: the reading, the busy-after-turn rule and the one-query-per-pass snapshot move into the bundled `claude` adapter (D3), the nudge gets one seat for every harness (6c), and the dispatcher holds no knowledge of any harness's session list.
+This change removes the special case: the reading, the busy-after-turn rule and the one-query-per-pass snapshot move into the bundled `claude` adapter (D3), the nudge gets one seat for every harness (6c, part of the same core interface group), and the dispatcher holds no knowledge of any harness's session list or of how a message is sent.
 
 For `claude` the state rests on the harness's own state files, which `claude agents --json` aggregates; the bridge reads only `name` and `cwd` of those files (`connections.py:180`) and the entries' `name`, `status`, `sessionId`, `kind`, `waitingFor`, `cwd`.
 Which other fields the files hold, and whether a process id is checked for a session, no code of the bridge reads, and this document claims nothing about them.

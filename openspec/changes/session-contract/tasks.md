@@ -2,6 +2,7 @@
 
 Order: the survey's eight migration steps, smallest first.
 Groups 1, 2, 3, 6, 6b, 6c and 7 are this repo's.
+Groups 6, 6b and 6c are one core interface group: the three capabilities the dispatcher asks of every harness — state, the list of sessions, and the nudge — and group 6c is not optional and not last among them.
 Groups 4, 5 and 8 belong to the session plugin's repo and go over as the hand-off note; they are listed so that the order and the dependencies are in one place, and none of their boxes is ticked here.
 Group 5 can be released only after group 6 is, because until then a shadowing `claude` adapter file is not asked about liveness.
 
@@ -60,13 +61,15 @@ Verify: `AIMOST_IT=0 python3 -m unittest tests.test_adapters tests.test_dispatch
 
 Verify: `AIMOST_IT=0 python3 -m unittest tests.test_activity tests.test_dispatch tests.test_commands -v` — the check must catch: a status computed from the raw agents list, a background session left without the `chat` default, and an adapter without `sessions` that raises.
 
-## 6c. The nudge behind the adapter (red first; needs the owner's answer to Q2) — this repo
+## 6c. The nudge, a capability of the harness, in the core interface group (red first) — this repo
 
-- [ ] Write the failing tests first: `tests/test_dispatch.py` (Courier: every existing scenario unchanged through the adapter's `nudge`; a `target` verdict is a failure of kind `-p` and the model messenger is not run; a `fault` verdict is a failure of kind `courier`, then `nudge(..., fallback=True)` is called when the adapter's signature accepts it; an adapter without `nudge` leaves a live session to its own hooks), `tests/test_adapters.py` (FixtureAdapter with a `nudge`).
-- [ ] Move the courier launch and the model messenger from `dispatch._wake_idle` into the bundled `claude` adapter's `nudge`; the version guard stays with the courier.
-- [ ] `docs/adapters.md`: `nudge`, its verdicts and the fallback keyword.
+- [ ] Write the failing tests first: `tests/test_dispatch.py` (Courier: every existing scenario unchanged through the adapter's `nudge`; a `target` verdict is a failure of kind `-p` and the model messenger is not run; a `fault` verdict is a failure of kind `courier`, then `nudge(..., fallback=True)` is called when the adapter's signature accepts it; an adapter without `nudge` leaves a live session to its own hooks and a live role of an adapter that is not `claude` is nudged by its own `nudge` when it has one; the dispatcher imports no courier and runs no `claude` for a role of another adapter; the sent-wake record carries the adapter's name; the cursor, not the verdict of the adapter, decides that a nudge was read), `tests/test_adapters.py` (FixtureAdapter with a `nudge`, and one without `wake`: a closed role of it gets the "nobody to wake" message with its hint), `tests/test_wakecourier.py` (the courier is reached only from the `claude` adapter: a source scan finds no other importer).
+- [ ] Move into the bundled `claude` adapter's `nudge`: the courier launch with its version guard (`_courier_wake`, `_version_change`, `_record_version`), the model messenger with `AIMOST_WAKE_COURIER`, `AIMOST_WAKE_MODEL` and the owner's `--settings`, the `crossSessionInbound` hint of an unread message and the text of the courier alert; the adapter returns the verdict and a one-line note.
+- [ ] Keep in the dispatcher: the streaks and the alerts (`wake_failed`, `wake_ok`, the held-back alert of kind `courier`), the floors, the order of the two tries and the verdict `read` by the inbox cursor (`armed`, `verify`); the kinds `-p` and `courier` keep their names.
+- [ ] `dispatch._one`: the live idle path asks `nudge` of the role's adapter for any harness; the line that returns for a live session of an adapter that is not `claude` is removed; `wake` is optional.
+- [ ] `docs/adapters.md`: the interface table with `nudge` and its verdicts and the fallback keyword, the section "What the bridge needs from a harness" in words an adapter's author reads, and the `nudge` rows of the two bundled adapters.
 
-Verify: `AIMOST_IT=0 python3 -m unittest tests.test_dispatch tests.test_wakecourier tests.test_adapters -v` — the check must catch: a changed failure kind, a model messenger run after a `target`, a credential in the courier's environment, and a live session of an adapter without `nudge` that is nudged anyway.
+Verify: `AIMOST_IT=0 python3 -m unittest tests.test_dispatch tests.test_wakecourier tests.test_adapters -v` — the check must catch: a changed failure kind, a model messenger run after a `target`, a credential in the courier's environment, a courier or a `claude` run for a role of another adapter, a live session of an adapter without `nudge` that is nudged anyway, and a nudge judged read by the adapter's word and not by the cursor.
 
 ## 6d. The bundled adapters are documented, and a test keeps it so (red first) — this repo
 

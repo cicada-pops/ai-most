@@ -16,7 +16,8 @@ The wish is a clean split that survives either repo changing: the bridge reaches
 
 ## What changes
 
-- The adapter interface is written down as a contract: `wake` is required; `live`, `find`, `hint` stay optional; two new optional functions, `sessions` (the live sessions of the harness, in a neutral row) and `nudge` (tell a live idle session to read its inbox).
+- The adapter interface is written down as a contract in capabilities, not in Claude Code's mechanics: state of the session (`live`, `sessions`), deliver to a live idle session (`nudge`), bring back a closed one (`wake`), find the session (`find`), hint how the owner starts it (`hint`); every function is optional, and a harness with none of the first three still works through its own hooks reading the inbox on the next turn.
+  The dispatcher asks what an adapter can do, never which harness it is; the courier and the model messenger become the `claude` adapter's private way of nudging.
   The reading of the harness's stores that hooks do (the name of the calling session, the end of a turn) is not an adapter function; it has one home in the bridge.
 - The dispatcher asks the adapter's `live()` for every harness, Claude Code included; its own `claude agents --json` reading, the "busy but the turn ended" transcript test and the sniffing of `agentSetting` move behind the bundled `claude` adapter.
 - A role's session is the one whose latest name is the role, for the resume, for the directory lookup and everywhere else a role is resolved to a session.
@@ -34,5 +35,5 @@ The wish is a clean split that survives either repo changing: the bridge reaches
 - Affected tests: `tests/test_adapters.py`, `tests/test_dispatch.py`, `tests/test_hooks.py`, `tests/test_connections.py`, `tests/test_commands.py`, `tests/test_turn_origin.py`, `tests/test_activity.py`.
 - Deployment: no migration of state; the bundled `claude` adapter keeps today's behaviour for a bridge without the plugin.
   The plugin's adapter file arrives with the plugin's own release and only after the bridge release that honours a shadowing `claude` adapter (group 6).
-- Needs the owner's answers to Q2 before group 6c, to Q1 before group 7, and to Q3 and Q9 before the plugin's groups (`design.md`).
+- Needs the owner's answers to Q1 before group 7, and to Q3 and Q9 before the plugin's groups (`design.md`).
 - Out of scope: a harness other than Claude Code and Codex; the plugin's own tab, compaction and playbook behaviour; the choice of the surface a resumed session lands in.

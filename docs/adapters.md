@@ -17,8 +17,16 @@ It may define:
 | `live(name)` | no | Liveness of the role's session. |
 | `find(name)` | no | The harness session the role resolves to, as a string, or `None`. |
 | `hint(name)` | no | The command that starts the role, as a string. |
+| `nudge(name, text, *, fallback=False)` | no | Tells a live idle session to read its inbox now; answers `ok`, `target` or `fault`. Not in the code yet: the change `session-contract` (group 6c) adds it. |
 
 Anything else a module carries is ignored.
+
+The functions are the bridge's capabilities asked of a harness, not Claude Code's mechanics: the state of the role's session (`live`), delivery to a live idle session (`nudge`), bringing back a closed one (`wake`), finding the session (`find`), the owner's start hint (`hint`).
+The dispatcher asks what an adapter can do and never which harness it is.
+A harness with none of state, delivery and bringing back still works: its own hooks read the inbox on the role's next turn.
+How a nudge travels is the adapter's business; the bundled `claude` adapter's way, the courier and the model messenger, is private to it and works because Claude Code has a tool that sends a message to another session.
+Today `wake` is required; the change makes it optional too (Q-wake-optional), so that a harness with no launch of its own needs no more than a hint.
+The design is `openspec/changes/session-contract/design.md`, the section "What the bridge needs from a harness".
 
 `wake` receives the role `name`, the registry entry's `model` (a string or `None`) and `args` (a list of strings), the owner's `flags`, and `unread`, the number of unread events.
 `flags` is a dict of the shape `{"args": [...], "settings": "..."}`: `args` is the owner's `AIMOST_WAKE_ARGS` split into words, `settings` is the role's resolved `--settings` value (empty when none).
@@ -96,7 +104,7 @@ Three things hold for both adapters.
 
 ### One code path for every harness, and the asymmetry that exists today
 
-The contract is that the dispatcher reaches a session of any harness in one way: `wake` for a launch, `live` for the state, `nudge` for telling a live idle session, `hint` for the owner's message, `find` for the session behind the name.
+The contract is that the dispatcher reaches a session of any harness in one way, by capability: `wake` for a launch, `live` for the state, `nudge` for telling a live idle session to read its inbox, `hint` for the owner's message, `find` for the session behind the name.
 Liveness is an optional capability of a harness: an adapter with `live` lets the dispatcher tell idle from busy and resume only a closed session, and an adapter without it is fire-and-forget.
 The code today does not yet hold to that, in one place: in `_one` (`dispatch.py:797`) the line `own_list = (not registered) or aname == "claude"` sends a role of the adapter named `claude`, and every role not in the registry, through the dispatcher's own read of `claude agents --json` (`dispatch.py:635`, `agents_list`) and its own courier launch, while the roles of any other adapter go through the adapter's `live` (`_adapter_live`) and are never nudged.
 So for the bundled `claude` adapter the `live` in the table below is computed by the adapter and also, separately, by the dispatcher, which does not call it; a `claude.py` the owner puts in the adapters directory is asked only whether it has `live`, never for the answer.
@@ -117,7 +125,7 @@ The change `session-contract` (groups 6, 6b, 6c) removes this: the dispatcher as
 | `live(name)` | Present. Runs `claude agents --json` (`dispatch.py:252`, 20 s) and reduces the entries named `name` that carry a status: `waiting` if any waits, else `idle` if any is idle, else `busy`; `none` when no entry of that name has a status (a finished background session stays listed without one). With the scratch list, `ops` is `busy`, `old` (no status) is `none`, `w` is `waiting`, an unknown name is `none`. `none` for every name when the binary is not installed; `None` when the command fails, times out or does not print a JSON list. See "Where the state comes from" below. | Absent: the adapter has no source of a session's state, so the dispatcher treats a Codex role as closed, fire-and-forget. Whether Codex keeps a state source is not verified (Q-codex-state, below). |
 | `hint(name)` | `` `claude -n ops` in its directory, or `aimost wake add ops --relaunch on` `` | `` `codex` in its directory with `AIMOST_ROLE=builder` set so its hook names the role (it then joins the map this adapter resumes by), and `aimost wake add builder --adapter codex --args -C --args <dir>` `` |
 | `sessions()` | Absent. The bot status and the waiting reminder read the list in the dispatcher itself (the asymmetry above). | Absent: no list of live sessions. |
-| `nudge(name, text)` | Absent from the module; the dispatcher does it for Claude Code roles, see below. | Absent: a live Codex session is never nudged, its own hook delivers events. |
+| `nudge(name, text)` | Absent from the module today; the dispatcher does it for Claude Code roles, see below. After group 6c it is this adapter's own: the courier and the model messenger, which work because Claude Code has a cross-session message tool and speaks the Anthropic API, move behind it, and no other adapter uses them. | Absent: a live Codex session is never nudged; its own hook delivers the events at the start of its next turn (`UserPromptSubmit`) and at its `Stop`, and a closed one is resumed by `wake`. No Codex mechanism for telling an open session is known or claimed (Q-nudge-without-a-message-tool). |
 | Refusals and failures | No session titled with the role: `None`, the "nobody to wake" DM. Binary not installed: the launch cannot start (exit code 127), a `resume` failure toward the role's streak. Transcript unreadable or without a usable `cwd`: the launch runs from the home directory and Claude Code itself refuses a session it cannot find there. | No map entry or no pinned directory: `None`, the DM. Binary not on `PATH`: an `adapter` failure of the role, one log line, retried on the next pass. A cursor that does not move after the window: an `adapter` failure; five in a row alert the owner. |
 
 ### Where the state comes from
@@ -139,7 +147,7 @@ For `codex` nothing is read: see Q-codex-state in `openspec/changes/session-cont
 | no answer | The role is left alone for this pass; other adapters and `cmd` entries go on. |
 
 For a live session of any other adapter the dispatcher sends nothing (`dispatch.py:837`): the harness's own hooks deliver, and an adapter with no `live` is never live.
-This is the other half of the asymmetry; group 6c of the change gives every adapter the same `nudge` seat.
+This is the other half of the asymmetry; group 6c of the change, part of the core interface group, gives every adapter the same `nudge` seat and moves the courier and the model messenger into the `claude` adapter.
 
 ### A role that never had a session
 
