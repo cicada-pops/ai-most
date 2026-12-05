@@ -13,15 +13,10 @@ MODEL_FLAG = "--model"
 
 
 def find(name: str) -> Optional[str]:
-    """The newest session titled ``name`` (the transcripts' custom title)."""
+    """The newest session whose latest title (the transcripts' custom title) is ``name``."""
     from .. import connections
-    found = []
-    for p in connections._find_transcripts(f'"customTitle":"{name}"'):
-        try:
-            found.append((p.stat().st_mtime, p))
-        except OSError:
-            pass
-    return max(found)[1].stem if found else None
+    p = connections.newest_titled(name)
+    return p.stem if p else None
 
 
 def session_dir(sid: str) -> str:

@@ -125,6 +125,52 @@ def _find_transcripts(needle: str) -> List[Path]:
     return hits
 
 
+def latest_title(p: Path, tail_bytes: Optional[int] = None) -> Optional[str]:
+    """The last custom title recorded in a transcript (a rename appends a new record): the tail first; when the tail
+    holds none, a line search for the title records only (``grep``, else a streaming scan) — memory stays at one line."""
+    def last(lines) -> Optional[str]:
+        title = None
+        for line in lines:
+            if '"custom-title"' not in line:
+                continue
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(rec, dict) and rec.get("type") == "custom-title" and rec.get("customTitle"):
+                title = rec["customTitle"]
+        return title
+    try:
+        t = last(tail_lines(p, tail_bytes))
+        if t:
+            return t
+        try:
+            with subprocess.Popen(["grep", "-aF", '"custom-title"', str(p)], stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, text=True, errors="replace") as g:
+                t = last(g.stdout)
+            return t
+        except FileNotFoundError:
+            pass
+        with open(p, encoding="utf-8", errors="replace") as f:
+            return last(f)
+    except OSError:
+        return None
+
+
+def newest_titled(name: str) -> Optional[Path]:
+    """The newest transcript whose LATEST title is ``name``: a session renamed away from it is not the role."""
+    found = []
+    for p in _find_transcripts(f'"customTitle":"{name}"'):
+        try:
+            found.append((p.stat().st_mtime, p))
+        except OSError:
+            continue
+    for _, p in sorted(found, reverse=True):
+        if latest_title(p) == name:
+            return p
+    return None
+
+
 def file_has(p: Path, needle: str) -> bool:
     """Whether a (possibly huge) file contains the needle — without loading it: ``grep -qF``, else a streaming scan."""
     try:
@@ -188,13 +234,8 @@ def session_cwd(role: str) -> Optional[str]:
     if hit and time.time() - hit[0] < CWD_TTL_S:
         _cwd_mem[role] = tuple(hit)
         return hit[1]
-    found = []
-    for p in _find_transcripts(f'"customTitle":"{role}"'):
-        try:
-            found.append((p.stat().st_mtime, p))
-        except OSError:
-            pass
-    cwd = _transcript_cwd(max(found)[1]) if found else None
+    p = newest_titled(role)
+    cwd = _transcript_cwd(p) if p else None
     _cwd_mem[role] = (time.time(), cwd)
     d = _cwd_disk()
     d[role] = [time.time(), cwd]

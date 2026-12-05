@@ -29,3 +29,5 @@ An idea becomes a change only through its own proposal; rejected ideas are not k
 - 2026-12-04 — a message addressed to the role `mp-devops-worker` while the live session is named `devops-worker` reaches no one ("nobody"): the address and the session name differ.
 - 2026-12-04 — a chat event that arrives after an unread peer event in a `cli` inbox is never recorded as `mode-cli` (the batch is handled as a peer wake), so the trace sentence for that event shows the peer wake's decision instead.
 - 2026-12-05 — a rollback of a prefix drop within 24 h can restore a prefix that another person claimed in between (the drop released the claim at once); the rollback's plan does not check the claim.
+- 2026-12-05 — the closed-session working-directory cache (`CWD_TTL_S`, an hour) is not dropped when a session is renamed, so a role can keep the old directory for up to an hour after a rename.
+- 2026-12-05 — the transcript search for a role's name uses a fixed-string pattern with the name between quotes, so a name that contains `"` or `\` (escaped in the JSON record) is never found.
