@@ -8,9 +8,9 @@ Group 5 can be released only after group 6 is, because until then a shadowing `c
 
 ## 1. The latest name decides (red first) — this repo
 
-- [ ] Write the failing tests first: `tests/test_adapters.py` (Find: a session renamed away from the role is not the role's session and the role is "nobody to wake"; two sessions that both end with the role's title give the newer; a session whose title text appears inside a message but is not a title record; a title record in the middle of a very long transcript), `tests/test_connections.py` (SessionCwd: the same cases for the directory lookup, and the cache does not keep a renamed-away answer past its lifetime).
-- [ ] `connections`: one function that takes the candidates of `_find_transcripts` and keeps those whose last `custom-title` record names the role, streaming only the title records (no transcript read whole).
-- [ ] `adapters/claude.py` `find` and `connections.session_cwd` use it.
+- [x] Write the failing tests first: `tests/test_adapters.py` (Find: a session renamed away from the role is not the role's session and the role is "nobody to wake"; two sessions that both end with the role's title give the newer; a session whose title text appears inside a message but is not a title record; a title record in the middle of a very long transcript), `tests/test_connections.py` (SessionCwd: the same cases for the directory lookup, and the cache does not keep a renamed-away answer past its lifetime).
+- [x] `connections`: one function that takes the candidates of `_find_transcripts` and keeps those whose last `custom-title` record names the role, streaming only the title records (no transcript read whole).
+- [x] `adapters/claude.py` `find` and `connections.session_cwd` use it.
 
 Verify: `AIMOST_IT=0 python3 -m unittest tests.test_adapters tests.test_connections -v` — the check must catch: a renamed-away session resumed, a title quoted in a message taken as the title, the older of two sessions chosen, and a transcript read whole into memory.
 

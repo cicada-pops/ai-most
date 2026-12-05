@@ -308,6 +308,37 @@ class ClaudeAdapter(AdapterTest):
         self.assertEqual(adapters.load("claude").find("boss"), cur)
         self.assertEqual(adapters.load("claude").find("other"), old)
 
+    def test_a_resumed_copy_ending_with_the_same_title_gives_the_newer(self):
+        self.fake_claude()
+        old = self.session("boss")
+        copy = self.session("boss")
+        os.utime(self.transcript(old), (1, 1))
+        self.assertEqual(adapters.load("claude").find("boss"), copy)
+        os.utime(self.transcript(old), None)
+        os.utime(self.transcript(copy), (1, 1))
+        self.assertEqual(adapters.load("claude").find("boss"), old)
+
+    def test_a_title_quoted_in_a_message_is_not_a_title_record(self):
+        self.fake_claude()
+        sid = self.session("other")
+        self.append(sid, {"type": "user", "toolUseResult": {"customTitle": "boss", "note": "a nested object, not a title record"}},
+                    {"type": "custom-title-note", "customTitle": "boss"})
+        self.assertIsNone(adapters.load("claude").find("boss"))
+        self.assertEqual(adapters.load("claude").find("other"), sid)
+
+    def test_a_rename_in_the_middle_of_a_very_long_transcript_decides(self):
+        self.fake_claude()
+        from aimost import connections
+        sid = self.session("boss")
+        filler = {"type": "assistant", "text": "x" * 1000}
+        self.append(sid, {"type": "custom-title", "customTitle": "other", "sessionId": sid}, *([filler] * 5000))
+        self.assertGreater(self.transcript(sid).stat().st_size, 4 * connections.TAIL_BYTES // 4)
+        saved = connections.TAIL_BYTES
+        connections.TAIL_BYTES = 100_000                       # the last title is far outside the tail window
+        self.addCleanup(setattr, connections, "TAIL_BYTES", saved)
+        self.assertIsNone(adapters.load("claude").find("boss"))
+        self.assertEqual(adapters.load("claude").find("other"), sid)
+
     def test_no_session_is_nobody_with_the_new_hint(self):
         self.fake_claude()
         p = self.plan("ghost")
