@@ -30,3 +30,11 @@ python3 -m unittest discover -s tests -t tests
 ```
 
 Unit tests need nothing but Python ≥ 3.8. Integration tests run against a disposable Mattermost in CI; set `AIMOST_IT=0` to skip them locally.
+
+Run the commands from the repository root, on an up-to-date `main` (a stale checkout finds no new tests).
+`python3 -m unittest` starts Python's built-in test runner; `discover -s tests -t tests` says that the tests live in `tests/` and that `tests/` is also the root for imports, which the tests rely on (`python3 -m unittest tests.test_questions` fails with an import error).
+To run one test, add `-k <part of its name>` and `-v`:
+
+```bash
+AIMOST_IT=0 python3 -m unittest discover -s tests -t tests -k test_the_limit_is_inclusive -v
+```
