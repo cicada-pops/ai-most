@@ -10,6 +10,8 @@ from typing import List, Optional, Tuple
 
 NAME = "claude"
 MODEL_FLAG = "--model"
+# Session commands the harness's tools print into the pane: they are not the owner typing (see ``turn_origin``).
+LIFECYCLE = ("wake-up", "compact", "self-compact")
 
 
 def find(name: str) -> Optional[str]:

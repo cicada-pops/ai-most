@@ -21,6 +21,8 @@ from .. import paths
 
 NAME = "codex"
 MODEL_FLAG = "-m"
+# ``compact`` is the harness's; ``wake-up`` and ``self-compact`` are the plugin's, typed into any pane.
+LIFECYCLE = ("compact", "wake-up", "self-compact")
 
 _dropped_logged = False
 

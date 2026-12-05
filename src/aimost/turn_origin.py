@@ -125,30 +125,43 @@ def owner_typed_since(path: str, since: float) -> bool:
 
 
 # Session-lifecycle commands that tools print into the pane (a restart prints /wake-up, self-compaction /compact and
-# /wake-up): typed by a program, not the owner's word to the session. The words are the owner's setting —
-# ``<config>/lifecycle`` (one command name per line), ``AIMOST_LIFECYCLE`` (space-separated) over it; neither set,
-# or the file unreadable or empty — the defaults.
+# /wake-up): typed by a program, not the owner's word to the session. The commands are the harness's own — the module
+# constant ``LIFECYCLE`` of its bundled adapter, read without calling the adapter and never from a shadowing one — and
+# the owner's setting adds to them: ``<config>/lifecycle`` (one command name per line) and ``AIMOST_LIFECYCLE``
+# (space-separated), both added; a broken or empty file adds nothing.
 DEFAULT_LIFECYCLE = ("wake-up", "compact", "self-compact")
 # Printed bare: ``/wake-up please do X`` is the owner's own sentence, ``/compact keep pointers`` is the tool's.
 _BARE = {"wake-up"}
 
 
-def _words() -> Tuple[str, ...]:
-    env = os.environ.get("AIMOST_LIFECYCLE", "").split()
-    if env:
-        return tuple(w.lstrip("/") for w in env if w.lstrip("/"))
+def _harness_words(harness: str) -> Tuple[str, ...]:
+    """The bundled adapter's ``LIFECYCLE``; the three defaults when it names none or the harness is not a bundled one."""
+    import importlib
+    from . import adapters
+    if harness not in adapters.BUNDLED:
+        return DEFAULT_LIFECYCLE
+    try:
+        words = getattr(importlib.import_module(f"{adapters.__name__}.{harness}"), "LIFECYCLE")
+        return tuple(str(w).lstrip("/") for w in words if str(w).lstrip("/")) or DEFAULT_LIFECYCLE
+    except (ImportError, AttributeError, TypeError):
+        return DEFAULT_LIFECYCLE
+
+
+def _owner_words() -> Tuple[str, ...]:
+    out = [w.lstrip("/") for w in os.environ.get("AIMOST_LIFECYCLE", "").split() if w.lstrip("/")]
     try:
         lines = (paths.config_dir() / "lifecycle").read_text(encoding="utf-8").splitlines()
     except (OSError, ValueError):
-        return DEFAULT_LIFECYCLE
-    return tuple(w for w in (ln.strip().lstrip("/") for ln in lines) if w and " " not in w) or DEFAULT_LIFECYCLE
+        return tuple(out)
+    out += [w for w in (ln.strip().lstrip("/") for ln in lines) if w and " " not in w]
+    return tuple(out)
 
 
 @functools.lru_cache(maxsize=None)
-def lifecycle_pattern() -> "re.Pattern[str]":
-    """The pattern of lifecycle commands, built once per process from the setting."""
+def lifecycle_pattern(harness: str = "claude") -> "re.Pattern[str]":
+    """The pattern of lifecycle commands of one harness, built once per process and harness."""
     alts = []
-    for w in _words():
+    for w in dict.fromkeys(_harness_words(harness) + _owner_words()):
         n = re.escape(w)
         alts.append(rf"/{n}\s*$" if w in _BARE else rf"/{n}\b")
         alts.append(rf"<command-message>{n}</command-message>")
@@ -156,49 +169,38 @@ def lifecycle_pattern() -> "re.Pattern[str]":
     return re.compile(r"^\s*(?:" + "|".join(alts) + ")")
 
 
-class _Lifecycle:
-    """``LIFECYCLE.match(text)`` stays the call site's spelling; the pattern behind it is the setting."""
-
-    @staticmethod
-    def match(text: str):
-        return lifecycle_pattern().match(text)
-
-
-LIFECYCLE = _Lifecycle()
-
-
-def typed_in_turn(path: str) -> int:
+def typed_in_turn(path: str, harness: str = "claude") -> int:
     """When the owner last typed into the session in the current turn (epoch; 0 — not in this turn): the turn start when it
     is ``human``, else the newest mid-turn ``queued_command`` of ``origin.kind=human`` after it. A wake-up or a session's
-    message starting the turn, typing in an earlier turn, and a lifecycle command a tool printed (``LIFECYCLE``) do not
-    count."""
+    message starting the turn, typing in an earlier turn, and a lifecycle command a tool printed (the harness's lifecycle commands) do
+    not count."""
     recs = tail(path)
     i = turn_start(recs)
     if i is None:
         return 0
-    at = ts(recs[i]) if classify(recs[i]) == "human" and not LIFECYCLE.match(_text(recs[i])) else 0
+    at = ts(recs[i]) if classify(recs[i]) == "human" and not lifecycle_pattern(harness).match(_text(recs[i])) else 0
     for r in recs[i + 1:]:
         a = r.get("attachment") or {}
         if r.get("type") == "attachment" and a.get("type") == "queued_command" \
-                and (a.get("origin") or {}).get("kind") == "human" and not LIFECYCLE.match(str(a.get("prompt") or "")):
+                and (a.get("origin") or {}).get("kind") == "human" and not lifecycle_pattern(harness).match(str(a.get("prompt") or "")):
             at = max(at, ts(r))
     return at
 
 
-def _typed(r: dict) -> int:
+def _typed(r: dict, harness: str = "claude") -> int:
     """The record's time when it is the owner's typing (a ``human`` turn start or mid-turn input), else 0."""
-    if _kind(r) == "human" and classify(r) == "human" and not LIFECYCLE.match(_text(r)):
+    if _kind(r) == "human" and classify(r) == "human" and not lifecycle_pattern(harness).match(_text(r)):
         return ts(r)
     a = r.get("attachment") or {}
     if r.get("type") == "attachment" and a.get("type") == "queued_command" \
-            and (a.get("origin") or {}).get("kind") == "human" and not LIFECYCLE.match(str(a.get("prompt") or "")):
+            and (a.get("origin") or {}).get("kind") == "human" and not lifecycle_pattern(harness).match(str(a.get("prompt") or "")):
         return ts(r)
     return 0
 
 
-def last_typed(path: str) -> int:
+def last_typed(path: str, harness: str = "claude") -> int:
     """When the owner last typed into the session in any turn within the tail (epoch; 0 — never)."""
-    return max([_typed(r) for r in tail(path)] or [0])
+    return max([_typed(r, harness) for r in tail(path)] or [0])
 
 
 def turn_ended(path: str) -> bool:

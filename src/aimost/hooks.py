@@ -283,7 +283,8 @@ def ask_guard(inp: dict) -> Result:
         return PASS
     via, who, thread, why = conn["NAME"], conn.get("OWNER", ""), "", ""
     if not source.startswith("label"):
-        place, v, thread, typed, at = inbox.ask_place(name, str(inp.get("transcript_path") or ""))
+        place, v, thread, typed, at = inbox.ask_place(name, str(inp.get("transcript_path") or ""),
+                                                       "codex" if is_codex(inp) else "claude")
         if place == "terminal":
             return PASS
         via = v or via
