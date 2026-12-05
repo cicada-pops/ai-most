@@ -45,6 +45,7 @@ The adapter also composes the text the session is told to read: the bare `/inbox
 `live(name)` returns `"none"`, `"idle"`, `"busy"` or `"waiting"`, or `None` when the query did not answer.
 `hint(name)` is optional; without it the DM names `aimost wake add <role>`.
 
+A plugin that prints its own session commands into the pane (a restart, a compaction) names them in `<config>/lifecycle`, one command name per line, or in `AIMOST_LIFECYCLE` (space-separated, over the file), so the bridge does not take them for the owner typing; neither set means `wake-up`, `compact` and `self-compact`.
 A detached launch gets the role in `AIMOST_ROLE` from the dispatcher, and the adapter's command must keep it in the environment of the session it starts, because the session's hook names its role by it.
 Every call into an adapter (`wake`, `live`, `hint`, the import of the module itself, a synchronous launch) is bounded by `AIMOST_WAKE_TIMEOUT_S` (60 s); a call that raises or does not return is an `adapter` failure of that role and stops no one else.
 A `hint` that raises or does not return falls back to the default text, and an import that does not return makes the adapter unloadable.

@@ -18,10 +18,14 @@ Only the tail of the transcript is read (transcripts can be hundreds of MB).
 from __future__ import annotations
 
 import calendar
+import functools
 import json
+import os
 import re
 import time
 from typing import List, Optional, Tuple
+
+from . import paths
 
 TAIL_LINES = 4000
 TAIL_BYTES = 4_000_000
@@ -121,9 +125,46 @@ def owner_typed_since(path: str, since: float) -> bool:
 
 
 # Session-lifecycle commands that tools print into the pane (a restart prints /wake-up, self-compaction /compact and
-# /wake-up): typed by a program, not the owner's word to the session.
-LIFECYCLE = re.compile(r"^\s*(?:/wake-up\s*$|/(?:compact|self-compact)\b|<command-message>(?:wake-up|compact|self-compact)"
-                       r"</command-message>|<command-name>/(?:wake-up|compact|self-compact)</command-name>)")
+# /wake-up): typed by a program, not the owner's word to the session. The words are the owner's setting —
+# ``<config>/lifecycle`` (one command name per line), ``AIMOST_LIFECYCLE`` (space-separated) over it; neither set,
+# or the file unreadable or empty — the defaults.
+DEFAULT_LIFECYCLE = ("wake-up", "compact", "self-compact")
+# Printed bare: ``/wake-up please do X`` is the owner's own sentence, ``/compact keep pointers`` is the tool's.
+_BARE = {"wake-up"}
+
+
+def _words() -> Tuple[str, ...]:
+    env = os.environ.get("AIMOST_LIFECYCLE", "").split()
+    if env:
+        return tuple(w.lstrip("/") for w in env if w.lstrip("/"))
+    try:
+        lines = (paths.config_dir() / "lifecycle").read_text(encoding="utf-8").splitlines()
+    except (OSError, ValueError):
+        return DEFAULT_LIFECYCLE
+    return tuple(w for w in (ln.strip().lstrip("/") for ln in lines) if w and " " not in w) or DEFAULT_LIFECYCLE
+
+
+@functools.lru_cache(maxsize=None)
+def lifecycle_pattern() -> "re.Pattern[str]":
+    """The pattern of lifecycle commands, built once per process from the setting."""
+    alts = []
+    for w in _words():
+        n = re.escape(w)
+        alts.append(rf"/{n}\s*$" if w in _BARE else rf"/{n}\b")
+        alts.append(rf"<command-message>{n}</command-message>")
+        alts.append(rf"<command-name>/{n}</command-name>")
+    return re.compile(r"^\s*(?:" + "|".join(alts) + ")")
+
+
+class _Lifecycle:
+    """``LIFECYCLE.match(text)`` stays the call site's spelling; the pattern behind it is the setting."""
+
+    @staticmethod
+    def match(text: str):
+        return lifecycle_pattern().match(text)
+
+
+LIFECYCLE = _Lifecycle()
 
 
 def typed_in_turn(path: str) -> int:

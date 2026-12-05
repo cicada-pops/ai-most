@@ -133,6 +133,89 @@ class TypedInTurn(SessionTest):
         self.assertEqual(to.typed_in_turn(str(self.tmp / "none.jsonl")), 0)
 
 
+class LifecycleSetting(SessionTest):
+    """The lifecycle words are the owner's setting: <config>/lifecycle, AIMOST_LIFECYCLE over it, three defaults."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        import os
+        self.cfg = self.tmp / "cfg"
+        self.cfg.mkdir()
+        os.environ["AIMOST_CONFIG_DIR"] = str(self.cfg)
+        os.environ.pop("AIMOST_LIFECYCLE", None)
+        self.addCleanup(os.environ.pop, "AIMOST_LIFECYCLE", None)
+        self.addCleanup(self.reload)
+        self.reload()
+
+    def reload(self) -> None:
+        """The pattern is built once per process: a test that changes the setting starts a new "process"."""
+        fn = getattr(to, "lifecycle_pattern", None)
+        if fn is not None:
+            fn.cache_clear()
+
+    def typed(self, text: str) -> int:
+        self.reload()
+        sid = self.session("s")
+        self.append(sid, self.user("human", text))
+        return to.typed_in_turn(str(self.transcript(sid)))
+
+    DEFAULTS = ("/wake-up", "/compact", "/self-compact", "<command-name>/wake-up</command-name>")
+
+    def test_defaults_do_not_count(self):
+        for t in self.DEFAULTS:
+            self.assertEqual(self.typed(t), 0, t)
+
+    def test_file_names_a_word(self):
+        (self.cfg / "lifecycle").write_text("park\n")
+        self.assertEqual(self.typed("/park"), 0)
+        self.assertEqual(self.typed("<command-name>/park</command-name>"), 0)
+        self.assertGreater(self.typed("/other"), 0)
+
+    def test_file_replaces_the_default_list(self):
+        (self.cfg / "lifecycle").write_text("park\n")
+        self.assertGreater(self.typed("/compact"), 0, "a file names the whole list")
+
+    def test_env_over_file(self):
+        import os
+        (self.cfg / "lifecycle").write_text("park\n")
+        os.environ["AIMOST_LIFECYCLE"] = "nap  doze"
+        self.assertEqual(self.typed("/nap"), 0)
+        self.assertEqual(self.typed("/doze now"), 0)
+        self.assertGreater(self.typed("/park"), 0, "the env replaces the file")
+
+    def test_slash_blank_lines_and_regex_chars_in_names(self):
+        (self.cfg / "lifecycle").write_text("\n/park\n  a.b  \n")
+        self.assertEqual(self.typed("/park"), 0)
+        self.assertEqual(self.typed("/a.b"), 0)
+        self.assertGreater(self.typed("/axb"), 0, "a name is text, not a pattern")
+
+    def test_unreadable_file_leaves_defaults(self):
+        (self.cfg / "lifecycle").write_bytes(b"\xff\xfe\x00park\n")
+        for t in self.DEFAULTS:
+            self.assertEqual(self.typed(t), 0, t)
+        self.assertGreater(self.typed("/other"), 0)
+
+    def test_directory_instead_of_file_leaves_defaults(self):
+        (self.cfg / "lifecycle").mkdir()
+        for t in self.DEFAULTS:
+            self.assertEqual(self.typed(t), 0, t)
+
+    def test_empty_file_leaves_defaults(self):
+        """The spec says nothing of an empty file; an empty list must not turn the guard off."""
+        for body in ("", "\n  \n"):
+            (self.cfg / "lifecycle").write_text(body)
+            for t in self.DEFAULTS:
+                self.assertEqual(self.typed(t), 0, t)
+
+    def test_pattern_built_once_per_process(self):
+        (self.cfg / "lifecycle").write_text("park\n")
+        self.assertEqual(self.typed("/park"), 0)
+        (self.cfg / "lifecycle").write_text("nap\n")
+        sid = self.session("s2")
+        self.append(sid, self.user("human", "/park"))
+        self.assertEqual(to.typed_in_turn(str(self.transcript(sid))), 0, "no rereading inside one process")
+
+
 class LastTyped(SessionTest):
     """The owner's latest typing in any turn (auto mode: the terminal counts for AIMOST_ASK_TERMINAL_S after it)."""
 
