@@ -171,11 +171,10 @@ def attempt(box: "inbox.Inbox", entry: dict, unread: int, flags: Optional[Dict[s
     try:
         mod = mod if mod is not None else load(str(aname))
         w: Optional[Callable] = getattr(mod, "wake", None)
-        if not callable(w):
-            raise AdapterError(f"adapter {aname!r} has no wake()")
-        got = bounded(w, dispatch.wake_timeout(), "wake()", name, model=entry.get("model"),
-                      args=list(entry.get("args") or []), flags=flags if flags is not None else owner_flags(),
-                      unread=unread)
+        # no ``wake`` at all is the shape of a harness that cannot be resumed: nobody to wake, not a failure
+        got = None if not callable(w) else bounded(
+            w, dispatch.wake_timeout(), "wake()", name, model=entry.get("model"), args=list(entry.get("args") or []),
+            flags=flags if flags is not None else owner_flags(), unread=unread)
         if got is None:
             return Plan("nobody", hint=hint_of(mod, name), module=mod, live=has_live(mod),
                         reason="no session of that name")

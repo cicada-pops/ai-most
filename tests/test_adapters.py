@@ -127,14 +127,40 @@ class FixtureAdapter(AdapterTest):
         self.assertIsNone(cli_wake.resolve_adapter("../evil"))
 
 
+class NudgeShape(AdapterTest):
+    """Group 6c: ``nudge`` and ``wake`` are optional capabilities."""
+
+    NUDGER = ("def live(name):\n    return 'none'\n"
+              "def nudge(name, text, *, fallback=False):\n    return 'ok'\n"
+              "def hint(name):\n    return 'open ' + name + ' by hand'\n")
+
+    def test_a_module_with_a_nudge_and_no_wake_is_nobody_to_wake_with_its_hint(self):
+        self.adapter("nudger", self.NUDGER)
+        p = self.plan("w", adapter="nudger")
+        self.assertEqual(p.kind, "nobody")
+        self.assertEqual(adapters.hint_of(p.module, "w"), "open w by hand")
+        self.assertEqual(p.hint, "open w by hand")
+        self.assertNotIn("w" + SEP + "adapter", self.streaks(), "a missing wake is a shape, not a failure")
+        self.assertNotIn("has no wake", self.dlog())
+
+    def test_a_bare_module_is_nobody_to_wake_too(self):
+        self.adapter("nowake", "NAME = 'nowake'\n")
+        p = self.plan("w", adapter="nowake")
+        self.assertEqual(p.kind, "nobody")
+        self.assertIn("aimost wake add w", p.hint)
+
+    def test_the_bundled_claude_adapter_has_a_nudge_and_codex_none(self):
+        self.assertTrue(callable(getattr(adapters.load("claude"), "nudge", None)))
+        self.assertFalse(callable(getattr(codex_adapter, "nudge", None)))
+
+
 class BrokenAdapter(AdapterTest):
     def test_a_broken_adapter_unwakes_only_its_role(self):
         self.adapter("fixture", FIXTURE)
         self.adapter("badimport", "raise RuntimeError('boom\\nsecond line')\n")
         self.adapter("badexit", "import sys\nsys.exit(3)\n")
         self.adapter("badwake", "def wake(name, **kw):\n    raise ValueError('nope')\n")
-        self.adapter("nowake", "NAME = 'nowake'\n")
-        for a in ("badimport", "badexit", "badwake", "nowake", "missing"):
+        for a in ("badimport", "badexit", "badwake", "missing"):
             p = self.plan("r-" + a, adapter=a)
             self.assertEqual(p.kind, "failed", a)
             self.assertNotIn("\n", p.reason, a)

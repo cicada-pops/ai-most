@@ -6,14 +6,22 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
+import subprocess
 import threading
 import time
+from pathlib import Path
 from typing import List, Optional, Tuple
 
 NAME = "claude"
 MODEL_FLAG = "--model"
 # Session commands the harness's tools print into the pane: they are not the owner typing (see ``turn_origin``).
 LIFECYCLE = ("wake-up", "compact", "self-compact")
+# What a nudge that was not read may mean here: Claude Code holds an inbound inter-session message for review when the
+# sender's permission mode class differs. The dispatcher names it in the log and the decision log of an unread nudge.
+UNREAD_HINT = {"key": "crossSessionInbound",
+               "text": "a held inbound message? the receiver gates cross-session messages unless its settings "
+                       "accept them (crossSessionInbound) or match the sender's permission mode"}
 
 
 def find(name: str) -> Optional[str]:
@@ -136,3 +144,124 @@ def wake(name: str, *, model: Optional[str], args: List[str], flags: dict, unrea
         argv += [MODEL_FLAG, model]
     argv.append("/inbox")   # the bare wake word, the unread count does not ride in it
     return argv, session_dir(sid)
+
+
+# ── the nudge: a message to a live idle session, sent by the courier or the model messenger ──────────────────────────
+_ver: dict = {"read": False, "current": None}
+
+
+def _forget_version() -> None:
+    """A dispatcher start, for the version guard: the installed version is read again at the next courier wake."""
+    _ver.update(read=False, current=None)
+
+
+def _wake_dir() -> str:
+    from .. import paths
+    return paths.private_dir(paths.state_dir() / "wake").as_posix()
+
+
+def _courier_file() -> Path:
+    return Path(_wake_dir()) / "courier.json"
+
+
+def _claude_version() -> Optional[str]:
+    """``claude --version``, bounded; None when it did not answer (never fatal)."""
+    from .. import dispatch
+    try:
+        r = subprocess.run([dispatch.claude_bin(), "--version"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    out = r.stdout.strip()
+    return " ".join(out.split())[:80] if r.returncode == 0 and out else None
+
+
+def _version_change(force: bool = False) -> Optional[Tuple[str, str]]:
+    """(the version the courier was verified under, the installed one) when they differ — logged once for that change
+    (remembered in the record, so a restart does not repeat it); None when equal, unrecorded or unreadable. The
+    installed version is read once per dispatcher start, and again on ``force`` (after a courier failure)."""
+    from .. import dispatch
+    if force or not _ver["read"]:
+        _ver["read"] = True
+        _ver["current"] = _claude_version()
+    cur = _ver["current"]
+    rec = dispatch._read_json(_courier_file())
+    old = rec.get("version")
+    if not cur or not isinstance(old, str) or cur == old:
+        return None
+    if rec.get("noticed") != cur:
+        dispatch.log(f"claude changed from {old} to {cur}; the courier is unverified")
+        rec["noticed"] = cur
+        dispatch._write_json(_courier_file(), rec)
+    return old, cur
+
+
+def _record_version() -> None:
+    """A courier wake succeeded under the installed version: that is the version it is verified against."""
+    from .. import dispatch
+    cur = _ver["current"]
+    if cur and dispatch._read_json(_courier_file()).get("version") != cur:
+        dispatch._write_json(_courier_file(), {"version": cur, "verified": int(time.time())})
+
+
+def _courier_nudge(name: str, text: str):
+    """One message through the courier: ``ok``; ``("target", tool result)`` when the target refused (a missing
+    session — the courier did its whole turn); or ``("fault", note)`` (the courier is at fault: no verdict, a protocol
+    verdict, a launch that never reached it). The outcome is the courier's verdict, never the exit code of ``claude -p``."""
+    from .. import dispatch, wakecourier
+    wid = wakecourier.new_wake_id()
+    _version_change()
+    try:
+        wakecourier.start()
+        argv = wakecourier.launch_argv(dispatch.claude_bin(), wid, name, text)
+        rc = dispatch.wake_run(name, argv, cwd=_wake_dir(), timeout=dispatch.wake_timeout(),
+                               env=wakecourier.launch_env(os.environ))
+        v = wakecourier.take(wid)
+    except OSError as e:
+        rc, v = 127, None
+        why = f"the courier did not start ({e})"
+    else:
+        why = ""
+    if v is not None and v[0] == "ok":
+        _record_version()
+        return "ok"
+    if v is not None and v[0] == "target":
+        return "target", v[1] or "no detail"
+    if not why:
+        why = f"protocol: {v[1]}" if v is not None else \
+            (f"claude -p timed out after {dispatch.wake_timeout():g} s" if rc == 124 else f"no verdict, claude -p exit {rc}")
+    chg = _version_change(force=True)
+    chg_note = f"after the claude change {chg[0]} → {chg[1]}" if chg else ""
+    dispatch.log(f"wake {name} — courier fault: {why}" + (f" ({chg_note})" if chg_note else ""))
+    note = ("the harness has probably changed what it sends or expects; the model messenger delivers the wakes "
+            "meanwhile and costs tokens; `AIMOST_WAKE_COURIER=model` makes it the only path until the courier is fixed"
+            + (f"; {chg_note}" if chg_note else ""))
+    return "fault", note
+
+
+def _model_nudge(name: str, text: str):
+    """One message by a short ``claude -p`` run on a cheap model that is told to send it with ``SendMessage``; it carries
+    ``$AIMOST_WAKE_ARGS`` and the role's ``--settings`` so it runs where the role runs."""
+    from .. import dispatch
+    model = os.environ.get("AIMOST_WAKE_MODEL", "haiku")
+    prompt = (f"Load tools via ToolSearch 'select:SendMessage,ListAgents'. Send exactly one SendMessage to the local "
+              f"session named '{name}' with text: '{text}'. Reply only 'done' or the error.")
+    argv = [dispatch.claude_bin(), "-p"] + shlex.split(os.environ.get("AIMOST_WAKE_ARGS", "")) + \
+        ["--model", model, "--permission-mode", "bypassPermissions"]
+    settings = dispatch._role_settings(name)
+    if settings:
+        argv += ["--settings", settings]
+    argv.append(prompt)
+    rc = dispatch.wake_run(name, argv, cwd=_wake_dir(), timeout=120)
+    return "ok" if rc == 0 else ("target", f"claude -p exit {rc}")
+
+
+def nudge(name: str, text: str, *, fallback: bool = False):
+    """Tell the live idle session ``name`` to read its inbox: ``ok``, ``("target", why)`` or ``("fault", note)``. The
+    courier is the way, the model messenger is the owner's choice (``AIMOST_WAKE_COURIER=model``) and the fallback
+    (``fallback=True``, which the dispatcher asks after a ``fault``)."""
+    from .. import dispatch
+    if fallback:
+        dispatch.log(f"wake {name} — the courier is at fault, woken by the model messenger instead")
+    if fallback or os.environ.get("AIMOST_WAKE_COURIER") == "model":
+        return _model_nudge(name, text)
+    return _courier_nudge(name, text)

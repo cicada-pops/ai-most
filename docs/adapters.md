@@ -13,12 +13,12 @@ It may define:
 | ---- | -------- | ---------- |
 | `NAME` | no | The adapter's name, informational. The file name (or bundled name) is what is looked up. |
 | `MODEL_FLAG` | no | How the harness names its model flag (`--model`, `-m`), informational for the dispatcher. |
-| `wake(name, *, model, args, flags, unread)` | yes | Builds the launch of the role's session. |
+| `wake(name, *, model, args, flags, unread)` | no | Builds the launch of the role's session. An adapter without it has a closed role answered as `None` is: the owner gets the "nobody to wake" message with `hint`. |
 | `live(name)` | no | Liveness of the role's session: `none`, `idle`, `busy` or `waiting`, `None` when the query did not answer. `idle` is the adapter's word that the session can be told to read its inbox now; a harness that shows a session busy after its turn ended answers `idle` for it. The dispatcher asks it of every role's adapter, the `claude` adapter included, and reads no session list or transcript itself. |
 | `sessions()` | no | The harness's live sessions as a list of rows: `name`, `status` (`idle`, `busy` or `waiting`), `waiting_for` (what a waiting session waits for, a string), `cwd`, `background` (nobody reads its terminal) and `role_session` (it was started as an agent role); `None` when the query did not answer. The bridge ignores a field it does not know. The bot status, the waiting reminder, the `chat` default of an unlabelled live background or role session and the refusal of `cli` for a background one read these rows and nothing else; an adapter without `sessions` has none of them, which is a shape of its harness. |
 | `find(name)` | no | The harness session the role resolves to, as a string, or `None`. |
 | `hint(name)` | no | The command that starts the role, as a string. |
-| `nudge(name, text, *, fallback=False)` | no | Tells a live idle session to read its inbox now; answers `ok`, `target` or `fault`. Not in the code yet: the change `session-contract` (group 6c) adds it. |
+| `nudge(name, text, *, fallback=False)` | no | Tells a live idle session to read its inbox now; `text` is the line to carry. Answers `"ok"`, `"target"` (the session is not there: the target's fault) or `"fault"` (the adapter's own way is broken), alone or as a pair `(verdict, note)` with a one-line note: for `target` what the target said, for `fault` what the owner should read in the alert. An adapter without it leaves a live session to its own hooks. |
 
 Anything else a module carries is ignored.
 
@@ -26,7 +26,40 @@ The functions are the bridge's capabilities asked of a harness, not Claude Code'
 The dispatcher asks what an adapter can do and never which harness it is.
 A harness with none of state, delivery and bringing back still works: its own hooks read the inbox on the role's next turn.
 How a nudge travels is the adapter's business; the bundled `claude` adapter's way, the courier and the model messenger, is private to it and works because Claude Code has a tool that sends a message to another session.
-Today `wake` is required; the change makes it optional too (Q-wake-optional), so that a harness with no launch of its own needs no more than a hint.
+Every function is optional, `wake` included: a harness with no launch of its own needs no more than a hint.
+
+### What the bridge needs from a harness
+
+The bridge asks five things of a harness, each one optional function.
+An absent function is the shape of that harness, never a fault, and the dispatcher never asks which harness it is.
+
+| The bridge needs | The function | What the bridge does with the answer | Without it |
+| ---------------- | ------------ | ------------------------------------ | ---------- |
+| To know whether the role's session is running, and what it does | `live`, and `sessions` for the whole list | `none` allows a closed launch as `relaunch` says, `idle` allows a nudge, `busy` and `waiting` leave the role alone, no answer leaves that harness alone for the pass | The role is treated as closed and fire-and-forget |
+| To tell a live idle session to read its inbox | `nudge` | See below | A live session is left alone: its own hooks deliver the events on its next turn |
+| To bring a closed session back | `wake` | `(argv, cwd)` is run as `relaunch` allows; `None` is "nobody to wake" | A closed role is never launched; the owner gets the "nobody to wake" message with the hint |
+| To know which harness session the role is | `find` | Named to the owner by `aimost wake show` | The bridge claims nothing about it |
+| To tell the owner how to start the role by hand | `hint` | The text goes into the "nobody to wake" message | The default text names `aimost wake add <role>` |
+
+A harness with none of these still works: its hooks read the inbox on the role's next turn.
+
+What the dispatcher decides for itself and never asks a harness: when a role is due (the floors `AIMOST_WAKE_MIN_S` and `AIMOST_RESUME_RETRY_S`, the unread count), the failure streaks and their alerts, the `relaunch` policy, the owner's "nobody to wake" message, and whether a nudge or a wake worked.
+That last verdict is the inbox cursor's: the session read its inbox or it did not, and no adapter's `ok` says so.
+
+The verdicts of `nudge`:
+
+- `ok`: the message was handed over.
+  The dispatcher arms the cursor check and logs `read` or `NOT read` by what the cursor did.
+- `target`: the session is not there or refused.
+  The dispatcher counts a failure of kind `-p` for the role and retries on the next pass; nothing else is run.
+- `fault`: the adapter's own way is broken.
+  The dispatcher counts a failure of kind `courier`, and, when the signature of `nudge` names the keyword `fallback` (or takes `**kwargs`), calls `nudge(name, text, fallback=True)` in the same pass; the adapter then sends by its other way, and an answer other than `ok` is a failure of kind `-p`.
+  An adapter whose `nudge` has no such keyword is asked once, and the repeat is the next pass.
+  The note of a `fault` is added to the owner's alert, so it should say what changed.
+- Raising, hanging past the bound (130 s, the fallback being a call of its own) or answering anything else is an `adapter` failure of the role.
+
+The streak keys keep the names `-p` and `courier`; five failures of one kind in a row alert the owner once, the alert of kind `courier` waits for the end of the pass to learn whether the fallback delivered.
+A module may carry `UNREAD_HINT = {"key": ..., "text": ...}`: when a message it sent is not read, the log line and the decision log name the gate that may have held it.
 The design is `openspec/changes/session-contract/design.md`, the section "What the bridge needs from a harness".
 
 `wake` receives the role `name`, the registry entry's `model` (a string or `None`) and `args` (a list of strings), the owner's `flags`, and `unread`, the number of unread events.
@@ -49,7 +82,7 @@ The adapter also composes the text the session is told to read: the bare `/inbox
 The session commands a harness's tools print into the pane (a restart, a compaction) are not the owner typing: a bundled adapter names them in its module constant `LIFECYCLE` (an adapter without one — `wake-up`, `compact`, `self-compact`), which the hook reads without calling the adapter.
 A plugin that prints more names them in `<config>/lifecycle`, one command name per line, or in `AIMOST_LIFECYCLE` (space-separated); both add to the harness's list and never replace it.
 A detached launch gets the role in `AIMOST_ROLE` from the dispatcher, and the adapter's command must keep it in the environment of the session it starts, because the session's hook names its role by it.
-Every call into an adapter (`wake`, `live`, `hint`, the import of the module itself, a synchronous launch) is bounded by `AIMOST_WAKE_TIMEOUT_S` (60 s); a call that raises or does not return is an `adapter` failure of that role and stops no one else.
+Every call into an adapter (`wake`, `live`, `hint`, the import of the module itself, a synchronous launch) is bounded by `AIMOST_WAKE_TIMEOUT_S` (60 s), and `nudge` by 130 s (it may run a model); a call that raises or does not return is an `adapter` failure of that role and stops no one else.
 A `hint` that raises or does not return falls back to the default text, and an import that does not return makes the adapter unloadable.
 
 ## Discovery
@@ -72,7 +105,7 @@ Every other harness, and every other way to launch a known one, lives outside th
 The bundled set stays minimal on purpose: each bundled adapter is a promise to track its harness, and a surface-specific launch is the owner's policy, not the bridge's.
 
 **`claude`** resumes the newest Claude Code session titled with the role name: `claude --bg <owner flags> -n <role> [--settings s] --resume <id> [--model m] /inbox`, run from the session's own directory.
-It has `live`, from `claude agents --json` (one query for the roles of a pass), so the dispatcher also nudges a live session instead of relaunching it.
+It has `live`, from `claude agents --json` (one query for the roles of a pass), so the dispatcher also nudges a live session instead of relaunching it, with its own `nudge`.
 
 **`codex`** runs `codex exec resume <session> <prompt>` detached, with `-m <model>` for the model.
 It has no `live`, and it applies neither of the owner's `flags`; it logs that drop once.
@@ -105,14 +138,14 @@ Three things hold for both adapters.
 - A launch happens only in the dispatcher's daemon.
   The adapter returns a command and a directory; the dispatcher runs it, inside a memory-capped transient unit when the user's systemd is available.
 
-### One code path for every harness, and the asymmetry that exists today
+### One code path for every harness
 
 The contract is that the dispatcher reaches a session of any harness in one way, by capability: `wake` for a launch, `live` for the state, `nudge` for telling a live idle session to read its inbox, `hint` for the owner's message, `find` for the session behind the name.
 Liveness is an optional capability of a harness: an adapter with `live` lets the dispatcher tell idle from busy and resume only a closed session, and an adapter without it is fire-and-forget.
 For liveness the code holds to that: the dispatcher asks `live` of the adapter of every role, the bundled `claude` adapter and an unlisted role included (it is asked of the adapter discovery finds under the name `claude`), so a `claude.py` the owner puts in the adapters directory is heard.
 A query that answers `None` leaves only that harness's roles alone for the pass.
 The list of sessions is the adapter's too, through `sessions`: the dispatcher holds no knowledge of any harness's session list.
-The nudge is still the dispatcher's own for Claude Code roles; the change `session-contract` (group 6c) removes this: the dispatcher asks every adapter the same way and holds no knowledge of any harness's session list or nudge.
+The nudge is the adapter's too, through `nudge`: the dispatcher asks it of the adapter of every live idle role, holds no courier and runs no harness's program, and an adapter without `nudge` leaves its live session to its own hooks.
 
 ### The two adapters side by side
 
@@ -129,7 +162,7 @@ The nudge is still the dispatcher's own for Claude Code roles; the change `sessi
 | `live(name)` | Present. Runs `claude agents --json` (20 s) as one snapshot kept `AIMOST_LIVE_TTL_S` (10 s), so the roles of a pass cost one query, and reduces the entries named `name` that carry a status: `waiting` if any waits, else `idle` if any is idle, else `busy`; `none` when no entry of that name has a status (a finished background session stays listed without one). With the scratch list, `ops` is `busy`, `old` (no status) is `none`, `w` is `waiting`, an unknown name is `none`. A `busy` session is `idle` when the last meaningful record of its transcript ends a turn or the transcript has not changed for `AIMOST_BUSY_QUIET_S` (120 s): the busy is then background work after the turn. `none` for every name when the binary is not installed; `None` when the command fails, times out or does not print a JSON list. See "Where the state comes from" below. | Absent: the adapter has no source of a session's state, so the dispatcher treats a Codex role as closed, fire-and-forget. Whether Codex keeps a state source is not verified (Q-codex-state, below). |
 | `hint(name)` | `` `claude -n ops` in its directory, or `aimost wake add ops --relaunch on` `` | `` `codex` in its directory with `AIMOST_ROLE=builder` set so its hook names the role (it then joins the map this adapter resumes by), and `aimost wake add builder --adapter codex --args -C --args <dir>` `` |
 | `sessions()` | Present. The live entries of the same one snapshot as `live` (an entry with no status is a finished background session and is not listed) as rows. With the scratch list, an entry `{name: a, status: waiting, waitingFor: permission, cwd: /w, kind: background, sessionId: x}` is the row `{name: a, status: waiting, waiting_for: permission, cwd: /w, background: true, role_session: false, session_id: x}`; `background` is the entry's `kind` being `background`; `role_session` is true when the session's transcript holds `"agentSetting":"` (a `grep`, once per session, never for a background one). `session_id` is not among the names of the contract: the waiting reminder uses it, when present, to name the transcript of the wait. `None` when the query did not answer. | Absent: no list of live sessions, so a Codex session has no bot status, no waiting reminder and no `chat` default. |
-| `nudge(name, text)` | Absent from the module today; the dispatcher does it for Claude Code roles, see below. After group 6c it is this adapter's own: the courier and the model messenger, which work because Claude Code has a cross-session message tool and speaks the Anthropic API, move behind it, and no other adapter uses them. | Absent: a live Codex session is never nudged; its own hook delivers the events at the start of its next turn (`UserPromptSubmit`) and at its `Stop`, and a closed one is resumed by `wake`. No Codex mechanism for telling an open session is known or claimed (Q-nudge-without-a-message-tool). |
+| `nudge(name, text, *, fallback=False)` | Present. Sends `text` as a message to the live session by the courier (`wakecourier`, a loopback stand-in for the model API that plays the one scripted turn, no tokens) run as `claude -p` with its own settings in `<state>/wake`; the courier's verdict, not the exit code, is the answer: `ok`, `target` with what the tool said (the session is not reachable), or `fault` with a note for the alert (no verdict, a protocol verdict, a launch that did not start) that names the `claude` version change since the courier last worked, when there is one. `fallback=True`, and `AIMOST_WAKE_COURIER=model` directly, run the model messenger: a short `claude -p` on `AIMOST_WAKE_MODEL` (`haiku`) that carries `AIMOST_WAKE_ARGS` and the role's `--settings` and sends the line with its `SendMessage` tool; a non-zero exit is `target`. It also carries `UNREAD_HINT`, the gate `crossSessionInbound`. All of this works because Claude Code has a cross-session message tool and speaks the Anthropic API, and no other adapter uses it. | Absent: a live Codex session is never nudged; its own hook delivers the events at the start of its next turn (`UserPromptSubmit`) and at its `Stop`, and a closed one is resumed by `wake`. No Codex mechanism for telling an open session is known or claimed (Q-nudge-without-a-message-tool). |
 | Refusals and failures | No session titled with the role: `None`, the "nobody to wake" DM. Binary not installed: the launch cannot start (exit code 127), a `resume` failure toward the role's streak. Transcript unreadable or without a usable `cwd`: the launch runs from the home directory and Claude Code itself refuses a session it cannot find there. | No map entry or no pinned directory: `None`, the DM. Binary not on `PATH`: an `adapter` failure of the role, one log line, retried on the next pass. A cursor that does not move after the window: an `adapter` failure; five in a row alert the owner. |
 
 ### Where the state comes from
@@ -150,8 +183,7 @@ For `codex` nothing is read: see Q-codex-state in `openspec/changes/session-cont
 | `none` | For a role in the registry, `relaunch` decides (see below): `on` runs the command of `wake` and waits for it; `warn` (the default) and `off` do not run it. A role that is not in the registry is never launched: the owner gets the DM described below. |
 | no answer | The role is left alone for this pass, the log says so once an hour; other adapters and `cmd` entries go on. |
 
-For a live session of any other adapter the dispatcher sends nothing (`dispatch.py:837`): the harness's own hooks deliver, and an adapter with no `live` is never live.
-This is the other half of the asymmetry; group 6c of the change, part of the core interface group, gives every adapter the same `nudge` seat and moves the courier and the model messenger into the `claude` adapter.
+A live session of an adapter that is not `claude` is nudged the same way, by that adapter's own `nudge`; with none the dispatcher sends nothing and the harness's own hooks deliver, and an adapter with no `live` is never live.
 
 ### A role that never had a session
 
