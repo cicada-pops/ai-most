@@ -24,7 +24,7 @@ ENV_KEYS = ("HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "AIMOST_CONFIG_DIR", "A
             "AIMOST_EVENT_MAX", "AIMOST_PLUGINS", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CONFIG_DIR",
             "AIMOST_CLAUDE_HOME", "AIMOST_CLAUDE_SETTINGS", "AIMOST_UNIT_DIR", "AIMOST_LAUNCHD_DIR",
             "AIMOST_SYSTEMCTL", "AIMOST_SERVICE_MANAGER", "AIMOST_TRACE", "AIMOST_TRACE_DIR",
-            "AIMOST_TRACE_MAX_BYTES", "AIMOST_TRACE_PREVIEW")
+            "AIMOST_TRACE_MAX_BYTES", "AIMOST_TRACE_PREVIEW", "AIMOST_ADAPTERS_DIR")
 
 
 class IsolatedTest(unittest.TestCase):
@@ -48,6 +48,16 @@ class IsolatedTest(unittest.TestCase):
             else:
                 os.environ[k] = v
         self._tmp.cleanup()
+
+    def shadow_claude(self, source: str) -> dict:
+        """A ``claude`` adapter of the owner's own in the adapters directory (discovery prefers it to the bundled one):
+        the dispatcher asks it and no ``claude`` program. Returns the env for a subprocess too."""
+        import textwrap
+        d = self.tmp / "shadow"
+        d.mkdir(exist_ok=True)
+        (d / "claude.py").write_text(textwrap.dedent(source))
+        os.environ["AIMOST_ADAPTERS_DIR"] = str(d)
+        return {"AIMOST_ADAPTERS_DIR": str(d)}
 
     def claude_listing(self, rows: list) -> dict:
         """Env for a subprocess whose `claude agents --json` answers `rows` (a stand-in executable)."""

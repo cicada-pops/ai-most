@@ -56,9 +56,9 @@ Verify: `AIMOST_IT=0 python3 -m unittest discover -s tests -t tests -k test_adap
 
 ## 6b. The sessions of a harness in one neutral row (red first) — this repo
 
-- [ ] Write the failing tests first: `tests/test_activity.py` (the bot status and the waiting reminder are computed from `sessions()` rows of the discovered `claude` adapter; an adapter without `sessions` gives no status and no error), `tests/test_dispatch.py` (a live role session or a background session without a label becomes `chat` from the row's `background` and `role_session`), `tests/test_commands.py` (the group 2 function reads the row).
-- [ ] `adapters/__init__`: `sessions` is optional, bounded, `None` when it did not answer.
-- [ ] `activity._states`, `status_sync`, `waiting_notify`, `link._mode` and the label default of `_one` read the rows; the `agentSetting` sniffing in `_one` is deleted.
+- [x] Write the failing tests first: `tests/test_activity.py` (the bot status and the waiting reminder are computed from `sessions()` rows of the discovered `claude` adapter; an adapter without `sessions` gives no status and no error), `tests/test_dispatch.py` (a live role session or a background session without a label becomes `chat` from the row's `background` and `role_session`), `tests/test_commands.py` (the group 2 function reads the row).
+- [x] `adapters/__init__`: `sessions` is optional, bounded, `None` when it did not answer.
+- [x] `activity._states`, `status_sync`, `waiting_notify`, `link._mode` and the label default of `_one` read the rows; the `agentSetting` sniffing in `_one` is deleted.
 
 Verify: `AIMOST_IT=0 python3 -m unittest discover -s tests -t tests -k test_activity -k test_dispatch -k test_commands` — the check must catch: a status computed from the raw agents list, a background session left without the `chat` default, and an adapter without `sessions` that raises.
 

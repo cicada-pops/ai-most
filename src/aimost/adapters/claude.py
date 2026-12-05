@@ -61,6 +61,41 @@ def agents() -> Optional[list]:
         return v
 
 
+_role_sessions: dict = {}   # session id → whether its transcript says it started as an agent role (written once, at its start)
+
+
+def _is_role_session(sid: str) -> bool:
+    from .. import connections, dispatch
+    if sid in _role_sessions:
+        return _role_sessions[sid]
+    tp = dispatch.transcript_of(sid)
+    if not tp:
+        return False
+    # transcripts grow to hundreds of MB: never read one whole (the service has a memory cap)
+    got = _role_sessions[sid] = connections.file_has(tp, '"agentSetting":"')
+    return got
+
+
+def sessions() -> Optional[list]:
+    """The live sessions as neutral rows — ``name``, ``status`` (idle | busy | waiting), ``waiting_for``, ``cwd``,
+    ``background`` (nobody reads its terminal), ``role_session`` (started as an agent role) — from the same snapshot as
+    ``live``; ``session_id`` rides along for the waiting reminder. A finished background session (no status) is not
+    live and is not listed. None when the query did not answer."""
+    lst = agents()
+    if lst is None:
+        return None
+    rows = []
+    for a in lst:
+        if not isinstance(a, dict) or not a.get("name") or a.get("status") not in ("idle", "busy", "waiting"):
+            continue
+        bg = a.get("kind") == "background"
+        sid = str(a.get("sessionId") or a.get("id") or "")
+        rows.append({"name": a["name"], "status": a["status"], "waiting_for": str(a.get("waitingFor") or ""),
+                     "cwd": str(a.get("cwd") or ""), "background": bg,
+                     "role_session": bool(sid) and not bg and _is_role_session(sid), "session_id": sid})
+    return rows
+
+
 def live(name: str) -> Optional[str]:
     """``none`` | ``idle`` | ``busy`` | ``waiting`` from ``claude agents --json``; None when the query did not answer.
     ``busy`` is ``idle`` when the turn has ended or the transcript has been silent for ``AIMOST_BUSY_QUIET_S`` (120 s):

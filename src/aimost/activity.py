@@ -12,7 +12,7 @@ A *chat turn* starts when the session reads a person's message (or button answer
   ``PROGRESS_STEPS`` = dm (default) | all | none — where the step lines are shown;
 * reactions on the post that woke the turn: 🔨 begin, ✋ when it stops on a person, ✅ end; they pile up, never removed.
 
-Bot status (custom status) — ``status_sync`` with ``claude agents --json``, precedence
+Bot status (custom status) — ``status_sync`` with the adapter's session rows, precedence
 🔨 "working: <start of the request>" > ✋ "waiting for permission" > 🔓 "no schedule until <end>" > 🌙 "until <opening>"
 > ⚫ "not running" > none (bot-hours spec: the hours show when no turn runs); written only on change, and once rewritten
 after the bridge was offline (the edge may have set the status meanwhile).
@@ -283,7 +283,7 @@ def tick() -> None:
             L.save()
 
 
-# ── bot status from `claude agents --json` ─────────────────────────────────────────────────────────────────────────────
+# ── bot status from the adapter's session rows ─────────────────────────────────────────────────────────────────────────────────────
 RANK = {"off": 0, "idle": 1, "busy": 2, "waiting": 3}
 
 
@@ -297,7 +297,7 @@ def _states(agents: Iterable[dict]):
         if n and RANK[s] > RANK[state.get(n, "off")]:
             state[n] = s
             if s == "waiting":
-                why[n] = a.get("waitingFor") or ""
+                why[n] = a.get("waiting_for") or ""
     try:
         from . import services
         state.update(services.states())   # a role served by a unit: its state is the unit's
@@ -475,8 +475,9 @@ def waiting_notify(agents: List[dict], now: Optional[float] = None) -> None:
         st = {}
     seen = {}
     for a in agents:
-        sid, name = a.get("sessionId") or a.get("id"), a.get("name")
-        if a.get("status") != "waiting" or not sid or not name:
+        name = a.get("name")
+        sid = a.get("session_id") or name   # a row of another harness names no session: the role is the key
+        if a.get("status") != "waiting" or not name:
             continue
         e = st.get(sid) or {"since": now, "told": 0}
         seen[sid] = e
@@ -490,7 +491,7 @@ def waiting_notify(agents: List[dict], now: Optional[float] = None) -> None:
         if not tok:
             log(f"{name}: waiting, but no bot (neither its own nor WAIT_NOTIFY_AS in {c['NAME']})")
             continue
-        phrase, detail, hint = waiting_reason(name, sid, a.get("waitingFor") or "", now)
+        phrase, detail, hint = waiting_reason(name, str(a.get("session_id") or ""), a.get("waiting_for") or "", now)
         text = (f"✋ **{name}** is waiting {phrase} {mins(now - e['since'])}"
                 + (f" — `{detail}`" if detail else "") + f"\n{hint}")
         try:

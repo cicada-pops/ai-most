@@ -410,13 +410,10 @@ class Mode(IsolatedTest):
     Who may call it is the core's check, as for every bridge command (test_link: test_command_closed_to_the_caller)."""
 
     def run_mode(self, *args, agents=()):
-        from aimost import dispatch, link
-        old = dispatch.agents_list
-        dispatch.agents_list = lambda: list(agents)
-        try:
-            return link.BRIDGE_COMMANDS[("agent", "mode")](None, "workbench", {"args": ["workbench", *args]}, "owner")
-        finally:
-            dispatch.agents_list = old
+        """`agents` are the rows of the `claude` adapter's `sessions()`: the group 2 function reads them."""
+        from aimost import link
+        self.shadow_claude(f"def sessions():\n    return {list(agents)!r}\n")
+        return link.BRIDGE_COMMANDS[("agent", "mode")](None, "workbench", {"args": ["workbench", *args]}, "owner")
 
     def test_away_from_the_laptop(self):
         from aimost import inbox
@@ -432,11 +429,11 @@ class Mode(IsolatedTest):
 
     def test_background_never_cli(self):
         from aimost import inbox
-        out = self.run_mode("cli", agents=[{"name": "workbench", "kind": "background", "status": "idle"}])
+        out = self.run_mode("cli", agents=[{"name": "workbench", "background": True, "status": "idle"}])
         self.assertIn("refused", out)
         self.assertNotEqual(inbox.mode_of("workbench")[1][:5], "label")
 
-    BG = [{"name": "workbench", "kind": "background", "status": "idle"}]
+    BG = [{"name": "workbench", "background": True, "status": "idle"}]
 
     def test_a_refusal_leaves_the_label_alone(self):
         from aimost import inbox
@@ -446,7 +443,7 @@ class Mode(IsolatedTest):
 
     def test_a_closed_background_session_is_not_refused(self):
         from aimost import inbox
-        out = self.run_mode("cli", agents=[{"name": "workbench", "kind": "background"}])
+        out = self.run_mode("cli", agents=[])   # a finished session has no row
         self.assertNotIn("refused", out)
         mode, src = inbox.mode_of("workbench")
         self.assertEqual((mode, src[:5]), ("cli", "label"))
@@ -455,9 +452,15 @@ class Mode(IsolatedTest):
         for value in ("chat", "auto"):
             self.assertNotIn("refused", self.run_mode(value, agents=self.BG))
 
+    def test_the_raw_kind_is_not_the_row(self):
+        out = self.run_mode("cli", agents=[{"name": "workbench", "kind": "background", "status": "idle",
+                                            "background": False}])
+        self.assertNotIn("refused", out)
+
     def test_both_doors_give_the_same_reason(self):
         out = self.run_mode("cli", agents=self.BG)
-        r = self.aimost("inbox", "mode", "workbench", "cli", env=self.claude_listing(self.BG))
+        r = self.aimost("inbox", "mode", "workbench", "cli", env=self.shadow_claude(
+            f"def sessions():\n    return {self.BG!r}\n"))
         self.assertEqual(r.returncode, 3, r.stderr)
         self.assertEqual(r.stderr.strip(), out)
 
