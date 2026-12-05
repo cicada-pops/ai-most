@@ -66,6 +66,7 @@ NO_ANSWER = "no answer — see the request thread"
 # The edge's refusal text of a rename dry run → the exit code the local run of the same rename gives (status spec).
 _REFUSED = re.compile(re.escape(executor.REFUSED_AS) + r"(.*)", re.S)
 _CODES = ((9, re.compile(r"is taken|refused as a whole")),
+          (10, re.compile(r"has no prefix to drop")),
           (7, re.compile(r"someone else's|carries no prefix|must keep the prefix|is not @\S+'s|of @\S+ is not ")),
           (10, re.compile(r"owns no bot|is retired")),
           (4, re.compile(r"is not a bot")))
@@ -112,9 +113,9 @@ def claim(conn: dict, request_id: str) -> str:
 
 def bot_request(conn: dict, role_bot: str, owner: str, desc: str, channels, enable: bool, delete: bool = False,
                 origin: Optional[str] = None, rename: Optional[str] = None,
-                prefix_rename: Optional[Tuple[str, str]] = None) -> dict:
+                prefix_rename: Optional[Tuple[str, str]] = None, drop_prefix: bool = False) -> dict:
     """The request ``aimost bot add``/``rm`` sends without an admin token: create a role's bot, enable a disabled one,
-    or retire one, or rename one to the login ``rename``, or (``prefix_rename`` = old, new) move all of the owner's bots
+    or retire one, or rename one to the login ``rename`` (``drop_prefix``: removing its owner's prefix), or (``prefix_rename`` = old, new) move all of the owner's bots
     to another prefix — one request for the batch, which the edge derives from the server."""
     who = origin or conn.get("OWNER") or owner
     if prefix_rename:
@@ -123,7 +124,7 @@ def bot_request(conn: dict, role_bot: str, owner: str, desc: str, channels, enab
                 "target": {"owner": owner, "prefix": old, "new_prefix": new}}
     if rename:
         return {"action": "bot-rename", "origin": who, "why": f"rename the role bot {role_bot} to {rename}",
-                "target": {"username": role_bot, "new_username": rename}}
+                "target": {"username": role_bot, "new_username": rename, **({"drop_prefix": True} if drop_prefix else {})}}
     if enable:
         return {"action": "bot-enable", "origin": who, "why": f"enable the role bot {role_bot}",
                 "target": {"username": role_bot}}

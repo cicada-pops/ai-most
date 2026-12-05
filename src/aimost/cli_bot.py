@@ -23,6 +23,13 @@
       bot is patched, read back, and the local state moves; without one a ``bot-rename`` request goes to the edge and
       after the press ``--local --apply`` moves the local state — refused until the role's own token answers the new
       login. ``--local`` never touches the server. Both logins are built as in ``add`` (same ``--shared``/``--prefix``).
+  aimost bot rename <role> --drop-prefix [--prefix <p>] [--apply] [--local] [--via C]
+      rename the role's own bot from ``<prefix>-<role>`` to ``<role>`` — the same account, tokens, posts and owner; the
+      role's name, token file and ``SESSIONS`` entry stay, so no file moves: the connection file's ``BOT_SERVICE`` login
+      is rewritten and the bridge's units restart (a running bridge learns a login only at its start). A live session of
+      the role is no reason to refuse. Same ways as the rename: the plan, the admin token directly, otherwise one
+      ``bot-rename`` request with ``drop_prefix`` and after the press ``--local --apply``. One name; not with
+      ``--shared``, ``--all`` or ``--owner-id``. After it ``rm`` and ``rename`` of the role need ``--shared``.
 
 With an admin token (``AIMOST_ADMIN_TOKEN`` or ``<config>/admin/<connection>``) the bot is created, retired and cleaned
 here. Without one the bot is ASKED for: a ``bot-create`` / ``bot-enable`` / ``bot-delete`` request of the ``admin`` plugin
@@ -32,12 +39,13 @@ here. Without one the bot is ASKED for: a ``bot-create`` / ``bot-enable`` / ``bo
 (Mattermost 12 has no delete over REST): the account and its posts stay. A retired role keeps its inbox and its threads.
 Exit codes: 1 the role already has a bot, 2 usage, 3 no token received / the chat refused the write,
 4 the name is a person's account, 5 the team refused the bot, 6 ``--owner`` is not a person,
-7 the name is a bot owned by someone else. With ``--wait``: 1 the admins declined or the edge did not finish,
+7 the name is a bot owned by someone else. ``rm`` also exits 2 for a role whose bot lost its prefix (use ``--shared``). With ``--wait``: 1 the admins declined or the edge did not finish,
 2 the window passed (nothing written — the person's ``/bot-token`` still works).
 ``rename``: 2 usage or a name outside the rules / the same name, 3 the chat refused, did not rename, or the role's token
 does not answer the new login yet, 4 the old login is a person's account, 7 the bot is someone else's, 8 a live session
 or service of the role (or the live view does not answer), 9 the new login is taken or local state sits under the new
-name, 10 no bot to rename (not in the chat, or disabled). ``rename --all`` has the same codes (10: nothing under the old
+name, 10 no bot to rename (not in the chat, or disabled). ``rename --drop-prefix`` has the same codes (2: also a role named
+with its prefix; 9: also a rename of the role unfinished; 10: also "already bare"; no 8). ``rename --all`` has the same codes (10: nothing under the old
 prefix; 7: ``<new>`` is another person's login or a prefix of a live bot of another owner).
 """
 
@@ -300,7 +308,7 @@ def _rename(argv: List[str]) -> int:
         print(__doc__)
         return 2
     o = {"prefix": "", "via": connections.default_name() or "", "owner-id": ""}
-    shared = apply = local = every = False
+    shared = apply = local = every = drop = False
     rest, vals = argv[1:], []
     while rest:
         a = rest[0]
@@ -312,6 +320,8 @@ def _rename(argv: List[str]) -> int:
             local, rest = True, rest[1:]
         elif a == "--all":
             every, rest = True, rest[1:]
+        elif a == "--drop-prefix":
+            drop, rest = True, rest[1:]
         elif a in ("--prefix", "--via", "--owner-id") and len(rest) >= 2:
             o[a[2:]] = rest[1]
             rest = rest[2:]
@@ -320,19 +330,23 @@ def _rename(argv: List[str]) -> int:
         else:
             vals.append(a)
             rest = rest[1:]
-    if len(vals) != 2:
+    if drop and (shared or every or o["owner-id"]):
+        return _err("--drop-prefix renames one bot to the bare role name: it does not go with --shared, --all or --owner-id", 2)
+    if len(vals) != (1 if drop else 2):
         print(__doc__)
         return 2
     if every and (shared or o["prefix"]):
         return _err("--all moves a prefix: it does not go with --shared or --prefix", 2)
     if o["owner-id"] and not every:
         return _err("--owner-id goes with --all only", 2)
-    old, new = vals
     conn = connections.connections().get(o["via"])
     if not conn:
         return _err(f"no connection {o['via']!r}", 2)
     admin = botadmin.admin_token(conn)
     flags = {"shared": shared, "prefix": o["prefix"]}
+    if drop:
+        return _drop_prefix(conn, vals[0], o["prefix"], apply, local, admin)
+    old, new = vals
 
     def api_with(token: str):
         def api(method: str, path: str, body: object = None) -> object:
@@ -349,6 +363,59 @@ def _rename(argv: List[str]) -> int:
             print("aimost bot: " + botadmin.rename(conn, api_with(admin), old, new, apply=apply, **flags))
             return 0
         return _ask_rename(conn, old, new, apply, flags)
+    except botadmin.Refused as e:
+        return _err(str(e), e.code)
+    except mattermost.HTTPError as e:
+        return _err(f"chat refused: {e}", 3)
+    except OSError as e:
+        return _err(f"the chat is unreachable ({type(e).__name__})", 3)
+
+
+def _drop_prefix(conn, role: str, prefix: str, apply: bool, local: bool, admin) -> int:
+    """``rename <role> --drop-prefix``: with an admin token the bot is renamed and the local half done here; without one
+    the plan reads with a token this machine has and ``--apply`` sends one ``bot-rename`` request with ``drop_prefix``."""
+    def api_with(token: str):
+        return lambda method, path, body=None: mattermost.api(conn, method, path, body, token=token)
+    try:
+        if local:
+            print("aimost bot: " + botadmin.drop_prefix(conn, None, role, prefix, apply=apply, local=True))
+            return 0
+        if admin:
+            print("aimost bot: " + botadmin.drop_prefix(conn, api_with(admin), role, prefix, apply=apply))
+            return 0
+        ol, nl = botadmin.drop_names(conn, role, prefix)
+        tok = botadmin._own_token(conn, role, role) or connections.bot(conn, conn.get("ADMIN_BOT") or "admin")
+        api = api_with(tok) if tok else None
+        if not apply:
+            try:
+                out = botadmin.drop_prefix(conn, api, role, prefix)
+            except mattermost.HTTPError:      # the token this machine has may not read bots: plan without the server's answers
+                out = botadmin.drop_prefix(conn, None, role, prefix)
+            print("aimost bot: " + out)
+            return 0
+        botadmin.refuse_other_record(role)
+        try:
+            from aimost_admin import request
+        except ImportError:
+            return _err("no admin token and no admin plugin", 2)
+        owner = conn.get("OWNER", "")
+        if not owner:
+            return _err(f"no OWNER in connection {conn['NAME']} — cannot tell whose bot this is", 2)
+        req = request.bot_request(conn, ol, owner, "", (), False, rename=nl, drop_prefix=True)
+        try:
+            out = request.send(conn, req)
+        except request.RequestError as e:
+            return _err(str(e), e.code)
+        no = request.refusal(out)
+        if no:
+            return _err(f"the edge did not take the request — {no[1]} (nothing is renamed)", no[0])
+        pf = f" --prefix {prefix}" if prefix else ""
+        resid = botadmin.drop_residue(conn, role, ol, nl, botadmin.token_path(conn, role).is_file(), prefix)
+        print(f"aimost bot: asked — {out}\nafter the press: `aimost bot rename {role} --drop-prefix{pf} --local --apply` "
+              "rewrites the connection file's login and restarts the bridge (refused until the role's token answers "
+              f"@{nl}); until then the running bridge does not route a mention of @{nl}\nresidue:\n" +
+              "\n".join("  - " + r for r in resid))
+        return 0
     except botadmin.Refused as e:
         return _err(str(e), e.code)
     except mattermost.HTTPError as e:

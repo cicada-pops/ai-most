@@ -68,6 +68,7 @@ SYSTEM_TYPES = ("system_join_channel", "system_leave_channel", "system_add_to_ch
 ACTIONS = ("posts-delete", "system-messages-delete", "sidebar-category", "channel-member-add", "channel-member-remove",
            "bot-create", "bot-enable", "bot-delete", "bot-rename", "bot-prefix-rename", "bot-prefix-claim", "user-invite")
 # a bot prefix is claimed by the same people who may order a bot — the gate of bot-create serves both
+CLI_PREFIX = re.compile(r"[a-z0-9][a-z0-9_-]{0,30}")      # what `aimost bot --prefix` takes (botadmin.PREFIX_RE)
 BOT_PREFIX = re.compile(r"[a-z0-9][a-z0-9._-]{0,31}")
 RESERVED_PREFIXES = ("help", "status")   # words of the command itself, never tokens
 IRREVERSIBLE = ("posts-delete", "system-messages-delete")
@@ -101,7 +102,7 @@ bot-create              target {"team", "username", "owner", "display_name"?, "d
 bot-prefix-claim        target {"token", "claimant", "claimant_id"} — reserve a short bot-name prefix for the claimant; bound in the journal, it changes no chat object
 bot-enable              target {"username"} — enable a disabled bot of the asker (or, for a person named in the list, of the edge owner); live tokens are revoked first
 bot-delete              target {"username"} — retire the asker's own bot (or, for a person named in the list, of the edge owner): live tokens are revoked first, then the bot is disabled — the server's delete; a rollback re-enables it without the tokens
-bot-rename              target {"username", "new_username"} — rename the asker's own enabled bot in place (or, for a person named in the list, of the edge owner), keeping the prefix of the old name; id, tokens, posts and channels stay; a rollback renames it back
+bot-rename              target {"username", "new_username"[, "drop_prefix": true]} — rename the asker's own enabled bot in place (or, for a person named in the list, of the edge owner), keeping the prefix of the old name, or with drop_prefix removing the owner's prefix and nothing else; id, tokens, posts and channels stay; a rollback renames it back
 bot-prefix-rename       target {"owner", "prefix", "new_prefix"} — move every bot of the owner (the asker, or for a person named in the list the edge owner), enabled or disabled, from `<prefix>-<rest>` to `<new_prefix>-<rest>` at once; the batch is read from the server, a disabled bot stays disabled; a rollback renames them all back
 user-invite             target {"team", "login", "email", "role": "member", "channels": [public…≤10]} — create a person with a one-time password, add them to the team and the channels; only from the edge's own `/user invite` request, the asker is named in the list (not `*`) and does not press their own card; no rollback"""
 
@@ -284,7 +285,10 @@ def validate(req, origins: Optional[Dict[str, Tuple[str, ...]]] = None):
         if new in RESERVED_LOGINS or new.endswith(".") or ".." in new:
             raise Refused(f"{code(new, 64)} is outside the username rule: 1 to 64 of a-z0-9._-, no dot at an end or doubled, "
                           f"not {', '.join(RESERVED_LOGINS)}")
-        return a, {"username": old, "new_username": new}
+        drop = t.get("drop_prefix")
+        if drop not in (None, True):
+            raise Refused("drop_prefix is true or absent")
+        return a, {"username": old, "new_username": new, **({"drop_prefix": True} if drop else {})}
     if a == "bot-prefix-rename":
         old, new = one("prefix"), one("new_prefix")
         if old == new:
@@ -978,28 +982,60 @@ class Admin:
             raise Refused(f"the bot @{old} is retired: enable it first")
         owner_login = self._uname(own, names)
         pre = self._owned_prefix(owner_login, old)
+        drop = bool(t.get("drop_prefix"))
+        if not pre and drop:
+            raise Refused(f"@{old} has no prefix to drop: no prefix of its owner @{owner_login} leads its name")
         if not pre:
             raise Refused(f"@{old} carries no prefix of its owner @{owner_login}: rename it with an admin token")
-        if not new.startswith(pre + "-"):
+        if drop and new != old[len(pre) + 1:]:
+            raise Refused(f"a drop takes the prefix `{pre}-` off and nothing else: the new name is exactly "
+                          f"`{old[len(pre) + 1:]}`")
+        if not drop and not new.startswith(pre + "-"):
             raise Refused(f"the new name must keep the prefix `{pre}-` of the old one: a bot never moves to another "
                           "prefix by itself")
         if not self.gone("GET", f"/users/username/{new}"):
             raise Refused(f"the name @{new} is taken")
         shown = b.get("display_name")
         move_display = shown == old
-        lines = [f"Rename the bot @{old} to @{new}, owner @{owner_login}",
-                 (f"Display name: {code(old, 64)} → {code(new, 64)} (it was the old login)" if move_display
-                  else f"Display name {code(shown, 64)} is kept; the description is not touched"),
-                 "Stay: id, tokens, posts, threads, channels, owner — the same account under a new login",
-                 f"Old posts keep the text `@{old}`; a new `@{old}` mention reaches nobody, a `@{new}` mention reaches the bot",
-                 f"Not done here: the owner's local state — `aimost bot rename {old} {new}` on their machine."]
+        disp = (f"Display name: {code(old, 64)} → {code(new, 64)} (it was the old login)" if move_display
+                else f"Display name {code(shown, 64)} is kept; the description is not touched")
+        if drop:
+            lines = [f"Drop the prefix of the bot @{old}: it becomes @{new}, owner @{owner_login}", disp,
+                     "Stay: id, tokens, posts, threads, channels, owner — the same account under a bare login",
+                     f"Old posts keep the text `@{old}`; a mention of `@{old}` reaches nobody afterwards, a `@{new}` mention "
+                     "reaches the bot once the owner's bridge has restarted",
+                     "The directory shows the bot as \"shared\" until it is built another way; the owner stays the owner",
+                     ] + self._drop_claim_lines(pre, owner_login, own, u["id"]) + [
+                     f"Not done here: the owner's local state — `aimost bot rename {new} --drop-prefix"
+                     + (f" --prefix {pre}" if pre != owner_login and CLI_PREFIX.fullmatch(pre) else "")
+                     + " --local --apply` on their machine"
+                     + (f" (the CLI's `--prefix` refuses the prefix `{pre}`: change the bot's login to `{new}` in "
+                        "`BOT_SERVICE` by hand and restart the bridge)" if pre != owner_login and not CLI_PREFIX.fullmatch(pre) else "") + "."]
+        else:
+            lines = [f"Rename the bot @{old} to @{new}, owner @{owner_login}", disp,
+                     "Stay: id, tokens, posts, threads, channels, owner — the same account under a new login",
+                     f"Old posts keep the text `@{old}`; a new `@{old}` mention reaches nobody, a `@{new}` mention reaches the bot",
+                     f"Not done here: the owner's local state — `aimost bot rename {old} {new}` on their machine."]
         owners = [x for x in self.env.get("EDGE_CHANNEL_OWNERS", "").replace(" ", "").split(",") if x.endswith(":" + old)]
         if owners:
             lines.append("Residue for the edge's admin — EDGE_CHANNEL_OWNERS names the old login: " + ", ".join(owners))
         if self.env.get("EDGE_ADMIN_REQUESTER", "").strip() == u["id"]:
             lines.append("Residue for the edge's admin — EDGE_ADMIN_REQUESTER is this bot's id, so it needs no change")
         return {"lines": lines, "resolved": [u["id"], own, old, new, move_display],
-                "data": {"bot": u["id"], "owner": own, "old": old, "new": new, "display": shown, "move_display": move_display}}
+                "data": {"bot": u["id"], "owner": own, "old": old, "new": new, "display": shown, "move_display": move_display,
+                         **({"drop": True} if drop else {})}}
+
+    def _drop_claim_lines(self, pre: str, owner_login: str, owner_id: str, bot_id: str) -> List[str]:
+        """What a drop does to the prefix: the count of the owner's live bots that keep it and, for a claimed prefix, its
+        release when none does (the hold follows the live bots, ``prefix_holder``)."""
+        keep = [b for b in self._live_bots() if b.get("owner_id") == owner_id and b.get("user_id") != bot_id
+                and (b.get("username") or "").startswith(pre + "-")]
+        n = len(keep)
+        lines = [f"Live bots of the owner that keep the prefix `{pre}-`: {n}"]
+        if pre != owner_login and self.prefix_holder(pre) == owner_login and not n:
+            lines.append(f"This is the owner's last live bot under the claimed prefix `{pre}`: the claim is released at once "
+                         "and another person's `/bot prefix` of it proceeds")
+        return lines
 
     def _all_bots(self) -> List[dict]:
         """Every bot, enabled or disabled, page by page — the batch of a prefix rename (the one action whose path list
@@ -1183,7 +1219,9 @@ class Admin:
                               + (f", display name back to {code(old, 64)}" if d.get("move_display") else ""),
                               "Mentions written under the new name stay as text; a directory post published meanwhile is not "
                               "restored.",
-                              f"The owner's local state is moved back by `aimost bot rename {new} {old}`."],
+                              ("The bridge must be restarted to learn the login back, and `BOT_SERVICE`, if it names the "
+                               f"login, is changed by hand to `{old}`." if d.get("drop") else
+                               f"The owner's local state is moved back by `aimost bot rename {new} {old}`.")],
                     "resolved": [bid, old, new], "data": d, "of": action}
         if action == "bot-prefix-rename":
             d = bk["data"]
