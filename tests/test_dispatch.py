@@ -687,12 +687,62 @@ class Policy(DispatchTest):
         self.assertNotIn("one role per line", src.split('from __future__')[0])
 
     def test_busy_path_still_nudges_after_the_turn_ended(self):
-        # the busy-path reads stay in the dispatcher (the Wake.test_busy_left_alone… test covers the silent variant)
+        # the busy-after-turn rule is the claude adapter's (test_adapters: Live), the nudge is still the dispatcher's
         self.registry('name = "steward"\nrelaunch = "off"')
         self.set_agents([{"name": "steward", "sessionId": "SID-1", "status": "busy"}])
         self.append("SID-1", {"type": "assistant"}, {"type": "system", "subtype": "turn_duration"})
         self.once()
         self.assertEqual(self.n("-p --model haiku"), 1)
+
+    # ── the adapter's `live` for every harness (session-contract, group 6)
+    def count_agents(self):
+        exe = self.tmp / "claude" / "claude"
+        exe.write_text('#!/bin/sh\nd=$(dirname "$0")\nif [ "$1" = agents ]; then echo q >> "$d/agents-calls"; '
+                       'cat "$d/agents.json"; else echo "$* @$PWD" >> "$d/calls"; fi\n')
+
+    def agents_calls(self):
+        try:
+            return (self.tmp / "claude" / "agents-calls").read_text().count("q")
+        except FileNotFoundError:
+            return 0
+
+    def test_five_roles_cost_one_agents_query_in_a_pass(self):
+        self.count_agents()
+        roles = ["r1", "r2", "r3", "r4", "r5"]
+        self.registry(*(f'name = "{r}"\nrelaunch = "off"' for r in roles))
+        for r in roles:
+            self.session(r)
+            inbox.Inbox(r).put("x")
+        self.set_agents([{"name": r, "sessionId": "S", "status": "waiting"} for r in roles])
+        self.once(AIMOST_LIVE_TTL_S="10")
+        self.assertEqual(self.agents_calls(), 1)
+
+    def test_a_silent_query_is_told_by_the_generic_hourly_line_of_the_adapter(self):
+        self.claude_silent()
+        self.once()
+        self.once()
+        self.assertEqual(self.dlog().count("adapter 'claude' live() did not answer"), 1, "once an hour, not every pass")
+        self.assertNotIn("claude agents --json did not answer", self.dlog())
+
+    def test_a_claude_live_that_raises_is_an_adapter_failure_of_its_role_only(self):
+        d = self.tmp / "ad"
+        d.mkdir()
+        (d / "claude.py").write_text("def live(name):\n    raise RuntimeError('boom')\n")
+        (d / "lv.py").write_text("def live(name):\n    return 'none'\n"
+                                 "def wake(name, **kw):\n    open(%r, 'a').write(name); return ['true'], '/'\n"
+                                 % str(self.tmp / "lv-calls"))
+        os.environ["AIMOST_ADAPTERS_DIR"] = str(d)
+        self.registry('name = "steward"\nrelaunch = "on"', 'name = "side"\nadapter = "lv"\nrelaunch = "on"')
+        inbox.Inbox("side").put("x")
+        self.once()
+        self.assertEqual(self.streaks()["steward" + SEP + "adapter"]["streak"], 1)
+        self.assertEqual(self.lv_calls(), ["side"], "the other harness goes on")
+        self.assertRegex(self.dlog(), r"wake steward — adapter 'claude' live\(\) raised RuntimeError: boom")
+
+    def test_the_dispatcher_holds_no_claude_liveness(self):
+        src = Path(dispatch.__file__).read_text()
+        for gone in ("own_list", "def _resolve_busy", "turn_ended", 'aname == "claude"'):
+            self.assertNotIn(gone, src, gone)
 
     # ── relaunch
     def test_relaunch_off_closed_launches_nothing_and_dms_nobody(self):
@@ -980,7 +1030,8 @@ class Policy(DispatchTest):
     def test_the_loaded_module_is_the_one_launched(self):
         self.registry('name = "steward"\nrelaunch = "on"')
         real = adapters.load
-        with mock.patch.object(adapters, "load", side_effect=real) as ld:
+        with mock.patch.object(adapters, "load", side_effect=real) as ld, \
+                mock.patch.object(dispatch, "_session_list", return_value=[]):   # the pass-level list loads it too
             self.once()
         self.assertEqual([c[0][0] for c in ld.call_args_list].count("claude"), 1)
 

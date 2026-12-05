@@ -4,19 +4,19 @@ sessions launch", session mode).
 
 The delivery hook hands events to a session that is running a turn; the dispatcher covers the rest, every pass. The
 closed launch is a harness adapter's (``adapters``: the command that resumes the role's session); what stays here is
-the bridge's Claude Code support — the live-session list (``claude agents --json``), the ``claude -p`` message nudge, the
-busy-path transcript reads and the ``crossSessionInbound`` hint — and the policy around any launch:
+the bridge's Claude Code support — the ``claude -p`` message nudge and the ``crossSessionInbound`` hint — and the
+policy around any launch. Liveness is asked of the role's adapter, for every harness alike (``live``: ``none`` | ``idle``
+| ``busy`` | ``waiting`` | None); the dispatcher reads no session list and no transcript for it:
 
-    live and idle (``claude agents --json``: status idle) → an inter-session message "N new in inbox — /inbox", sent by
+    live and idle (the adapter's word) → an inter-session message "N new in inbox — /inbox", sent by
         a ``claude -p`` whose model is the courier (``wakecourier``: a loopback server that plays the one scripted turn,
         no tokens, no provider) — the standard path, independent of the terminal. A target that refuses is the wake's
         failure; a fault of the courier itself (the harness changed its protocol) is a failure of kind ``courier`` and
         the same pass goes on with the model messenger — a short ``claude -p`` on a cheap model, which carries
         ``$AIMOST_WAKE_ARGS`` and the role's ``--settings`` so it runs where the role runs; ``AIMOST_WAKE_COURIER=model``
         makes it the only path;
-    live and busy → nothing (the hook delivers), unless the turn has ended (the transcript's last meaningful record is
-        the end of a turn) or the transcript has been silent for AIMOST_BUSY_QUIET_S (120 s): "busy" is then background
-        work after the turn, and the session is woken as idle;
+    live and busy → nothing (the hook delivers); an adapter that knows a busy session's turn has ended says ``idle``
+        (the bundled ``claude`` one does, with AIMOST_BUSY_QUIET_S);
     live and waiting for a person (a permission prompt) → nothing: it needs a person, not a message;
     closed, in the registry → the entry's own ``cmd`` (a black box: env AIMOST_WAKE_ROLE, AIMOST_WAKE_COUNT,
         AIMOST_WAKE_PROMPT; 60 s), or the command its adapter returns, as the entry's ``relaunch`` allows: ``on`` resumes,
@@ -27,8 +27,8 @@ busy-path transcript reads and the ``crossSessionInbound`` hint — and the poli
         bot, once per batch, with the start hint of the adapter.
 
 The registry (``paths.wake_list()``, TOML; the old line format is still read) is read by ``wake_registry``; an entry with
-fields this bridge does not know is not woken and the owner is told. When ``claude agents --json`` does not answer, Claude
-roles are left alone for the pass (never resumed blind) while ``cmd`` and other-adapter wakes go on.
+fields this bridge does not know is not woken and the owner is told. When an adapter's ``live`` does not answer, that
+harness's roles are left alone for the pass (never resumed blind) while ``cmd`` and other-adapter wakes go on.
 
 A session is woken at most once per AIMOST_WAKE_MIN_S (120 s) and only for inbox lines that arrived since the last wake —
 except a closed session of a harness that reports its end, with unread events, that was last woken by a message (it ended
@@ -643,12 +643,10 @@ def _pass_once() -> None:
         return
     _reap()
     _alerted_in_pass.clear()
-    agents = agents_list()
+    agents = _session_list()
     from . import services
     if agents is None:
-        # one harness being silent is no global gate: Claude roles are left alone this pass (never resumed blind, a
-        # live or waiting session is what that keeps safe), `cmd` and other-adapter wakes go on
-        log("claude agents --json did not answer — Claude roles are left alone this pass")
+        pass   # the roles of that harness are left alone by their own `live` (None), the pass goes on for the rest
     elif agents or services.served():
         for fn in ("status_sync", "waiting_notify"):
             try:
@@ -676,6 +674,31 @@ def _pass_once() -> None:
                                               "unreadable": unreadable})
         except Exception as e:   # one role's failure must not stop the pass for the others
             _role_bug(box, n, e)
+
+
+def _session_list() -> Optional[list]:
+    """The harness session list the bot status and the waiting reminder still read (until ``sessions()`` replaces it,
+    group 6b): the discovered ``claude`` adapter's snapshot of the pass — the same list its ``live`` answers from, so
+    a pass is one query. [] when that adapter has no list; None when it did not answer."""
+    try:
+        mod = adapters.load("claude")
+        fn = getattr(mod, "agents", None)
+        if not callable(fn):
+            return []
+        got = adapters.bounded(fn, wake_timeout(), "agents()")
+        return got if isinstance(got, list) else None
+    except (Exception, SystemExit):
+        return None
+
+
+def _default_adapter() -> str:
+    """The adapter of an unlisted role and of an entry that names none. The one place that names it: group 6e makes it
+    ``AIMOST_DEFAULT_ADAPTER``."""
+    return "claude"
+
+
+# Until group 6c gives the nudge to the adapter: the adapters whose live idle session the bridge itself nudges.
+_BRIDGE_NUDGES = ("claude",)
 
 
 def _role_bug(box: inbox.Inbox, n: int, e: Exception) -> None:
@@ -709,33 +732,19 @@ def _peer_lines(box: inbox.Inbox) -> List[int]:
             if e.get("kind", "message") == "message" and not e.get("via") and not e.get("held")]
 
 
-def _resolve_busy(agents: list, name: str, st: str, now: int) -> str:
-    """``busy`` becomes ``idle`` when the turn has ended or the transcript has been silent long enough."""
-    sid = str((live(agents, name) or [{}])[0].get("sessionId") or "")
-    tp = transcript_of(sid)
-    age = now - int(tp.stat().st_mtime) if tp else 0
-    if tp and turn_origin.turn_ended(str(tp)):
-        log(f"{name}: busy, but the turn has ended — waking by message")
-        return "idle"
-    if age >= _env_f("AIMOST_BUSY_QUIET_S", 120):
-        log(f"{name}: busy, but the transcript has been silent for {age} s — waking by message")
-        return "idle"
-    return st
-
-
-def _cli_peer_wake(box: inbox.Inbox, peers: List[int], agents: Optional[list], source: str = "") -> None:
+def _cli_peer_wake(box: inbox.Inbox, peers: List[int], ask, source: str = "") -> None:
     """A `cli` session with unread local peer events: woken only when it is live and idle — never launched, resumed or
-    reported as an orphan (a hand-started session that is closed is normal)."""
+    reported as an orphan (a hand-started session that is closed is normal). ``ask(prev, now)`` is the role's adapter's
+    ``live`` (``silent`` when it did not answer; the skip is already recorded)."""
     name = box.name
     w = _read(box.dir / f"{name}.woke")
     prev, last = (int(w[0]) if w else 0), (int(w[1]) if len(w) > 1 else 0)
     now = int(time.time())
     if now - last < _env_f("AIMOST_WAKE_MIN_S", 120) or max(peers) <= prev:
         return
-    if agents is None:
-        _skip(box, "silent")
+    st = ask(prev, now)
+    if st == "silent":
         return
-    st = status(agents, name)
     if st == "none":
         if _hourly(box.dir / f"{name}.cli-log"):
             log(f"{name}: cli, {len(peers)} unread peer message(s), no live session — leaving it alone")
@@ -745,8 +754,6 @@ def _cli_peer_wake(box: inbox.Inbox, peers: List[int], agents: Optional[list], s
         _skip(box, "waiting")
         return
     if st == "busy":
-        st = _resolve_busy(agents, name, st, now)
-    if st == "busy":
         _skip(box, "busy")
         return
     _wake_idle(box, len(peers), name, prev, len(box._lines()), now, box.dir / f"{name}.woke")
@@ -754,8 +761,7 @@ def _cli_peer_wake(box: inbox.Inbox, peers: List[int], agents: Optional[list], s
 
 def _one(box: inbox.Inbox, n: int, agents: Optional[list], entry: dict) -> None:
     name = box.name
-    silent = agents is None   # the Claude Code live-session query did not answer this pass
-    agents = agents or []
+    agents = agents or []   # for the mode label below only (group 6b); liveness is the adapter's
     # A live role (agentSetting in the transcript) or background session without a label is "chat": its hook labels
     # it on the first event, but an idle one never runs the hook until woken.
     mode, mode_source = inbox.mode_of(name)   # once per pass: each call reads the registry
@@ -774,7 +780,7 @@ def _one(box: inbox.Inbox, n: int, agents: Optional[list], entry: dict) -> None:
     if mode == "cli":
         peers = _peer_lines(box)
         if peers:
-            _cli_peer_wake(box, peers, None if silent else agents, mode_source)
+            _cli_peer_wake(box, peers, lambda prev, now: _ask_live(box, n, entry, prev, now), mode_source)
             return
         cl = box.dir / f"{name}.cli-log"
         try:
@@ -795,29 +801,21 @@ def _one(box: inbox.Inbox, n: int, agents: Optional[list], entry: dict) -> None:
         return
     cmd = entry.get("argv")   # a black-box entry: its own command, no liveness, no adapter
     registered = bool(entry.get("listed"))   # an adapter entry of the registry
-    aname = str(entry.get("adapter") or "claude")
+    aname = str(entry.get("adapter") or _default_adapter())
     mod = None
-    if cmd is None and registered:
+    if cmd is None:
         try:
-            mod = adapters.load(aname)
+            mod = adapters.load(aname)   # an unlisted role is a session of the default harness: the same lookup
         except adapters.AdapterError:
             mod = None   # `adapters.attempt` names it in the log and feeds the streak
-    # a role of an adapter without liveness is treated closed; Claude's liveness is the session list (an unregistered
-    # role is a Claude Code session by default)
-    has_live = (not registered) or (mod is not None and adapters.has_live(mod))
-    own_list = (not registered) or aname == "claude"
-    if cmd is not None:
+    # a role of an adapter without liveness is treated closed
+    has_live = mod is not None and adapters.has_live(mod)
+    if cmd is not None or not has_live:
         st = "none"
-    elif not has_live:
-        st = "none"
-    elif own_list:
-        st = "silent" if silent else status(agents, name)
     else:
         st = _adapter_live(box, n, mod, aname, prev, now)
     if st == "silent":
-        if own_list:   # a third-party query told its own silence (and its failure) in `_adapter_live`
-            _skip(box, "silent")
-        return   # Claude roles (and any harness whose liveness query is silent) wait for the next pass
+        return   # a harness whose liveness query is silent waits for the next pass; `_adapter_live` told it
     # an adapter that does not load cannot say whether it has liveness: only an explicit `off` is still honoured for it
     broken_off = registered and cmd is None and mod is None and entry.get("relaunch") == "off"
     relaunch = str(entry.get("relaunch") or "warn") if (registered and (has_live or broken_off)) else "on"
@@ -845,10 +843,8 @@ def _one(box: inbox.Inbox, n: int, agents: Optional[list], entry: dict) -> None:
             _sent(box, "cmd", "cmd", rc)
             _write(woke, prev, now)
         return
-    if registered and not own_list and st != "none":
-        return   # a live session of another harness: the bridge has no nudge for it, its own hooks deliver
-    if st == "busy":
-        st = _resolve_busy(agents, name, st, now)
+    if st != "none" and aname not in _BRIDGE_NUDGES:
+        return   # a live session of a harness the bridge has no nudge for: its own hooks deliver
     if st == "busy":
         _skip(box, "busy")
         return
@@ -1054,8 +1050,26 @@ def _courier_wake(box: inbox.Inbox, n: int, name: str) -> str:
     return "fault"
 
 
+def _ask_live(box: inbox.Inbox, n: int, entry: dict, prev: int, now: int) -> str:
+    """The liveness of a role by its entry's adapter (the default adapter for an unlisted role): ``none`` for a role
+    that has no way to say, else `_adapter_live`'s answer."""
+    aname = str(entry.get("adapter") or _default_adapter())
+    if entry.get("argv") is not None:
+        return "none"
+    try:
+        mod = adapters.load(aname)
+    except adapters.AdapterError:
+        return "none"
+    if not adapters.has_live(mod):
+        return "none"
+    st = _adapter_live(box, n, mod, aname, prev, now)
+    if st not in ("none", "silent") and aname not in _BRIDGE_NUDGES:
+        return "silent"   # no nudge of the bridge for that harness: its own hooks deliver
+    return st
+
+
 def _adapter_live(box: inbox.Inbox, n: int, mod, aname: str, prev: int, now: int) -> str:
-    """A third-party adapter's ``live()``, bounded and never fatal: its answer, or ``silent`` — a raise or a hang is
+    """An adapter's ``live()``, bounded and never fatal: its answer, or ``silent`` — a raise or a hang is
     logged in one line and counted as an ``adapter`` failure of this role (other roles go on), no answer is logged
     hourly and counts nothing."""
     name = box.name
