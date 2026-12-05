@@ -39,7 +39,7 @@ import time
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
-from . import paths
+from . import claude_store, paths
 
 Connection = Dict[str, str]
 
@@ -84,10 +84,6 @@ CWD_TTL_S = int(os.environ.get("AIMOST_CWD_TTL_S", "3600"))
 _cwd_mem: Dict[str, tuple] = {}
 
 
-def _claude_root() -> Path:
-    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path(os.path.expanduser("~")) / ".claude")
-
-
 def _cwd_cache_file() -> Path:
     base = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
     return Path(os.environ.get("AIMOST_CWD_CACHE") or Path(base) / f"aimost-session-cwd-{os.getuid()}.json")
@@ -100,142 +96,19 @@ def _cwd_disk() -> dict:
         return {}
 
 
-def _find_transcripts(needle: str) -> List[Path]:
-    """Transcripts containing the needle. Transcripts can be hundreds of MB each: never load one into memory. ``grep -lF``
-    keeps memory flat; without grep — a streaming scan."""
-    root = _claude_root() / "projects"
-    if not root.is_dir():
-        return []
-    try:
-        r = subprocess.run(["grep", "-rlF", "--include=*.jsonl", needle, str(root)],
-                           capture_output=True, text=True, timeout=60)
-        return [Path(x) for x in r.stdout.splitlines()]
-    except FileNotFoundError:
-        pass
-    except subprocess.TimeoutExpired:
-        return []
-    hits = []
-    for p in root.glob("*/*.jsonl"):
-        try:
-            with open(p, encoding="utf-8", errors="replace") as f:
-                if any(needle in line for line in f):
-                    hits.append(p)
-        except OSError:
-            pass
-    return hits
-
-
-def latest_title(p: Path, tail_bytes: Optional[int] = None) -> Optional[str]:
-    """The last custom title recorded in a transcript (a rename appends a new record): the tail first; when the tail
-    holds none, a line search for the title records only (``grep``, else a streaming scan) — memory stays at one line."""
-    def last(lines) -> Optional[str]:
-        title = None
-        for line in lines:
-            if '"custom-title"' not in line:
-                continue
-            try:
-                rec = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(rec, dict) and rec.get("type") == "custom-title" and rec.get("customTitle"):
-                title = rec["customTitle"]
-        return title
-    try:
-        t = last(tail_lines(p, tail_bytes))
-        if t:
-            return t
-        try:
-            with subprocess.Popen(["grep", "-aF", '"custom-title"', str(p)], stdout=subprocess.PIPE,
-                                  stderr=subprocess.DEVNULL, text=True, errors="replace") as g:
-                t = last(g.stdout)
-            return t
-        except FileNotFoundError:
-            pass
-        with open(p, encoding="utf-8", errors="replace") as f:
-            return last(f)
-    except OSError:
-        return None
-
-
-def newest_titled(name: str) -> Optional[Path]:
-    """The newest transcript whose LATEST title is ``name``: a session renamed away from it is not the role."""
-    found = []
-    for p in _find_transcripts(f'"customTitle":"{name}"'):
-        try:
-            found.append((p.stat().st_mtime, p))
-        except OSError:
-            continue
-    for _, p in sorted(found, reverse=True):
-        if latest_title(p) == name:
-            return p
-    return None
-
-
-def file_has(p: Path, needle: str) -> bool:
-    """Whether a (possibly huge) file contains the needle — without loading it: ``grep -qF``, else a streaming scan."""
-    try:
-        return subprocess.run(["grep", "-qF", needle, str(p)], capture_output=True, timeout=60).returncode == 0
-    except FileNotFoundError:
-        pass
-    except subprocess.TimeoutExpired:
-        return False
-    try:
-        with open(p, encoding="utf-8", errors="replace") as f:
-            return any(needle in line for line in f)
-    except OSError:
-        return False
-
-
-TAIL_BYTES = 4 << 20   # how much of a transcript's end ``tail_lines`` reads
-
-
-def tail_lines(p: Path, max_bytes: Optional[int] = None) -> List[str]:
-    """The last lines of a (possibly huge) file, reading at most ``max_bytes`` from its end; the first, cut line is
-    dropped when the read did not start at the beginning."""
-    max_bytes = max_bytes or TAIL_BYTES
-    with open(p, "rb") as f:
-        f.seek(0, os.SEEK_END)
-        size = f.tell()
-        f.seek(max(0, size - max_bytes))
-        data = f.read()
-    lines = data.decode("utf-8", errors="replace").splitlines()
-    return lines[1:] if size > max_bytes and lines else lines
-
-
-def _transcript_cwd(p: Path) -> Optional[str]:
-    """The exact cwd recorded in a transcript (every record carries it); fall back to decoding the project directory
-    name, which loses dashes (``-home-u-my-proj`` → ``/home/u/my/proj``)."""
-    try:
-        with open(p, encoding="utf-8", errors="replace") as f:
-            for _, line in zip(range(200), f):
-                if '"cwd"' in line:
-                    try:
-                        cwd = json.loads(line).get("cwd")
-                    except ValueError:
-                        continue
-                    if cwd:
-                        return cwd
-    except OSError:
-        pass
-    return "/" + p.parent.name.lstrip("-").replace("-", "/")
-
-
 def session_cwd(role: str) -> Optional[str]:
-    """Start directory of a session: a live one from ``~/.claude/sessions``, a closed one from its newest transcript.
-    Closed lookups are cached in memory and on disk (shared by short-lived processes) for ``CWD_TTL_S``."""
-    for f in (_claude_root() / "sessions").glob("*.json"):
-        try:
-            s = json.loads(f.read_text())
-        except (OSError, ValueError):
-            continue
-        if s.get("name") == role and s.get("cwd"):
-            return s["cwd"]
+    """Start directory of a session: a live one from the registry, a closed one from its newest transcript (both read
+    by ``claude_store``). Closed lookups are cached in memory and on disk (shared by short-lived processes) for
+    ``CWD_TTL_S``."""
+    live = claude_store.live_cwd(role)
+    if live:
+        return live
     hit = _cwd_mem.get(role) or _cwd_disk().get(role)
     if hit and time.time() - hit[0] < CWD_TTL_S:
         _cwd_mem[role] = tuple(hit)
         return hit[1]
-    p = newest_titled(role)
-    cwd = _transcript_cwd(p) if p else None
+    p = claude_store.newest_titled(role)
+    cwd = claude_store.transcript_cwd(p) if p else None
     _cwd_mem[role] = (time.time(), cwd)
     d = _cwd_disk()
     d[role] = [time.time(), cwd]

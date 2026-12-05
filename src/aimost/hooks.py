@@ -25,7 +25,7 @@ import time
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
-from . import activity, confirm, connections, inbox, paths, stale_asks, trace, turn_origin
+from . import activity, claude_store, confirm, connections, inbox, paths, stale_asks, trace, turn_origin
 
 
 
@@ -63,55 +63,11 @@ def role_of(sid: str) -> Optional[str]:
 
 
 def _title_of(sid: str) -> Optional[str]:
-    """The last custom title of the session's transcript (``/rename``, ``claude -n``), or ``AIMOST_ROLE``. Reading the
-    whole transcript on every tool call is expensive, so the cache next to the inboxes keeps the title with the
-    transcript's path and the offset read so far; a call reads only what was appended since. A shorter transcript is
-    read again. The cache keeps the raw title: a rename to a free title must not bring back the previous role."""
+    """``AIMOST_ROLE``, else the last custom title of the session's transcript — read, with its cache, by
+    ``claude_store`` (the hooks never ask the discovered adapter)."""
     if os.environ.get("AIMOST_ROLE"):
         return os.environ["AIMOST_ROLE"]
-    if not sid or not re.match(r"^[A-Za-z0-9-]{1,80}$", sid):
-        return None
-    cache = paths.inbox_dir() / ".names" / sid
-    try:
-        c = json.loads(cache.read_text())
-        name, path, off = c["name"], c["path"], int(c["off"])
-    except (OSError, ValueError, KeyError, TypeError):
-        name, path, off = None, inbox.transcript_of(sid), 0
-    if not path:
-        return None
-    try:
-        size = os.path.getsize(path)
-    except OSError:
-        return name
-    if size < off:
-        name, off = None, 0
-    if size > off:
-        try:
-            title, off = inbox.title_since(path, off)
-        except OSError:
-            return name       # the transcript rotated mid-read: the guard decides on the cached name, the call passes
-        name = title or name
-        if name and paths.inbox_dir().is_dir():
-            # The hooks of one tool call run in parallel: each writes its own temporary file, the last rename wins.
-            # The cache only saves reading, so a failed write must not fail the guard that asked for the name.
-            tmp = cache.with_name(f"{cache.name}.{os.getpid()}.tmp")
-            try:
-                cache.parent.mkdir(exist_ok=True)
-                tmp.write_text(json.dumps({"name": name, "path": path, "off": off}))
-                os.replace(tmp, cache)
-            except OSError:
-                try:
-                    tmp.unlink()
-                except OSError:
-                    pass
-            else:
-                # a hook killed between write and replace left its tmp forever — nobody else names or sweeps it
-                for stale in cache.parent.glob(f"{cache.name}.*.tmp"):
-                    try:
-                        stale.unlink()
-                    except OSError:
-                        pass
-    return name
+    return claude_store.title(sid)
 
 
 def _mark(role: str, suffix: str) -> Path:

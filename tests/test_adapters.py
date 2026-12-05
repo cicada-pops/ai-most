@@ -309,6 +309,68 @@ class StreakFeed(AdapterTest):
         self.assertEqual(self.streaks(), {})
 
 
+class Seam(AdapterTest):
+    """Group 7 (delivery: "Everything the bridge reads from Claude Code's directories ... SHALL be read by one module,
+    which honours CLAUDE_CONFIG_DIR"): `claude_store` is the one module that locates a transcript, a title, the
+    registry or the session list."""
+
+    # what only claude_store may contain: the transcript glob, the registry directory, the config-dir variable, the query
+    PATTERNS = (r"CLAUDE_CONFIG_DIR", r"_claude_root", r"[\"']projects[\"']", r"projects/\*", r"\.claude/(projects|sessions)",
+                r"[\"']agents[\"']\s*,\s*[\"']--json[\"']")
+
+    def test_no_module_but_claude_store_locates_a_transcript_or_the_registry_or_the_session_list(self):
+        import re
+        src = Path(__file__).resolve().parent.parent / "src" / "aimost"
+        found = []
+        for f in sorted(src.rglob("*.py")):
+            if f.name == "claude_store.py":
+                continue
+            for n, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
+                if any(re.search(pat, line) for pat in self.PATTERNS):
+                    found.append(f"{f.relative_to(src)}:{n}: {line.strip()[:90]}")
+        self.assertEqual(found, [], "a second reader of Claude Code's directories")
+        self.assertTrue((src / "claude_store.py").is_file(), "the one reader exists")
+
+    def test_every_reader_honours_claude_config_dir(self):
+        from aimost import activity, claude_store, connections, hooks, turn_origin
+        alt = self.tmp / "alt-claude"
+        (alt / "projects" / "q").mkdir(parents=True)
+        (alt / "sessions").mkdir()
+        wd = self.tmp / "wd"
+        wd.mkdir()
+        sid = "ALT-SID"
+        tp = alt / "projects" / "q" / f"{sid}.jsonl"
+        recs = [{"type": "custom-title", "customTitle": "altrole", "sessionId": sid},
+                {"type": "user", "cwd": str(wd)},
+                {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash", "input": {"command": "ls"}}]}}]
+        tp.write_text("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in recs))
+        (alt / "sessions" / "1.json").write_text(json.dumps({"name": "liverole", "cwd": "/alt/live"}))
+        os.environ["CLAUDE_CONFIG_DIR"] = str(alt)
+        os.environ["AIMOST_CWD_CACHE"] = str(self.tmp / "cwd.json")
+        connections._cwd_mem.clear()
+        self.assertEqual(claude_store.transcript_of(sid), tp)
+        self.assertEqual(claude_store.title(sid), "altrole")
+        self.assertEqual(claude_store.newest_titled("altrole"), tp)
+        self.assertEqual(claude_store.live_cwd("liverole"), "/alt/live")
+        self.assertEqual(connections.session_cwd("liverole"), "/alt/live")
+        self.assertEqual(connections.session_cwd("altrole"), str(wd))
+        self.assertEqual(activity.last_action(sid), "Bash: ls")
+        self.assertEqual(inbox.session_name(sid), "altrole")
+        self.assertEqual(hooks.role_of(sid), "altrole")
+        self.assertEqual(adapters.load("claude").find("altrole"), sid)
+        self.assertEqual(adapters.load("claude").session_dir(sid), str(wd))
+        self.assertEqual(turn_origin.tail(str(tp))[0]["type"], "custom-title")
+        self.assertIsNone(claude_store.transcript_of("nope"))
+
+    def test_the_session_list_is_parsed_by_the_store(self):
+        from aimost import claude_store
+        self.fake_claude([{"name": "a", "status": "idle"}])
+        self.assertEqual(claude_store.agents_list(os.environ["AIMOST_CLAUDE_BIN"]), [{"name": "a", "status": "idle"}])
+        self.assertEqual(claude_store.agents_list(str(self.tmp / "no-such-claude")), [], "no Claude Code: no sessions")
+        (self.tmp / "claude" / "claude").write_text("#!/bin/sh\nexit 1\n")
+        self.assertIsNone(claude_store.agents_list(os.environ["AIMOST_CLAUDE_BIN"]), "did not answer")
+
+
 class ClaudeAdapter(AdapterTest):
     def test_the_closed_launch_of_today(self):
         wd = self.tmp / "work"
@@ -355,7 +417,7 @@ class ClaudeAdapter(AdapterTest):
 
     def test_a_rename_in_the_middle_of_a_very_long_transcript_decides(self):
         self.fake_claude()
-        from aimost import connections
+        from aimost import claude_store as connections   # group 7: the tail window lives in the one reader
         sid = self.session("boss")
         filler = {"type": "assistant", "text": "x" * 1000}
         self.append(sid, {"type": "custom-title", "customTitle": "other", "sessionId": sid}, *([filler] * 5000))

@@ -12,7 +12,7 @@ from unittest import mock
 from helpers import IsolatedTest
 from itenv import IT, requires_mattermost
 
-from aimost import activity, confirm, connections, heartbeat, hours, paths
+from aimost import activity, claude_store, confirm, heartbeat, hours, paths
 from aimost import mattermost as mm
 
 ENV = ("AIMOST_ACTIVITY_SYNC", "AIMOST_PROGRESS_AFTER_S", "AIMOST_PROGRESS_EVERY_S", "AIMOST_ACTIVITY_DIR")
@@ -99,6 +99,19 @@ class Offline(IsolatedTest):
         self.assertEqual(activity.last_action("s1"), "Bash: rm -rf build")
         self.assertEqual(activity.last_action("nope"), "")
 
+    def test_last_action_is_read_through_the_one_reader(self):
+        # group 7: the transcript is located and its tail read by claude_store, not by a glob of activity's own
+        from aimost import claude_store
+        d = self.tmp / "claude" / "projects" / "x"
+        d.mkdir(parents=True)
+        os.environ["CLAUDE_CONFIG_DIR"] = str(self.tmp / "claude")
+        (d / "s3.jsonl").write_text(json.dumps({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "name": "Bash", "input": {"command": "ls   -l"}}]}}) + "\n")
+        with mock.patch.object(claude_store, "transcript_of", wraps=claude_store.transcript_of) as where, \
+                mock.patch.object(claude_store, "tail_lines", wraps=claude_store.tail_lines) as tail:
+            self.assertEqual(activity.last_action("s3"), "Bash: ls -l")
+        self.assertEqual((where.call_count, tail.call_count), (1, 1))
+
     def test_last_action_reads_only_the_tail_of_a_big_transcript(self):
         d = self.tmp / "claude" / "projects" / "x"
         d.mkdir(parents=True)
@@ -112,7 +125,7 @@ class Offline(IsolatedTest):
             for _ in range(100):
                 f.write(filler)
             f.write(new + "\n")
-        mock.patch.object(connections, "TAIL_BYTES", 64 << 10).start()
+        mock.patch.object(claude_store, "TAIL_BYTES", 64 << 10).start()
         self.addCleanup(mock.patch.stopall)
         real = Path.read_text
         def guard(path, *a, **kw):
@@ -121,9 +134,9 @@ class Offline(IsolatedTest):
             return real(path, *a, **kw)
         with mock.patch.object(Path, "read_text", guard):
             self.assertEqual(activity.last_action("s2"), "Edit: /x.py")
-        self.assertEqual(connections.tail_lines(d / "s2.jsonl", 4096)[-1], new, "the cut first line is dropped")
-        self.assertTrue(connections.file_has(d / "s2.jsonl", '"name": "Old"'))
-        self.assertFalse(connections.file_has(d / "s2.jsonl", "agentSetting"))
+        self.assertEqual(claude_store.tail_lines(d / "s2.jsonl", 4096)[-1], new, "the cut first line is dropped")
+        self.assertTrue(claude_store.file_has(d / "s2.jsonl", '"name": "Old"'))
+        self.assertFalse(claude_store.file_has(d / "s2.jsonl", "agentSetting"))
 
 
 class SessionRows(IsolatedTest):

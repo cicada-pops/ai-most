@@ -12,6 +12,7 @@ from pathlib import Path
 
 from helpers import IsolatedTest
 
+from aimost import claude_store
 from aimost import connections as cn
 from aimost import paths
 
@@ -136,8 +137,8 @@ class SessionCwd(Conf):
         recs += [{"type": "assistant", "text": "x" * 200}] * 50
         p = d / "s1.jsonl"
         p.write_text("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in recs))
-        self.assertEqual(cn.latest_title(p, tail_bytes=1000), "r")
-        self.assertEqual(cn.latest_title(p), "r")
+        self.assertEqual(claude_store.latest_title(p, tail_bytes=1000), "r")
+        self.assertEqual(claude_store.latest_title(p), "r")
 
     def test_two_sessions_ending_with_the_role_give_the_newer(self):
         self.renamed("-a", "s1", ["r"], "/a")
@@ -159,9 +160,9 @@ class SessionCwd(Conf):
         recs = [{"type": "user", "cwd": "/long"}, {"type": "custom-title", "customTitle": "r"},
                 {"type": "custom-title", "customTitle": "other"}] + [{"type": "assistant", "text": "x" * 1000}] * 300
         (d / "s1.jsonl").write_text("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in recs))
-        saved = cn.TAIL_BYTES
-        cn.TAIL_BYTES = 10_000
-        self.addCleanup(setattr, cn, "TAIL_BYTES", saved)
+        saved = claude_store.TAIL_BYTES
+        claude_store.TAIL_BYTES = 10_000
+        self.addCleanup(setattr, claude_store, "TAIL_BYTES", saved)
         self.assertIsNone(cn.session_cwd("r"))
 
     def test_a_renamed_away_answer_is_not_kept_past_the_cache_lifetime(self):
@@ -179,7 +180,7 @@ class SessionCwd(Conf):
         recs = [{"type": "custom-title", "customTitle": "r"}, {"type": "custom-title", "customTitle": ""}]
         p = d / "s1.jsonl"
         p.write_text("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in recs))
-        self.assertEqual(cn.latest_title(p), "r")
+        self.assertEqual(claude_store.latest_title(p), "r")
 
     def test_cached_in_memory_and_on_disk(self):
         self.transcript("-a", "s1", "r", cwd="/a")

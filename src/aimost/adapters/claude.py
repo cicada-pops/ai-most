@@ -4,7 +4,6 @@ session's own directory — moved behind the adapter interface."""
 
 from __future__ import annotations
 
-import json
 import os
 import shlex
 import subprocess
@@ -26,28 +25,19 @@ UNREAD_HINT = {"key": "crossSessionInbound",
 
 def find(name: str) -> Optional[str]:
     """The newest session whose latest title (the transcripts' custom title) is ``name``."""
-    from .. import connections
-    p = connections.newest_titled(name)
+    from .. import claude_store
+    p = claude_store.newest_titled(name)
     return p.stem if p else None
 
 
 def session_dir(sid: str) -> str:
     """Directory to resume in: ``--resume`` looks the session up in the project of the current directory."""
-    from .. import dispatch
-    p = dispatch.transcript_of(sid)
+    from .. import claude_store
+    p = claude_store.transcript_of(sid)
     if p:
-        try:
-            with open(p, encoding="utf-8", errors="replace") as f:
-                for _, line in zip(range(50), f):
-                    if '"cwd"' in line:
-                        try:
-                            cwd = json.loads(line).get("cwd")
-                        except ValueError:
-                            continue
-                        if cwd and os.path.isdir(cwd):
-                            return cwd
-        except OSError:
-            pass
+        cwd = claude_store.first_cwd(p, 50, os.path.isdir)
+        if cwd:
+            return cwd
     return os.path.expanduser("~")
 
 
@@ -58,13 +48,13 @@ _snap_lock = threading.Lock()
 def agents() -> Optional[list]:
     """``claude agents --json`` as one snapshot: kept ``AIMOST_LIVE_TTL_S`` seconds (10), so the roles of a pass cost one
     query and not one each. [] without Claude Code installed; None when the query did not answer (kept the same way)."""
-    from .. import dispatch
+    from .. import claude_store, dispatch
     ttl = dispatch._env_f("AIMOST_LIVE_TTL_S", 10)
     with _snap_lock:
         key = dispatch.claude_bin()   # a snapshot is of one binary's answer
         if _snap.get("key") == key and time.monotonic() - _snap["t"] < ttl:
             return _snap["v"]
-        v = dispatch.agents_list()
+        v = claude_store.agents_list(dispatch.claude_bin())
         _snap.update(key=key, t=time.monotonic(), v=v)
         return v
 
@@ -73,14 +63,14 @@ _role_sessions: dict = {}   # session id → whether its transcript says it star
 
 
 def _is_role_session(sid: str) -> bool:
-    from .. import connections, dispatch
+    from .. import claude_store
     if sid in _role_sessions:
         return _role_sessions[sid]
-    tp = dispatch.transcript_of(sid)
+    tp = claude_store.transcript_of(sid)
     if not tp:
         return False
     # transcripts grow to hundreds of MB: never read one whole (the service has a memory cap)
-    got = _role_sessions[sid] = connections.file_has(tp, '"agentSetting":"')
+    got = _role_sessions[sid] = claude_store.file_has(tp, '"agentSetting":"')
     return got
 
 
@@ -108,7 +98,7 @@ def live(name: str) -> Optional[str]:
     """``none`` | ``idle`` | ``busy`` | ``waiting`` from ``claude agents --json``; None when the query did not answer.
     ``busy`` is ``idle`` when the turn has ended or the transcript has been silent for ``AIMOST_BUSY_QUIET_S`` (120 s):
     the "busy" is then background work after the turn."""
-    from .. import dispatch, turn_origin
+    from .. import claude_store, dispatch, turn_origin
     lst = agents()
     if lst is None:
         return None
@@ -116,7 +106,7 @@ def live(name: str) -> Optional[str]:
     if st != "busy":
         return st
     sid = str((dispatch.live(lst, name) or [{}])[0].get("sessionId") or "")
-    tp = dispatch.transcript_of(sid)
+    tp = claude_store.transcript_of(sid)
     age = int(time.time()) - int(tp.stat().st_mtime) if tp else 0
     if tp and turn_origin.turn_ended(str(tp)):
         dispatch.log(f"{name}: busy, but the turn has ended — waking by message")

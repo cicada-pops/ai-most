@@ -19,16 +19,14 @@ from __future__ import annotations
 
 import calendar
 import functools
-import json
 import os
 import re
 import time
 from typing import List, Optional, Tuple
 
-from . import paths
+from . import claude_store, paths
 
 TAIL_LINES = 4000
-TAIL_BYTES = 4_000_000
 WAKE_PREFIX = "aimost dispatch →"
 # Records that do not tell whether a turn is running: queue bookkeeping of background work, metadata.
 _NOISE = {"queue-operation", "pr-link", "file-history-snapshot", "file-history-delta", "custom-title", "summary", "mode",
@@ -50,23 +48,7 @@ def ts(rec: dict) -> int:
 
 def tail(path: str, lines: int = TAIL_LINES) -> List[dict]:
     """The last records of a transcript, parsed; broken lines (a cut in the middle of a character) are skipped."""
-    try:
-        with open(path, "rb") as f:
-            f.seek(0, 2)
-            size = f.tell()
-            f.seek(max(0, size - TAIL_BYTES))
-            raw = f.read()
-    except OSError:
-        return []
-    out = []
-    for line in raw.decode("utf-8", "replace").splitlines()[-lines:]:
-        try:
-            r = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(r, dict):
-            out.append(r)
-    return out
+    return claude_store.tail_records(path, lines)
 
 
 def _text(rec: dict) -> str:

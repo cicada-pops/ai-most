@@ -90,9 +90,9 @@ Verify: `AIMOST_IT=0 python3 -m unittest discover -s tests -t tests -k test_adap
 
 ## 7. One home for the harness's stores (red first; needs the owner's answer to Q1) — this repo
 
-- [ ] Write the failing tests first: `tests/test_adapters.py` (Seam: no module of `src/aimost` but `claude_store.py` globs `projects/*/<id>.jsonl` or reads `~/.claude/sessions`; `CLAUDE_CONFIG_DIR` is honoured by every reader), `tests/test_hooks.py` (RoleName: the title is read once incrementally and the cache survives a rename; `AIMOST_ROLE` still wins), `tests/test_activity.py` (the last action of a session through the one reader).
-- [ ] `claude_store.py`: the transcript path, the title with the incremental cache, the first working directory, the registry file, the parse of the agents list, the tail.
-- [ ] Delete `inbox.transcript_of` and the body of `inbox.session_name`, `dispatch.transcript_of`, `activity._transcript`, the inline glob of `activity.last_action`; `hooks` and `connections` call `claude_store`.
+- [x] Write the failing tests first: `tests/test_adapters.py` (Seam: no module of `src/aimost` but `claude_store.py` globs `projects/*/<id>.jsonl` or reads `~/.claude/sessions`; `CLAUDE_CONFIG_DIR` is honoured by every reader), `tests/test_hooks.py` (RoleName: the title is read once incrementally and the cache survives a rename; `AIMOST_ROLE` still wins), `tests/test_activity.py` (the last action of a session through the one reader).
+- [x] `claude_store.py`: the transcript path, the title with the incremental cache, the first working directory, the registry file, the parse of the agents list, the tail.
+- [x] Delete `inbox.transcript_of` and the body of `inbox.session_name`, `dispatch.transcript_of`, `activity._transcript`, the inline glob of `activity.last_action`; `hooks` and `connections` call `claude_store`.
 
 Verify: `AIMOST_IT=0 python3 -m unittest discover -s tests -t tests -k test_adapters -k test_hooks -k test_activity -k test_connections` — the check must catch: a second reader of the transcript path, a title read from the whole file on every tool call, and a `CLAUDE_CONFIG_DIR` ignored by one of the readers.
 
