@@ -31,3 +31,6 @@ An idea becomes a change only through its own proposal; rejected ideas are not k
 - 2026-12-05 — a rollback of a prefix drop within 24 h can restore a prefix that another person claimed in between (the drop released the claim at once); the rollback's plan does not check the claim.
 - 2026-12-05 — the closed-session working-directory cache (`CWD_TTL_S`, an hour) is not dropped when a session is renamed, so a role can keep the old directory for up to an hour after a rename.
 - 2026-12-05 — the transcript search for a role's name uses a fixed-string pattern with the name between quotes, so a name that contains `"` or `\` (escaped in the JSON record) is never found.
+- 2026-12-06 — a `cli`-mode role whose wake entry carries a `cmd` has no liveness since session-contract group 6, so a local peer's message no longer nudges it; such an entry could name an adapter for its liveness.
+- 2026-12-06 — the `sessions()` row carries `session_id` beyond the six named fields (the waiting reminder keys and finds its transcript by it): name it in the interface or drop the lookup.
+- 2026-12-06 — `botadmin` and `web` still read the raw Claude Code session list (`dispatch.agents_list`) instead of the default adapter's `sessions()` rows.
