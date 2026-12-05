@@ -12,6 +12,7 @@ import unittest
 from pathlib import Path
 from typing import Optional
 
+import test_dispatch as td
 from fakes import SessionTest
 
 from aimost import adapters, hooks, inbox, paths
@@ -351,6 +352,115 @@ class ClaudeAdapter(AdapterTest):
         mod = adapters.load("claude")
         self.assertEqual(mod.live("a"), "idle")
         self.assertEqual(mod.live("b"), "none")
+
+    def agents_calls(self):
+        exe = self.tmp / "claude" / "claude"
+        exe.write_text('#!/bin/sh\nd=$(dirname "$0")\nif [ "$1" = agents ]; then echo q >> "$d/agents-calls"; '
+                       'cat "$d/agents.json"; fi\n')
+        try:
+            return (self.tmp / "claude" / "agents-calls").read_text().count("q")
+        except FileNotFoundError:
+            return 0
+
+    def test_live_busy_after_the_turn_ended_is_idle(self):
+        self.fake_claude([{"name": "a", "status": "busy", "sessionId": "SID-A"}])
+        self.session("a", sid="SID-A")
+        mod = adapters.load("claude")
+        self.assertEqual(mod.live("a"), "busy", "a turn that runs and a transcript that is fresh")
+        self.append("SID-A", {"type": "assistant"}, {"type": "system", "subtype": "turn_duration"})
+        self.assertEqual(mod.live("a"), "idle", "busy, but the turn has ended")
+
+    def test_live_busy_and_quiet_for_the_window_is_idle(self):
+        self.fake_claude([{"name": "a", "status": "busy", "sessionId": "SID-A"}])
+        self.session("a", sid="SID-A")
+        self.append("SID-A", {"type": "user"})
+        mod = adapters.load("claude")
+        os.utime(self.transcript("SID-A"), (time.time() - 300,) * 2)
+        self.assertEqual(mod.live("a"), "idle")
+        os.environ["AIMOST_BUSY_QUIET_S"] = "1000"
+        self.assertEqual(mod.live("a"), "busy", "the window is the owner's AIMOST_BUSY_QUIET_S")
+
+    def test_one_list_serves_every_live_of_the_ttl(self):
+        self.fake_claude([{"name": "a", "status": "idle"}, {"name": "b", "status": "waiting"}])
+        n = self.agents_calls
+        n()   # installs the counting stand-in
+        mod = adapters.load("claude")
+        os.environ["AIMOST_LIVE_TTL_S"] = "10"
+        self.assertEqual([mod.live(x) for x in "abcde"], ["idle", "waiting", "none", "none", "none"])
+        self.assertEqual(n(), 1, "five roles, one claude agents --json")
+        os.environ["AIMOST_LIVE_TTL_S"] = "0"
+        mod.live("a")
+        self.assertEqual(n(), 2, "a zero ttl asks again")
+
+    def test_a_query_that_did_not_answer_is_none_and_is_kept_for_the_ttl_too(self):
+        self.fake_claude()
+        (self.tmp / "claude" / "claude").write_text('#!/bin/sh\nd=$(dirname "$0")\necho q >> "$d/agents-calls"; exit 1\n')
+        os.environ["AIMOST_LIVE_TTL_S"] = "10"
+        mod = adapters.load("claude")
+        self.assertEqual([mod.live("a"), mod.live("b")], [None, None])
+        self.assertEqual((self.tmp / "claude" / "agents-calls").read_text().count("q"), 1)
+
+
+class Shadow(td.DispatchTest):
+    """A ``claude.py`` in the adapters directory is the owner's replacement of the whole Claude Code support, liveness
+    included (delivery: "an adapter file shadows the bundled claude adapter", "an unlisted role")."""
+
+    def shadow(self, body):
+        d = self.tmp / "shadow"
+        d.mkdir(exist_ok=True)
+        (d / "claude.py").write_text(
+            "def wake(name, **kw):\n    open(%r, 'a').write(name + '\\n'); return ['true'], '/'\n" % str(self.tmp / "sh-wakes")
+            + body)
+        os.environ["AIMOST_ADAPTERS_DIR"] = str(d)
+
+    def woken(self):
+        try:
+            return (self.tmp / "sh-wakes").read_text().split()
+        except FileNotFoundError:
+            return []
+
+    def test_a_shadowing_live_that_answers_busy_is_heard(self):
+        self.shadow("def live(name):\n    return 'busy'\n")
+        self.set_agents([{"name": "steward", "sessionId": "SID-1", "status": "idle"}])
+        self.once()
+        self.assertEqual((self.calls(), self.woken()), ("", []), "busy by the adapter, idle by claude agents: left alone")
+
+    def test_a_shadowing_live_that_answers_none_is_resumed_not_nudged(self):
+        self.wake_list()
+        paths.wake_list().write_text('version = 1\n\n[[entry]]\nname = "steward"\nrelaunch = "on"\n')
+        self.shadow("def live(name):\n    return 'none'\n")
+        self.set_agents([{"name": "steward", "sessionId": "SID-1", "status": "idle"}])
+        self.once()
+        self.assertEqual((self.n("-p --model"), self.woken()), (0, ["steward"]))
+
+    def test_a_shadowing_claude_without_live_is_closed_and_fire_and_forget(self):
+        self.shadow("")
+        self.set_agents([{"name": "steward", "sessionId": "SID-1", "status": "idle"}])
+        self.once()
+        self.assertEqual((self.n("-p --model"), self.woken()), (0, ["steward"]))
+
+    def test_an_unlisted_role_of_a_shadowing_claude_without_live_is_not_nudged(self):
+        self.wake_list()
+        inbox.set_mode("steward", "chat")
+        self.shadow("")
+        self.set_agents([{"name": "steward", "sessionId": "SID-1", "status": "idle"}])
+        self.once()
+        self.assertEqual(self.n("-p --model"), 0, "no liveness: not a live session to nudge")
+
+    def test_an_unlisted_role_is_asked_of_the_discovered_claude_adapter(self):
+        self.wake_list()
+        inbox.set_mode("steward", "chat")
+        self.shadow("def live(name):\n    return 'busy'\n")
+        self.set_agents([{"name": "steward", "sessionId": "SID-1", "status": "idle"}])
+        self.once()
+        self.assertEqual((self.calls(), self.posted()), ("", ""), "its liveness is the shadow's, so busy")
+
+    def test_the_dispatcher_does_not_read_the_transcript_of_a_shadowed_busy_role(self):
+        self.shadow("def live(name):\n    return 'busy'\n")
+        self.set_agents([{"name": "steward", "sessionId": "SID-1", "status": "busy"}])
+        self.append("SID-1", {"type": "assistant"}, {"type": "system", "subtype": "turn_duration"})
+        self.once()
+        self.assertEqual(self.calls(), "", "the turn ended in the transcript, but the adapter says busy")
 
 
 if __name__ == "__main__":

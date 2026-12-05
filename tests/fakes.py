@@ -17,7 +17,7 @@ EXTRA_ENV = ("AIMOST_CLAUDE_BIN", "AIMOST_WAKE_MIN_S", "AIMOST_WAKE_VERIFY_S", "
              "AIMOST_PEER_TMP", "AIMOST_PEER_WRITABLE", "AIMOST_CONFIRM_EVERY_S", "AIMOST_WAKE_HINT",
              "AIMOST_WAKE_ALERT_N", "AIMOST_WAKE_ALERT_COOLDOWN_S", "AIMOST_ADAPTERS_DIR", "AIMOST_CODEX_BIN",
              "AIMOST_WAKE_COURIER", "AIMOST_WAKE_TIMEOUT_S", "AIMOST_WAKE_MODEL", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN",
-             "CLAUDE_CODE_AGENT", "CLAUDE_CODE_SESSION_ATTENDED")
+             "CLAUDE_CODE_AGENT", "CLAUDE_CODE_SESSION_ATTENDED", "AIMOST_LIVE_TTL_S")
 
 
 def iso(offset_s: float = 0) -> str:
@@ -38,6 +38,7 @@ class SessionTest(IsolatedTest):
                 else:
                     os.environ[k] = v
         self.addCleanup(restore)
+        os.environ["AIMOST_LIVE_TTL_S"] = "0"   # the adapter's per-pass session list: every test sees its own list
         self.projects = self.tmp / "home" / ".claude" / "projects" / "p"
         self.projects.mkdir(parents=True)
 

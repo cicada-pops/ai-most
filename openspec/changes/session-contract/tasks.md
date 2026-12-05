@@ -47,10 +47,10 @@ Verify: with the file installed on a disposable home, the bridge's own `tests.te
 
 ## 6. The dispatcher asks the adapter's `live()` for every harness (red first) — this repo
 
-- [ ] Write the failing tests first: `tests/test_adapters.py` (Shadow: a `claude.py` in `$AIMOST_ADAPTERS_DIR` whose `live` answers `busy` is heard by the dispatcher, and a `claude.py` without `live` makes the role fire-and-forget; an unlisted role is answered by the discovered `claude` adapter), `tests/test_dispatch.py` (Wake: five roles with unread events cause one `claude agents --json` call in one pass; a silent query leaves only that harness's roles alone and the `cmd` and other adapters go on; busy with a finished turn is woken; busy with a running turn is not; a live adapter that raises is an `adapter` failure of its role only).
-- [ ] `adapters/claude.py`: `live` with the busy-after-turn rule moved in from `_resolve_busy`, and the per-pass snapshot with `AIMOST_LIVE_TTL_S`.
-- [ ] `dispatch._one`: remove `own_list`; `_pass_once` no longer reads the list itself; the generic hourly line for an adapter that did not answer.
-- [ ] `docs/adapters.md`: the interface table with the meaning of `live` and of "idle".
+- [x] Write the failing tests first: `tests/test_adapters.py` (Shadow: a `claude.py` in `$AIMOST_ADAPTERS_DIR` whose `live` answers `busy` is heard by the dispatcher, and a `claude.py` without `live` makes the role fire-and-forget; an unlisted role is answered by the discovered `claude` adapter), `tests/test_dispatch.py` (Wake: five roles with unread events cause one `claude agents --json` call in one pass; a silent query leaves only that harness's roles alone and the `cmd` and other adapters go on; busy with a finished turn is woken; busy with a running turn is not; a live adapter that raises is an `adapter` failure of its role only).
+- [x] `adapters/claude.py`: `live` with the busy-after-turn rule moved in from `_resolve_busy`, and the per-pass snapshot with `AIMOST_LIVE_TTL_S`.
+- [x] `dispatch._one`: remove `own_list`; `_pass_once` no longer reads the list itself; the generic hourly line for an adapter that did not answer.
+- [x] `docs/adapters.md`: the interface table with the meaning of `live` and of "idle".
 
 Verify: `AIMOST_IT=0 python3 -m unittest discover -s tests -t tests -k test_adapters -k test_dispatch` — the check must catch: a shadowing adapter whose `live` is ignored, five queries in one pass, a busy session with a finished turn that is not woken, a silent harness that stops the others, and a transcript read by the dispatcher.
 
