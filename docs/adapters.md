@@ -46,6 +46,16 @@ A harness with none of these still works: its hooks read the inbox on the role's
 What the dispatcher decides for itself and never asks a harness: when a role is due (the floors `AIMOST_WAKE_MIN_S` and `AIMOST_RESUME_RETRY_S`, the unread count), the failure streaks and their alerts, the `relaunch` policy, the owner's "nobody to wake" message, and whether a nudge or a wake worked.
 That last verdict is the inbox cursor's: the session read its inbox or it did not, and no adapter's `ok` says so.
 
+Two settings name the installation's defaults, read by the dispatcher on every pass:
+
+- `AIMOST_DEFAULT_ADAPTER` is the harness of a role that is not in the registry and of an entry that names no `adapter`; `claude` when it is not set.
+  A name that does not load is told once in the dispatch log and `claude` is used.
+  The "nobody to wake" hint, the liveness and the bot status of such roles are that adapter's.
+- `AIMOST_DEFAULT_RELAUNCH` (`on`, `warn` or `off`) is the `relaunch` of an entry that sets none; `warn` when it is not set.
+  Any other value is told once in the dispatch log and read as `warn`.
+  An entry's own `adapter` and `relaunch` always win; a role that is not in the registry is never launched by it.
+  The registry file is not changed by either: a rewrite does not make a default an entry's own value.
+
 The verdicts of `nudge`:
 
 - `ok`: the message was handed over.

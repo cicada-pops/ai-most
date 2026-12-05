@@ -517,6 +517,63 @@ class Shadow(td.DispatchTest):
         self.once()
         self.assertEqual((self.calls(), self.posted()), ("", ""), "its liveness is the shadow's, so busy")
 
+    # ── the installation's default adapter (AIMOST_DEFAULT_ADAPTER)
+    def harness(self, name, hint):
+        """An adapter ``name`` in the adapters directory: ``live`` records the roles it is asked of and answers none."""
+        d = self.tmp / "shadow"
+        d.mkdir(exist_ok=True)
+        (d / f"{name}.py").write_text(
+            "def live(name):\n    open(%r, 'a').write(%r + ':' + name + '\\n'); return 'none'\n"
+            "def hint(name):\n    return %r + ' ' + name\n" % (str(self.tmp / "asked"), name, hint))
+        os.environ["AIMOST_ADAPTERS_DIR"] = str(d)
+
+    def asked(self):
+        try:
+            return sorted((self.tmp / "asked").read_text().split())
+        except FileNotFoundError:
+            return []
+
+    def default_adapter_roles(self):
+        paths.wake_list().write_text('version = 1\n\n[[entry]]\nname = "bar"\n\n[[entry]]\nname = "steward"\nadapter = "claude"\n')
+        inbox.Inbox("bar").put("x", sender="owner1", via="chan9")
+        inbox.Inbox("foo").put("x", sender="owner1", via="chan9")
+        inbox.set_mode("foo", "chat")
+
+    def test_the_default_adapter_is_asked_of_an_unlisted_role_and_an_entry_naming_none(self):
+        self.harness("codex", "start-codex")
+        self.shadow_claude("def live(name):\n    open(%r, 'a').write('claude:' + name + '\\n'); return 'none'\n" % str(self.tmp / "asked"))
+        self.default_adapter_roles()
+        self.once(AIMOST_DEFAULT_ADAPTER="codex")
+        self.assertEqual(self.asked(), ["claude:steward", "codex:bar", "codex:foo"])
+        self.assertIn("start-codex foo", self.posted())
+        self.assertNotIn("claude -n foo", self.posted())
+
+    def test_without_the_default_both_are_asked_of_claude(self):
+        self.harness("codex", "start-codex")
+        self.shadow_claude("def live(name):\n    open(%r, 'a').write('claude:' + name + '\\n'); return 'none'\n" % str(self.tmp / "asked"))
+        self.default_adapter_roles()
+        self.once()
+        self.assertEqual(self.asked(), ["claude:bar", "claude:foo", "claude:steward"])
+
+    def test_a_default_adapter_that_does_not_load_is_logged_once_and_claude_is_used(self):
+        self.shadow_claude("def live(name):\n    open(%r, 'a').write('claude:' + name + '\\n'); return 'none'\n" % str(self.tmp / "asked"))
+        self.default_adapter_roles()
+        self.once(AIMOST_DEFAULT_ADAPTER="nosuch")
+        self.once(AIMOST_DEFAULT_ADAPTER="nosuch")
+        self.assertIn("claude:foo", self.asked())
+        self.assertEqual(self.dlog().count("AIMOST_DEFAULT_ADAPTER"), 1)
+        self.assertIn("nosuch", self.dlog())
+
+    def test_the_bot_status_rows_come_from_the_default_adapter(self):
+        self.harness("codex", "start-codex")
+        with open(self.tmp / "shadow" / "codex.py", "a") as f:
+            f.write("def sessions():\n    return [{'name': 'cx', 'status': 'idle'}]\n")
+        from unittest import mock
+        from aimost import activity
+        with mock.patch.object(activity, "status_sync") as ss:
+            self.once(AIMOST_DEFAULT_ADAPTER="codex")
+        ss.assert_called_once_with([{"name": "cx", "status": "idle"}])
+
     def test_the_dispatcher_does_not_read_the_transcript_of_a_shadowed_busy_role(self):
         self.shadow("def live(name):\n    return 'busy'\n")
         self.set_agents([{"name": "steward", "sessionId": "SID-1", "status": "busy"}])

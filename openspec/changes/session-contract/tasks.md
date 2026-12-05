@@ -74,10 +74,10 @@ Verify: `AIMOST_IT=0 python3 -m unittest discover -s tests -t tests -k test_disp
 
 ## 6e. The installation's defaults: harness and relaunch (red first) — this repo
 
-- [ ] Write the failing tests first: `tests/test_adapters.py` (Shadow: with `AIMOST_DEFAULT_ADAPTER=codex` an unlisted role and an entry naming no adapter are asked of `codex`, the "nobody to wake" hint is the `codex` one; unset, both are `claude`), `tests/test_dispatch.py` (Wake: `AIMOST_DEFAULT_RELAUNCH=on` resumes an entry with no `relaunch`, an entry's `warn` or `off` wins over it, an unlisted role is never launched; unset, an absent value is `warn`), `tests/test_wake_readers.py` (a value that is not `on`, `warn` or `off` is named in the log and read as `warn`).
-- [ ] `wake_registry`: the absent `relaunch` reads `AIMOST_DEFAULT_RELAUNCH`; the absent adapter reads `AIMOST_DEFAULT_ADAPTER`.
-- [ ] `dispatch._one`: an unlisted role uses the default adapter for `live` and `hint`.
-- [ ] `docs/adapters.md`: the two settings and their precedence, next to the other wake settings.
+- [x] Write the failing tests first: `tests/test_adapters.py` (Shadow: with `AIMOST_DEFAULT_ADAPTER=codex` an unlisted role and an entry naming no adapter are asked of `codex`, the "nobody to wake" hint is the `codex` one; unset, both are `claude`), `tests/test_dispatch.py` (Wake: `AIMOST_DEFAULT_RELAUNCH=on` resumes an entry with no `relaunch`, an entry's `warn` or `off` wins over it, an unlisted role is never launched; unset, an absent value is `warn`), `tests/test_wake_readers.py` (a value that is not `on`, `warn` or `off` is named in the log and read as `warn`).
+- [x] `wake_registry`: the absent `relaunch` reads `AIMOST_DEFAULT_RELAUNCH`; the absent adapter reads `AIMOST_DEFAULT_ADAPTER`.
+- [x] `dispatch._one`: an unlisted role uses the default adapter for `live` and `hint`.
+- [x] `docs/adapters.md`: the two settings and their precedence, next to the other wake settings.
 
 Verify: `AIMOST_IT=0 python3 -m unittest discover -s tests -t tests -k test_adapters -k test_dispatch -k test_wake_readers` — the check must catch: a `claude` hint for an unlisted role of a `codex` installation, an entry's own `relaunch` overridden by the default, and an unlisted role launched.
 

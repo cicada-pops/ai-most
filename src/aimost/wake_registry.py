@@ -74,16 +74,18 @@ def _lines(text: str) -> List[str]:
     return text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
 
 
-def _entry(name: str, raw: Optional[Dict[str, object]] = None) -> Entry:
-    """A normalized entry: the absent adapter is ``claude``, ``relaunch`` defaults to ``warn``."""
+def _entry(name: str, raw: Optional[Dict[str, object]] = None, defaults: Optional[Dict[str, str]] = None) -> Entry:
+    """A normalized entry: the absent adapter is ``claude``, ``relaunch`` defaults to ``warn`` — or what ``defaults``
+    (the installation's ``adapter`` and ``relaunch``, from the dispatcher) name; an entry's own value always wins."""
     raw = raw or {}
+    defaults = defaults or {}
     return {
         "name": name,
-        "adapter": raw.get("adapter") or "claude",
+        "adapter": raw.get("adapter") or defaults.get("adapter") or "claude",
         "model": raw.get("model") or None,
         "args": list(raw.get("args") or []),   # type: ignore[call-overload]
         "cmd": list(raw["cmd"]) if raw.get("cmd") else None,   # type: ignore[call-overload]
-        "relaunch": raw.get("relaunch") or "warn",
+        "relaunch": raw.get("relaunch") or defaults.get("relaunch") or "warn",
     }
 
 
@@ -116,7 +118,7 @@ def _first_gate_failure(lines: List[str]) -> Optional[int]:
     return None
 
 
-def _legacy_entries(lines: List[str]) -> Dict[str, Entry]:
+def _legacy_entries(lines: List[str], defaults: Optional[Dict[str, str]] = None) -> Dict[str, Entry]:
     """Merge the lines of one role exactly as the line parser always did: the first ``cmd`` wins, the first ``--model``
     passing ``MODEL_RE`` wins, a bare line or a model line marks the role listed (resumable, ``relaunch = "on"``)."""
     from .dispatch import MODEL_RE   # late: the dispatcher is expected to import this module
@@ -144,7 +146,7 @@ def _legacy_entries(lines: List[str]) -> Dict[str, Entry]:
             raw["cmd"] = ["sh", "-c", e["cmd"]]
         else:
             raw["relaunch"] = "on"
-        out[role] = _entry(role, raw)
+        out[role] = _entry(role, raw, defaults)
     return out
 
 
@@ -266,7 +268,8 @@ def _parse_toml(text: str) -> Tuple[int, List[Tuple[int, Dict[str, object]]]]:
     return 1 if version is None else version, tables
 
 
-def _tables_to_entries(tables: List[Tuple[int, Dict[str, object]]], warnings: Optional[List[str]] = None
+def _tables_to_entries(tables: List[Tuple[int, Dict[str, object]]], warnings: Optional[List[str]] = None,
+                       defaults: Optional[Dict[str, str]] = None
                        ) -> Tuple[Dict[str, Entry], Dict[str, Entry]]:
     from .dispatch import MODEL_RE   # late: the dispatcher is expected to import this module
     entries: Dict[str, Entry] = {}
@@ -290,7 +293,7 @@ def _tables_to_entries(tables: List[Tuple[int, Dict[str, object]]], warnings: Op
                 warnings.append(f"entry {name!r}: model {f['model']!r} is outside the model pattern, dropped")
             f = dict(f, model=None)
         extra = [k for k in f if k not in KNOWN_FIELDS]
-        e = _entry(name, f)
+        e = _entry(name, f, defaults)
         if extra:
             e["unknown_fields"] = extra
             unknown[name] = e
@@ -300,7 +303,9 @@ def _tables_to_entries(tables: List[Tuple[int, Dict[str, object]]], warnings: Op
 
 
 # ── load ───────────────────────────────────────────────────────────────────────────────────────────────────────────────
-def load(path: PathLike) -> Result:
+def load(path: PathLike, defaults: Optional[Dict[str, str]] = None) -> Result:
+    """The registry as entries. ``defaults`` (``adapter``, ``relaunch``) is what an entry that sets none reads as — the
+    dispatcher passes the installation's; a writer passes nothing, so a default never becomes an entry's own value."""
     p = str(path)
     try:
         text = Path(path).read_text(encoding="utf-8")
@@ -311,7 +316,7 @@ def load(path: PathLike) -> Result:
     lines = _lines(text)
     body = [line for line in lines if not _is_skipped(line)]
     if body and _first_gate_failure(lines) is None:
-        return Result("legacy", entries=_legacy_entries(lines))
+        return Result("legacy", entries=_legacy_entries(lines, defaults))
     for line in lines:   # a newer file is never read ahead, not even for its syntax
         if line.lstrip().startswith("["):
             break
@@ -325,7 +330,7 @@ def load(path: PathLike) -> Result:
         if version < 1:
             raise _Bad("`version` starts at 1", 1)
         warnings: List[str] = []
-        entries, unknown = _tables_to_entries(tables, warnings)
+        entries, unknown = _tables_to_entries(tables, warnings, defaults)
     except _Bad as e:
         bad, why = e.line, str(e)
         if body and _legacy_line(body[0]) is not None:   # a line file with one bad line: name that line, not the first
