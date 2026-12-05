@@ -113,6 +113,22 @@ class SessionCwd(Conf):
         os.utime(self.claude / "projects" / "-a" / "s1.jsonl", (1, 1))
         self.assertEqual(cn.session_cwd("r"), "/b")
 
+    def renamed(self, project, sid, titles, cwd):
+        d = self.claude / "projects" / project
+        d.mkdir(parents=True, exist_ok=True)
+        recs = [{"type": "user", "cwd": cwd}] + [{"type": "custom-title", "customTitle": t, "sessionId": sid} for t in titles]
+        (d / f"{sid}.jsonl").write_text("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in recs))
+
+    def test_a_renamed_session_is_not_the_role_any_more(self):
+        self.renamed("-old", "s1", ["r", "other"], "/old")      # was r, now other, and the newer file
+        self.renamed("-new", "s2", ["r"], "/new")
+        os.utime(self.claude / "projects" / "-new" / "s2.jsonl", (1, 1))
+        self.assertEqual(cn.session_cwd("r"), "/new")
+
+    def test_a_role_with_only_renamed_sessions_has_no_cwd(self):
+        self.renamed("-old", "s1", ["r", "other"], "/old")
+        self.assertIsNone(cn.session_cwd("r"))
+
     def test_cached_in_memory_and_on_disk(self):
         self.transcript("-a", "s1", "r", cwd="/a")
         self.assertEqual(cn.session_cwd("r"), "/a")

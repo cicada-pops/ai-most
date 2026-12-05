@@ -298,6 +298,16 @@ class ClaudeAdapter(AdapterTest):
         self.assertEqual(p.cwd, str(wd))
         self.assertEqual(adapters.load("claude").find("boss"), sid)
 
+    def test_a_renamed_session_is_not_the_role(self):
+        self.fake_claude()
+        old = self.session("boss")
+        self.append(old, {"type": "custom-title", "customTitle": "other", "sessionId": old})
+        self.assertIsNone(adapters.load("claude").find("boss"))
+        cur = self.session("boss")
+        os.utime(self.transcript(cur), (1, 1))                 # older file than the renamed one
+        self.assertEqual(adapters.load("claude").find("boss"), cur)
+        self.assertEqual(adapters.load("claude").find("other"), old)
+
     def test_no_session_is_nobody_with_the_new_hint(self):
         self.fake_claude()
         p = self.plan("ghost")
