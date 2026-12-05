@@ -23,10 +23,10 @@ Verify: `AIMOST_IT=0 python3 -m unittest discover -s tests -t tests -k test_comm
 
 ## 3. The lifecycle words are the harness's, the owner adds (red first) — this repo
 
-- [ ] Write the failing tests first: `tests/test_turn_origin.py` (TypedInTurn: the default three do not count as typing; a word added by `<config>/lifecycle` and by `AIMOST_LIFECYCLE` does not count either, and the three still do not; a word not listed does; a malformed file leaves the harness's list and does not raise; a word named by one bundled adapter's `LIFECYCLE` does not count in that harness's session and counts in another's).
-- [ ] Bundled adapters: a module constant `LIFECYCLE` — `claude`: `wake-up`, `compact`, `self-compact`; `codex`: `compact` and the plugin's `wake-up`, `self-compact` (the plugin types them into any pane).
-- [ ] `turn_origin`: the pattern is the harness's list plus the owner's additions, built once per process and harness.
-- [ ] `docs/adapters.md` or the hook docs: one sentence naming the setting for plugin authors.
+- [x] Write the failing tests first: `tests/test_turn_origin.py` (TypedInTurn: the default three do not count as typing; a word added by `<config>/lifecycle` and by `AIMOST_LIFECYCLE` does not count either, and the three still do not; a word not listed does; a malformed file leaves the harness's list and does not raise; a word named by one bundled adapter's `LIFECYCLE` does not count in that harness's session and counts in another's).
+- [x] Bundled adapters: a module constant `LIFECYCLE` — `claude`: `wake-up`, `compact`, `self-compact`; `codex`: `compact` and the plugin's `wake-up`, `self-compact` (the plugin types them into any pane).
+- [x] `turn_origin`: the pattern is the harness's list plus the owner's additions, built once per process and harness.
+- [x] `docs/adapters.md` or the hook docs: one sentence naming the setting for plugin authors.
 
 Verify: `AIMOST_IT=0 python3 -m unittest discover -s tests -t tests -k test_turn_origin` — the check must catch: a listed command that counts as the owner typing, an empty or broken file that empties the list, a file that replaces the harness's list instead of adding to it, and a default that changed.
 

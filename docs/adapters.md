@@ -45,6 +45,8 @@ The adapter also composes the text the session is told to read: the bare `/inbox
 `live(name)` returns `"none"`, `"idle"`, `"busy"` or `"waiting"`, or `None` when the query did not answer.
 `hint(name)` is optional; without it the DM names `aimost wake add <role>`.
 
+The session commands a harness's tools print into the pane (a restart, a compaction) are not the owner typing: a bundled adapter names them in its module constant `LIFECYCLE` (an adapter without one — `wake-up`, `compact`, `self-compact`), which the hook reads without calling the adapter.
+A plugin that prints more names them in `<config>/lifecycle`, one command name per line, or in `AIMOST_LIFECYCLE` (space-separated); both add to the harness's list and never replace it.
 A detached launch gets the role in `AIMOST_ROLE` from the dispatcher, and the adapter's command must keep it in the environment of the session it starts, because the session's hook names its role by it.
 Every call into an adapter (`wake`, `live`, `hint`, the import of the module itself, a synchronous launch) is bounded by `AIMOST_WAKE_TIMEOUT_S` (60 s); a call that raises or does not return is an `adapter` failure of that role and stops no one else.
 A `hint` that raises or does not return falls back to the default text, and an import that does not return makes the adapter unloadable.

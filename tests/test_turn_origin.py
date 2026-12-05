@@ -133,6 +133,139 @@ class TypedInTurn(SessionTest):
         self.assertEqual(to.typed_in_turn(str(self.tmp / "none.jsonl")), 0)
 
 
+class LifecycleSetting(SessionTest):
+    """The lifecycle words are the owner's setting: <config>/lifecycle, AIMOST_LIFECYCLE over it, three defaults."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        import os
+        self.cfg = self.tmp / "cfg"
+        self.cfg.mkdir()
+        os.environ["AIMOST_CONFIG_DIR"] = str(self.cfg)
+        os.environ.pop("AIMOST_LIFECYCLE", None)
+        self.addCleanup(os.environ.pop, "AIMOST_LIFECYCLE", None)
+        self.addCleanup(self.reload)
+        self.reload()
+
+    def reload(self) -> None:
+        """The pattern is built once per process: a test that changes the setting starts a new "process"."""
+        fn = getattr(to, "lifecycle_pattern", None)
+        if fn is not None:
+            fn.cache_clear()
+
+    def typed(self, text: str) -> int:
+        self.reload()
+        sid = self.session("s")
+        self.append(sid, self.user("human", text))
+        return to.typed_in_turn(str(self.transcript(sid)))
+
+    DEFAULTS = ("/wake-up", "/compact", "/self-compact", "<command-name>/wake-up</command-name>")
+
+    def test_defaults_do_not_count(self):
+        for t in self.DEFAULTS:
+            self.assertEqual(self.typed(t), 0, t)
+
+    def test_file_names_a_word(self):
+        (self.cfg / "lifecycle").write_text("park\n")
+        self.assertEqual(self.typed("/park"), 0)
+        self.assertEqual(self.typed("<command-name>/park</command-name>"), 0)
+        self.assertGreater(self.typed("/other"), 0)
+
+    def test_file_adds_to_the_harness_list(self):
+        (self.cfg / "lifecycle").write_text("park\n")
+        for t in ("/park", "/compact", "/wake-up", "/self-compact"):
+            self.assertEqual(self.typed(t), 0, t)
+
+    def test_a_restart_wake_up_after_a_park_file(self):
+        """A file naming only park must not let a printed /wake-up count as the owner typing."""
+        (self.cfg / "lifecycle").write_text("park\n")
+        self.assertEqual(self.typed("<command-message>wake-up</command-message>\n<command-name>/wake-up</command-name>"), 0)
+
+    def test_env_over_file(self):
+        import os
+        (self.cfg / "lifecycle").write_text("park\n")
+        os.environ["AIMOST_LIFECYCLE"] = "nap  doze"
+        self.assertEqual(self.typed("/nap"), 0)
+        self.assertEqual(self.typed("/doze now"), 0)
+        self.assertEqual(self.typed("/park"), 0, "the env adds to the file, both count")
+        self.assertEqual(self.typed("/wake-up"), 0, "and the harness's list stays")
+
+    def test_slash_blank_lines_and_regex_chars_in_names(self):
+        (self.cfg / "lifecycle").write_text("\n/park\n  a.b  \n")
+        self.assertEqual(self.typed("/park"), 0)
+        self.assertEqual(self.typed("/a.b"), 0)
+        self.assertGreater(self.typed("/axb"), 0, "a name is text, not a pattern")
+
+    def test_unreadable_file_leaves_defaults(self):
+        (self.cfg / "lifecycle").write_bytes(b"\xff\xfe\x00park\n")
+        for t in self.DEFAULTS:
+            self.assertEqual(self.typed(t), 0, t)
+        self.assertGreater(self.typed("/other"), 0)
+
+    def test_directory_instead_of_file_leaves_defaults(self):
+        (self.cfg / "lifecycle").mkdir()
+        for t in self.DEFAULTS:
+            self.assertEqual(self.typed(t), 0, t)
+
+    def test_empty_file_leaves_defaults(self):
+        """The spec says nothing of an empty file; an empty list must not turn the guard off."""
+        for body in ("", "\n  \n"):
+            (self.cfg / "lifecycle").write_text(body)
+            for t in self.DEFAULTS:
+                self.assertEqual(self.typed(t), 0, t)
+
+    def harness_word(self, harness: str, *words: str):
+        """Make a bundled adapter of ``harness`` name ``words`` in its LIFECYCLE for the test."""
+        import importlib
+        mod = importlib.import_module(f"aimost.adapters.{harness}")
+        old = mod.LIFECYCLE
+        mod.LIFECYCLE = tuple(old) + words
+        self.addCleanup(setattr, mod, "LIFECYCLE", old)
+        self.addCleanup(self.reload)
+
+    def typed_by(self, harness: str, text: str) -> int:
+        self.reload()
+        sid = self.session("s")
+        self.append(sid, self.user("human", text))
+        return to.typed_in_turn(str(self.transcript(sid)), harness)
+
+    def test_a_word_of_one_harness_does_not_count_for_another(self):
+        self.harness_word("claude", "new")
+        self.assertEqual(self.typed_by("claude", "/new"), 0)
+        self.assertGreater(self.typed_by("codex", "/new"), 0)
+
+    def test_codex_names_its_three(self):
+        for t in ("/compact", "/wake-up", "/self-compact"):
+            self.assertEqual(self.typed_by("codex", t), 0, t)
+
+    def test_an_adapter_without_the_constant_gets_the_three(self):
+        import importlib
+        mod = importlib.import_module("aimost.adapters.codex")
+        old = mod.LIFECYCLE
+        del mod.LIFECYCLE
+        self.addCleanup(setattr, mod, "LIFECYCLE", old)
+        self.addCleanup(self.reload)
+        self.assertEqual(self.typed_by("codex", "/wake-up"), 0)
+
+    def test_the_shadowing_adapter_is_not_read(self):
+        import os
+        d = self.tmp / "adapters"
+        d.mkdir()
+        (d / "claude.py").write_text('LIFECYCLE = ("shadow",)\nraise SystemExit("must not be imported")\n')
+        os.environ["AIMOST_ADAPTERS_DIR"] = str(d)
+        self.addCleanup(os.environ.pop, "AIMOST_ADAPTERS_DIR", None)
+        self.assertGreater(self.typed_by("claude", "/shadow"), 0)
+        self.assertEqual(self.typed_by("claude", "/wake-up"), 0)
+
+    def test_pattern_built_once_per_process(self):
+        (self.cfg / "lifecycle").write_text("park\n")
+        self.assertEqual(self.typed("/park"), 0)
+        (self.cfg / "lifecycle").write_text("nap\n")
+        sid = self.session("s2")
+        self.append(sid, self.user("human", "/park"))
+        self.assertEqual(to.typed_in_turn(str(self.transcript(sid))), 0, "no rereading inside one process")
+
+
 class LastTyped(SessionTest):
     """The owner's latest typing in any turn (auto mode: the terminal counts for AIMOST_ASK_TERMINAL_S after it)."""
 
