@@ -332,9 +332,9 @@ class ClaudeAdapter(AdapterTest):
         sid = self.session("boss")
         filler = {"type": "assistant", "text": "x" * 1000}
         self.append(sid, {"type": "custom-title", "customTitle": "other", "sessionId": sid}, *([filler] * 5000))
-        self.assertGreater(self.transcript(sid).stat().st_size, 4 * connections.TAIL_BYTES // 4)
         saved = connections.TAIL_BYTES
         connections.TAIL_BYTES = 100_000                       # the last title is far outside the tail window
+        self.assertGreater(self.transcript(sid).stat().st_size, 40 * connections.TAIL_BYTES)
         self.addCleanup(setattr, connections, "TAIL_BYTES", saved)
         self.assertIsNone(adapters.load("claude").find("boss"))
         self.assertEqual(adapters.load("claude").find("other"), sid)

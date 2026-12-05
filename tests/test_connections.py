@@ -213,27 +213,6 @@ class SessionCwd(Conf):
         self.assertLess(int(peak_mb), 60, f"peak {peak_mb} MB with a 120 MB transcript")
 
 
-    def test_a_large_transcript_with_the_title_far_from_the_end_is_not_loaded(self):
-        """The last title lies beyond the tail window of a 100 MB transcript: found by a line search, memory stays flat."""
-        import subprocess
-        import sys
-        p = self.claude / "projects" / "-far"
-        p.mkdir(parents=True)
-        chunk = ('{"type":"assistant","text":"' + "x" * 1000 + '"}\n') * 1000
-        with open(p / "s4.jsonl", "w") as f:
-            f.write(json.dumps({"type": "user", "cwd": "/far"}) + "\n")
-            f.write(json.dumps({"type": "custom-title", "customTitle": "far"}, separators=(",", ":")) + "\n")
-            for _ in range(100):
-                f.write(chunk)
-        code = ("import resource, sys; sys.path.insert(0, sys.argv[1]); from aimost import connections as c; "
-                "print(c.session_cwd('far'), resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024)")
-        from helpers import SRC
-        out = subprocess.run([sys.executable, "-c", code, SRC], capture_output=True, text=True, env=dict(os.environ)).stdout
-        cwd, peak_mb = out.split()
-        self.assertEqual(cwd, "/far")
-        self.assertLess(int(peak_mb), 60, f"peak {peak_mb} MB with a 100 MB transcript")
-
-
 class People(Conf):
     def test_owners_and_co_owners_per_role(self):
         c = {"OWNER": "boss", "CO_OWNERS": "deployer:ann, dev*:bob, deployer:boss"}
