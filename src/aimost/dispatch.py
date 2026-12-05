@@ -218,7 +218,7 @@ def _load_registry() -> Tuple[Dict[str, dict], Set[str], bool]:
     a registry that does not load wakes nobody and reaches the owner once, not every role."""
     from . import wake_registry
     p = paths.wake_list()
-    r = wake_registry.load(p)
+    r = wake_registry.load(p, {"adapter": _default_adapter(), "relaunch": _default_relaunch()})
     if r.error:
         _unreadable_registry(p, r)
         _tell_unknown_fields(p, {})
@@ -232,7 +232,7 @@ def _load_registry() -> Tuple[Dict[str, dict], Set[str], bool]:
         cmd = e.get("cmd")
         out[role] = {"listed": not cmd, "model": e.get("model"), "cmd": _cmd_text(cmd) if cmd else None,   # type: ignore[arg-type]
                      "argv": list(cmd) if cmd else None,   # type: ignore[call-overload]
-                     "adapter": e.get("adapter") or "claude", "args": list(e.get("args") or []),   # type: ignore[call-overload]
+                     "adapter": e.get("adapter") or _default_adapter(), "args": list(e.get("args") or []),   # type: ignore[call-overload]
                      "relaunch": e.get("relaunch") or "warn"}
     return out, set(r.unknown_field_entries), False
 
@@ -686,19 +686,48 @@ def _pass_once() -> None:
 
 
 def _session_list() -> Optional[list]:
-    """The rows of the discovered ``claude`` adapter's ``sessions()`` — what the bot status, the waiting reminder, the
+    """The rows of the default adapter's ``sessions()`` — what the bot status, the waiting reminder, the
     ``chat`` default and the ``cli`` refusal read. [] when that adapter has no ``sessions`` (a shape: none of those);
     None when it did not answer."""
     try:
-        return adapters.sessions_of(adapters.load("claude"), wake_timeout())
+        return adapters.sessions_of(adapters.load(_default_adapter()), wake_timeout())
     except (Exception, SystemExit):
         return None
 
 
+_told: Set[str] = set()
+
+
+def _told_once(key: str, msg: str) -> None:
+    if key not in _told:
+        _told.add(key)
+        log(msg)
+
+
 def _default_adapter() -> str:
-    """The adapter of an unlisted role and of an entry that names none. The one place that names it: group 6e makes it
-    ``AIMOST_DEFAULT_ADAPTER``."""
-    return "claude"
+    """The adapter of an unlisted role and of an entry that names none: ``AIMOST_DEFAULT_ADAPTER``, ``claude`` when it
+    is not set — or when it names an adapter that does not load (said in the log once)."""
+    name = (os.environ.get("AIMOST_DEFAULT_ADAPTER") or "").strip()
+    if not name or name == "claude":
+        return "claude"
+    try:
+        adapters.load(name)
+    except adapters.AdapterError as e:
+        _told_once(f"adapter:{name}", f"AIMOST_DEFAULT_ADAPTER={name!r} does not load ({e}) — using claude")
+        return "claude"
+    return name
+
+
+def _default_relaunch() -> str:
+    """The ``relaunch`` of an entry that sets none: ``AIMOST_DEFAULT_RELAUNCH`` (``on``, ``warn``, ``off``); ``warn``
+    when it is not set or is anything else (said in the log once). Never applied to an unlisted role."""
+    v = (os.environ.get("AIMOST_DEFAULT_RELAUNCH") or "").strip()
+    if not v:
+        return "warn"
+    if v not in ("on", "warn", "off"):
+        _told_once(f"relaunch:{v}", f"AIMOST_DEFAULT_RELAUNCH={v!r} is not on, warn or off — read as warn")
+        return "warn"
+    return v
 
 
 def _role_bug(box: inbox.Inbox, n: int, e: Exception) -> None:
@@ -847,7 +876,7 @@ def _one(box: inbox.Inbox, n: int, rows: Optional[list], entry: dict) -> None:
     if not registered:
         if entry.get("unreadable"):   # the registry's alert is the one signal; "not in the list" would be a wrong reason
             return
-        orphan(box, n, "it is not in the wake list", _claude_hint(name))
+        orphan(box, n, "it is not in the wake list", _default_hint(name))
         _write(woke, total, now, "orphan")
         return
     if (has_live or broken_off) and relaunch != "on":
@@ -1032,9 +1061,10 @@ def _adapter_live(box: inbox.Inbox, n: int, mod, aname: str, prev: int, now: int
     return st
 
 
-def _claude_hint(name: str) -> Optional[str]:
+def _default_hint(name: str) -> Optional[str]:
+    """The start hint of the default adapter for a role (the name is historical)."""
     try:
-        return adapters.hint_of(adapters.load("claude"), name)
+        return adapters.hint_of(adapters.load(_default_adapter()), name)
     except adapters.AdapterError:
         return None
 

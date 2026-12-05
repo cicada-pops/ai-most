@@ -33,6 +33,7 @@ class DispatchTest(SessionTest):
         self.addCleanup(wakecourier.stop)
         claude_adapter._forget_version()
         dispatch._wake_memo.clear()
+        dispatch._told.clear()
         paths.config_dir().mkdir(parents=True)
         self.wake_list("steward")
         self.sid = self.session("steward", sid="SID-1")
@@ -832,6 +833,49 @@ class Policy(DispatchTest):
         self.once()
         self.assertEqual(self.n("--resume SID-1"), 1)
         self.assertEqual(self.posted(), "")
+
+    # ── the installation's default relaunch (AIMOST_DEFAULT_RELAUNCH)
+    def two_closed(self):
+        """steward (relaunch = "warn", its own) and side (none), both closed with unread events."""
+        self.registry('name = "steward"\nrelaunch = "warn"', 'name = "side"')
+        self.box.put("two", via="chan9")
+        self.session("side", sid="SID-2")
+        inbox.Inbox("side").put("x", sender="owner1", via="chan9")
+
+    def test_default_relaunch_on_resumes_an_entry_with_no_relaunch_only(self):
+        self.two_closed()
+        self.once(AIMOST_DEFAULT_RELAUNCH="on")
+        self.assertEqual((self.n("--resume SID-2"), self.n("--resume SID-1")), (1, 0))
+        self.assertIn("claude -n steward", self.posted(), "the entry's own warn tells the owner with the start hint")
+        self.assertNotIn("claude -n side", self.posted())
+
+    def test_an_entrys_own_off_wins_over_the_default_relaunch(self):
+        self.registry('name = "steward"\nrelaunch = "off"')
+        self.box.put("two", via="chan9")
+        self.once(AIMOST_DEFAULT_RELAUNCH="on")
+        self.assertEqual((self.n("--resume"), self.posted()), (0, ""))
+        self.assertIn("relaunch is off", self.dlog())
+
+    def test_default_relaunch_off_leaves_an_entry_with_none_alone(self):
+        self.registry('name = "steward"')
+        self.box.put("two", via="chan9")
+        self.once(AIMOST_DEFAULT_RELAUNCH="off")
+        self.assertEqual((self.n("--resume"), self.posted()), (0, ""))
+
+    def test_default_relaunch_never_launches_an_unlisted_role(self):
+        self.registry('name = "steward"')
+        self.session("ghost", sid="SID-9")
+        inbox.Inbox("ghost").put("x", sender="owner1", via="chan9")
+        inbox.set_mode("ghost", "chat")
+        self.once(AIMOST_DEFAULT_RELAUNCH="on")
+        self.assertEqual(self.n("--resume SID-9"), 0)
+        self.assertIn("claude -n ghost", self.posted(), "told, not launched")
+
+    def test_without_the_default_an_absent_relaunch_is_warn(self):
+        self.two_closed()
+        self.once()
+        self.assertEqual(self.n("--resume"), 0)
+        self.assertIn("claude -n side", self.posted())
 
     # ── a silent live-session query
     def test_a_silent_query_leaves_only_that_harness_roles(self):

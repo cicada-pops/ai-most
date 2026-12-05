@@ -330,5 +330,53 @@ class DispatcherReadsTheRegistry(td.DispatchTest):
         self.assertEqual((e["b"]["adapter"], e["b"]["relaunch"]), ("claude", "off"))
 
 
+class DefaultRelaunchReader(IsolatedTest):
+    """delivery: "the installation's default relaunch" — a value that is not on, warn or off is named in the log once and
+    read as warn; the default never reaches the file (a rewrite does not make it the entry's own)."""
+
+    def setUp(self):
+        super().setUp()
+        dispatch._told.clear()
+
+    def put(self, text):
+        paths.wake_list().parent.mkdir(parents=True, exist_ok=True)
+        paths.wake_list().write_text(text)
+
+    def log(self):
+        try:
+            return (paths.inbox_dir() / "dispatch.log").read_text()
+        except FileNotFoundError:
+            return ""
+
+    def entries(self, value):
+        old = os.environ.get("AIMOST_DEFAULT_RELAUNCH")
+        os.environ["AIMOST_DEFAULT_RELAUNCH"] = value
+        try:
+            return dispatch.wake_entries()
+        finally:
+            os.environ.pop("AIMOST_DEFAULT_RELAUNCH", None) if old is None else os.environ.update(AIMOST_DEFAULT_RELAUNCH=old)
+
+    def test_a_value_that_is_not_on_warn_or_off_is_named_once_and_read_as_warn(self):
+        self.put('version = 1\n\n[[entry]]\nname = "a"\n\n[[entry]]\nname = "b"\nrelaunch = "on"\n')
+        for _ in range(3):
+            got = self.entries("yes")
+        self.assertEqual((got["a"]["relaunch"], got["b"]["relaunch"]), ("warn", "on"))
+        self.assertEqual(self.log().count("AIMOST_DEFAULT_RELAUNCH"), 1)
+        self.assertIn("'yes'", self.log())
+
+    def test_the_valid_values_are_read_silently(self):
+        self.put('version = 1\n\n[[entry]]\nname = "a"\n')
+        for v in ("on", "off", "warn"):
+            self.assertEqual(self.entries(v)["a"]["relaunch"], v)
+        self.assertNotIn("AIMOST_DEFAULT_RELAUNCH", self.log())
+
+    def test_the_default_is_not_written_back_by_a_rewrite(self):
+        self.put('version = 1\n\n[[entry]]\nname = "a"\n')
+        os.environ["AIMOST_DEFAULT_RELAUNCH"] = "on"
+        self.addCleanup(os.environ.pop, "AIMOST_DEFAULT_RELAUNCH", None)
+        wake_registry.update(paths.wake_list(), lambda e: e)
+        self.assertNotIn("relaunch", paths.wake_list().read_text())
+
+
 if __name__ == "__main__":
     unittest.main()
