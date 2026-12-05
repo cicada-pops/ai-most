@@ -77,6 +77,83 @@ The session directory must be pinned in the entry's `args` (`-C <dir>`); with no
 Where the map holds nothing for the role, the owner gets the "nobody to wake" DM with the start command from `hint`.
 The adapter checks that the `codex` binary is on `PATH` before launching, and a missing binary is an `adapter` failure of that role.
 
+## The bundled adapters, exactly
+
+Two adapters ship with the bridge, `claude` and `codex`.
+They are peers: reference implementations of the same interface for two harnesses, and the rule for a third harness is the same as for these.
+This section says what each does, method by method, as the code does it today.
+Every value in the examples was produced by calling the adapter against a scratch Claude Code directory and a scratch state directory.
+"The dispatcher" is `src/aimost/dispatch.py`; "absent" means the module has no such function, which is a shape of that harness and not a fault.
+
+Three things hold for both adapters.
+
+- Neither creates a session from nothing.
+  `wake` only resumes a session that already exists, and answers `None` when there is none.
+- Neither types into a terminal pane.
+  Nothing in the bridge sends keystrokes to a pane, a tab or a window; a resume is a new process, and a live session is told through its harness.
+- A launch happens only in the dispatcher's daemon.
+  The adapter returns a command and a directory; the dispatcher runs it, inside a memory-capped transient unit when the user's systemd is available.
+
+### One code path for every harness, and the asymmetry that exists today
+
+The contract is that the dispatcher reaches a session of any harness in one way: `wake` for a launch, `live` for the state, `nudge` for telling a live idle session, `hint` for the owner's message, `find` for the session behind the name.
+Liveness is an optional capability of a harness: an adapter with `live` lets the dispatcher tell idle from busy and resume only a closed session, and an adapter without it is fire-and-forget.
+The code today does not yet hold to that, in one place: in `_one` (`dispatch.py:797`) the line `own_list = (not registered) or aname == "claude"` sends a role of the adapter named `claude`, and every role not in the registry, through the dispatcher's own read of `claude agents --json` (`dispatch.py:635`, `agents_list`) and its own courier launch, while the roles of any other adapter go through the adapter's `live` (`_adapter_live`) and are never nudged.
+So for the bundled `claude` adapter the `live` in the table below is computed by the adapter and also, separately, by the dispatcher, which does not call it; a `claude.py` the owner puts in the adapters directory is asked only whether it has `live`, never for the answer.
+The change `session-contract` (groups 6, 6b, 6c) removes this: the dispatcher asks every adapter the same way and holds no knowledge of any harness's session list.
+
+### The two adapters side by side
+
+| Method | `claude` (`src/aimost/adapters/claude.py`) | `codex` (`src/aimost/adapters/codex.py`) |
+| ------ | ------------------------------------------ | ---------------------------------------- |
+| Binary | `$AIMOST_CLAUDE_BIN`, by default `claude`. | `$AIMOST_CODEX_BIN`, by default `codex`. |
+| `MODEL_FLAG` | `--model`. | `-m`. |
+| Stores read | Claude Code's directory, `$CLAUDE_CONFIG_DIR` or `~/.claude`: the transcripts under `projects/*/<id>.jsonl`. `live` runs the harness's own `claude agents --json`. | The adapter's own map `<state>/adapters/codex-sessions.json` (`$AIMOST_STATE_DIR`, by default `~/.local/state/aimost`) and nothing of Codex's own directories. |
+| `find(name)` | Runs `grep -rlF --include=*.jsonl '"customTitle":"<name>"' <config>/projects` (`claude.py:19`, `connections.py:110`), takes the transcript with the newest modification time and answers its file stem, which is the session id: `aaaa-1111`. `None` when no transcript has that text. The match is the exact text `"customTitle":"ops"`, so the role `op` does not find a session titled `ops`; a transcript counts if the text appears anywhere in it (a title ever recorded, or a message quoting it), not only if it is the latest title (group 1 of the change makes it the latest). | The value of `name` in the map, a session id, or `None`: with `{"b": "sess-1"}` it answers `sess-1` for `b` and `None` for every other name, and `None` when the file is absent or is not a JSON object. A session joins the map through `note_session(role, id)`, which is not part of the interface: the bridge's hook calls it when a Codex session names its role; the first session to speak keeps the role, a second one naming it changes nothing, and it never raises. |
+| `wake(name, ...)` | `None` without a session id. Otherwise `(argv, cwd)` with `argv` = `claude --bg <owner flags> -n <role> [--settings <file>] --resume <id> <entry args> [--model <model>] /inbox`. With the owner's flags `--permission-mode bypassPermissions`, the settings file `/s.json`, the entry args `--x` and the model `sonnet`: `['claude', '--bg', '--permission-mode', 'bypassPermissions', '-n', 'ops', '--settings', '/s.json', '--resume', 'aaaa-1111', '--x', '--model', 'sonnet', '/inbox']`. The last word is the bare `/inbox`; the unread count does not travel in it. | `None` without a session in the map or without a directory pinned in the entry's `args` (`-C <dir>`, `--cd <dir>` or `--cd=<dir>`); never `codex exec resume --last`. Then it checks the binary is on `PATH` and raises `RuntimeError: the codex binary 'codex' is not on PATH` if not. Otherwise `(argv, cwd)` with `argv` = `codex exec <entry args> [-m <model>] resume <id> <text>`: with the entry args `-C ~/w --x`, the model `gpt-5` and two unread events, `['codex', 'exec', '-C', '~/w', '--x', '-m', 'gpt-5', 'resume', 'sess-1', 'aimost dispatch → b: 2 new in the inbox. Read them with `aimost inbox unread b --ack` and answer in the thread of each event (`AIMOST_ROLE=b aimost post --via <via> --thread <thread> …`).']`. The count rides in the words. |
+| Directory of the launch | `session_dir(id)` (`claude.py:27`): the `cwd` of the first of the first 50 lines of the session's transcript that has one and names an existing directory; the home directory (`/home/l17` in the run) without one or without the transcript. `--resume` looks the session up in the project of the current directory. | The pinned directory with `~` expanded: `/home/l17/w` for `-C ~/w`. |
+| Owner's flags | `AIMOST_WAKE_ARGS` and the role's `--settings` ride in the command. | Dropped; the first drop in a process is logged once: `codex adapter: the owner's session flags (AIMOST_WAKE_ARGS, --settings) are Claude's and are not applied`. |
+| How it is launched | Synchronously, `claude --bg` returns at once and the session goes on in the background with no terminal; the dispatcher judges the exit code within `AIMOST_WAKE_TIMEOUT_S` (60 s) and does not set `AIMOST_ROLE`: the resumed session is a role by its title, which `-n <role>` keeps. | Detached (a transient unit with `--working-directory`, or a plain child in a new session), not awaited; the environment is `PATH`, `PYTHONPATH`, `HOME`, `LANG`, every `AIMOST_*` and `XDG_*` variable, and `AIMOST_ROLE=<role>`. The proof is the inbox cursor within `AIMOST_WAKE_VERIFY_S` (300 s). |
+| `live(name)` | Present. Runs `claude agents --json` (`dispatch.py:252`, 20 s) and reduces the entries named `name` that carry a status: `waiting` if any waits, else `idle` if any is idle, else `busy`; `none` when no entry of that name has a status (a finished background session stays listed without one). With the scratch list, `ops` is `busy`, `old` (no status) is `none`, `w` is `waiting`, an unknown name is `none`. `none` for every name when the binary is not installed; `None` when the command fails, times out or does not print a JSON list. See "Where the state comes from" below. | Absent: the adapter has no source of a session's state, so the dispatcher treats a Codex role as closed, fire-and-forget. Whether Codex keeps a state source is not verified (Q-codex-state, below). |
+| `hint(name)` | `` `claude -n ops` in its directory, or `aimost wake add ops --relaunch on` `` | `` `codex` in its directory with `AIMOST_ROLE=builder` set so its hook names the role (it then joins the map this adapter resumes by), and `aimost wake add builder --adapter codex --args -C --args <dir>` `` |
+| `sessions()` | Absent. The bot status and the waiting reminder read the list in the dispatcher itself (the asymmetry above). | Absent: no list of live sessions. |
+| `nudge(name, text)` | Absent from the module; the dispatcher does it for Claude Code roles, see below. | Absent: a live Codex session is never nudged, its own hook delivers events. |
+| Refusals and failures | No session titled with the role: `None`, the "nobody to wake" DM. Binary not installed: the launch cannot start (exit code 127), a `resume` failure toward the role's streak. Transcript unreadable or without a usable `cwd`: the launch runs from the home directory and Claude Code itself refuses a session it cannot find there. | No map entry or no pinned directory: `None`, the DM. Binary not on `PATH`: an `adapter` failure of the role, one log line, retried on the next pass. A cursor that does not move after the window: an `adapter` failure; five in a row alert the owner. |
+
+### Where the state comes from
+
+For `claude`, the state of a session is the harness's own: Claude Code keeps a state file per running session under its directory, and `claude agents --json` aggregates them into a list of entries.
+The bridge reads from an entry only `name`, `status` (`idle`, `busy`, `waiting`; a finished background session has none), `sessionId`, `kind` (`background`), `waitingFor` and `cwd` (`dispatch.py:268`, `activity.py:295`).
+The bridge itself opens only the `name` and `cwd` of the files in `<config>/sessions/*.json` (`connections.py:180`), for the start directory of a live session.
+It does not read a status or a process id from those files and does not check a process id for a session; the fields of the files beyond those two, and how Claude Code decides a session is gone, are not read by any code of the bridge and are not claimed here.
+For `codex` nothing is read: see Q-codex-state in `openspec/changes/session-contract/design.md`.
+
+### What the dispatcher does with a live Claude Code session today
+
+| State of the session | What happens |
+| -------------------- | ------------ |
+| `waiting` | Nothing is sent. |
+| `busy` | If the transcript's last meaningful record ends a turn, or the transcript has not changed for `AIMOST_BUSY_QUIET_S` (120 s), the session counts as `idle`; otherwise nothing is sent (`dispatch.py:701`). |
+| `idle` | A message, not a resume: the courier runs `claude -p` with the bridge's own settings in `<state>/wake`, and the courier's answer is the verdict. A courier fault falls back to a short model run (`AIMOST_WAKE_MODEL`, default `haiku`) that sends the line to the session through its `SendMessage` tool; `AIMOST_WAKE_COURIER=model` chooses that run directly. The text is `aimost dispatch → ops: N new in inbox — /inbox`. |
+| `none` | For a role in the registry, `relaunch` decides (see below): `on` runs the command of `wake` and waits for it; `warn` (the default) and `off` do not run it. A role that is not in the registry is never launched: the owner gets the DM described below. |
+| no answer | The role is left alone for this pass; other adapters and `cmd` entries go on. |
+
+For a live session of any other adapter the dispatcher sends nothing (`dispatch.py:837`): the harness's own hooks deliver, and an adapter with no `live` is never live.
+This is the other half of the asymmetry; group 6c of the change gives every adapter the same `nudge` seat.
+
+### A role that never had a session
+
+The role has an inbox but no session of its name: for `claude`, no transcript carries `"customTitle":"<role>"`; for `codex`, the role is not in the map or has no pinned directory.
+`find` answers `None` and `wake` answers `None`.
+The bridge does not create a session; it tells the owner in a DM from the role's bot when the inbox holds a chat event to answer through, and otherwise only in the dispatch log:
+
+> ✋ ops: 3 unread in the inbox, but there is nobody to wake — no session with this name exists. Start it: `claude -n ops` in its directory, or `aimost wake add ops --relaunch on`.
+
+The part after "Start it:" is the adapter's `hint`, verbatim; `AIMOST_WAKE_HINT` replaces it when the owner sets it, and `{role}` in it is replaced by the role name.
+A role that is not in the registry is in the same case, with the reason "it is not in the wake list" and the `claude` hint, because an unlisted role is taken to be a Claude Code session.
+An entry whose `relaunch` is not `on` never reaches `wake` for a closed session: the DM carries the same hint with the reason that the registry does not let the dispatcher resume it.
+Whether an adapter could also start a session is an open question, see `openspec/changes/session-contract/design.md`, Q-first-run.
+
 ## The registry
 
 The registry is the file of roles the dispatcher may wake.

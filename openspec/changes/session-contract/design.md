@@ -186,4 +186,59 @@ Each default below was taken on 05.12 and awaits the owner's answer.
 - Q13. Is "frozen" (D9) what the owner means by the bundled adapter staying as the fallback?
   Default taken 05.12: yes, bug fixes and Claude Code's format changes only, no new features; features go to the plugin's adapter.
 
+## Questions of the owner, answered in full
+
+### Q-first-run. A role that never had a session
+
+Today nothing starts a session from nothing.
+`wake` of each bundled adapter answers `None` when no session carries the role's name (`claude`: no transcript with `"customTitle":"<role>"`; `codex`: no entry in the map or no pinned directory), and the dispatcher turns that into the "nobody to wake" DM with the adapter's `hint` verbatim (for `claude`: `` `claude -n ops` in its directory, or `aimost wake add ops --relaunch on` ``).
+`docs/adapters.md`, "The bundled adapters, exactly", has the case by case.
+
+Options:
+
+- Stay hint-only.
+  The owner starts the session by hand once, with the name; from then on `find` resolves it and the bridge can resume it.
+  Nothing the bridge does depends on a directory, a model or a permission mode it would have to guess.
+- An optional adapter function `start(name, directory)` that creates a fresh session and answers its id or `None`.
+  It is fit for an adapter that owns a surface, for example a terminal-pane adapter that opens a tab in the owner's multiplexer and starts the harness there.
+  The dispatcher would call it only for a role whose registry entry says `start = "on"` and only when `wake` answered `None`, and a `start` that raises would be an `adapter` failure of that role.
+  It would never be in the bundled `claude` adapter: a directory and a permission mode for a session that never existed are the owner's policy, not the bridge's.
+
+Default taken 05.12: hint-only; no `start` in the interface of this change.
+Open question for the owner: is a registry-opted `start` wanted at all, and if so is it a later change of its own?
+
+### Q-busy-needs-adapter. Why `live` is an adapter function
+
+The state of a session, idle or busy or waiting, is knowledge of its harness: where the harness keeps its sessions, what it calls a state, when a busy session has in fact finished its turn.
+Without `live` the bridge cannot tell an idle session from a busy one.
+It would then either interrupt a working session with a message in the middle of its turn, or never wake a session that is waiting for it.
+That is why an adapter without `live` is treated as closed and fire-and-forget, with the cursor as the only proof (a shape of its harness, not a fault), and why `relaunch` is asked only of adapters that have `live`.
+
+`claude` and `codex` are two examples of a harness, and a third plugs in the same way: one code path in the dispatcher, whatever answers behind the adapter.
+Today that is not so.
+In `_one` the line `own_list = (not registered) or aname == "claude"` makes the dispatcher read `claude agents --json` itself for Claude Code, a role not in the registry included, and run its own courier; the bundled `claude.live` is a copy of that code that the dispatcher does not call, and a `claude.py` of the owner in the adapters directory is asked only whether it has `live`, never for the answer.
+Every other adapter is asked `live` and is never nudged.
+This change removes the special case: the reading, the busy-after-turn rule and the one-query-per-pass snapshot move into the bundled `claude` adapter (D3), the nudge gets one seat for every harness (6c), and the dispatcher holds no knowledge of any harness's session list.
+
+For `claude` the state rests on the harness's own state files, which `claude agents --json` aggregates; the bridge reads only `name` and `cwd` of those files (`connections.py:180`) and the entries' `name`, `status`, `sessionId`, `kind`, `waitingFor`, `cwd`.
+Which other fields the files hold, and whether a process id is checked for a session, no code of the bridge reads, and this document claims nothing about them.
+
+### Q-codex-state. How to learn a Codex session's state without extra software
+
+The bundled `codex` adapter has no `live`: a Codex role is always treated as closed, fire-and-forget.
+Whether Codex keeps a source of a session's state is not verified.
+The files under `~/.codex` that were seen by name (a history file, a `sessions` directory, database files) are not referenced by any code or document of the bridge, and nothing is claimed about their content.
+
+Plan to investigate, each step read-only and on a scratch Codex home, not the owner's:
+
+- List what a running `codex` session and a finished one leave in its home directory, by comparing the directory before, during and after a session; read the names and the sizes first, and a file's content only where it is plainly the harness's own state.
+- Look for a per-session record that changes with the turn (a file whose modification time moves while a turn runs and stops when it ends), as a candidate for idle against busy.
+- Look for a process-level source: the process of a running session found by its command line, and whether it can be matched to a session id, so that "process alive" gives `none` against `idle or busy`.
+- Look for a socket or a lock a running session holds, and whether its presence says a session is open.
+- Check whether Codex has a command that lists sessions or states, as `claude agents --json` is for Claude Code.
+
+What decides: a source that answers idle against busy without software of the owner's beyond the harness gives `live` to the `codex` adapter; a source that answers only alive against not gives `none` and `idle` with `busy` unknown, which is not enough to nudge and is left as a note.
+Default taken 05.12: no `live` for `codex`, no claim, until the investigation is done; the owner's answer decides whether to run it.
+
+
 Not determined by reading: whether the two guards do collide in a live session (not run); whether the plugin's user units see `aimost` on their `PATH` on the owner's machine (not checked); whether a hung `claude agents` is common enough for the plugin's `[]` on failure to matter.

@@ -215,3 +215,19 @@ Test: `tests/test_adapters.py` (Seam.test_only_one_module_reads_the_claude_store
 - **WHEN** `CLAUDE_CONFIG_DIR` points to another directory
 - **THEN** the hooks' role lookup, the dispatcher's directory lookup and the last-action reader all read it
 Test: `tests/test_hooks.py` (RoleName), `tests/test_activity.py`
+
+### Requirement: The bundled adapters are documented and their behaviour is the reference
+`docs/adapters.md` SHALL hold one section, "The bundled adapters, exactly", that describes each adapter shipped with the bridge method by method: the command line it builds, the directory it runs in, the stores it reads, what it answers in each case, what it never does, and how it refuses or fails.
+That section is the single description of the bundled adapters; no other document restates it.
+The bundled adapters are peers, shown in one table of methods by harness with the same rows for each; a cell either says what the method does or says "Absent" with what the dispatcher does without it, and the cells that do not say "Absent" SHALL name exactly the functions the adapter module defines among `wake`, `live`, `find`, `hint`, `sessions`, `nudge`.
+The section SHALL state that the dispatcher has one code path for every harness and name any place where the code still departs from it.
+
+#### Scenario: the documented methods equal the code
+- **WHEN** the methods named in the tables of the section are compared with the interface functions each bundled module defines
+- **THEN** they are equal, and an added or removed function with the documentation unchanged is a red test
+Test: `tests/test_adapters.py` (BundledDocs.test_the_documented_methods_equal_the_code)
+
+#### Scenario: a bundled adapter without a document section
+- **WHEN** a module is added to the bundled adapters
+- **THEN** the table has a column for it, and its absence is a red test
+Test: `tests/test_adapters.py` (BundledDocs.test_every_bundled_adapter_has_a_column)
