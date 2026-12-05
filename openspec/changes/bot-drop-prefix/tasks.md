@@ -7,11 +7,11 @@
 - Verify: `AIMOST_IT=0 python3 -m unittest tests.test_botadmin.DropNames tests.test_admin.BotRename -v`
 
 ## 2. The server half and the local half
-- [ ] Extract the patch and read-back of `rename` into one function used by `rename` and `drop_prefix`; the existing rename tests stay green unchanged.
-- [ ] `botadmin.drop_prefix(conn, api, role, prefix, apply, local)`: the server checks of `rename` (`_server_checks`), no session refusal, the record `<state>/rename/<role>.json` with `"kind": "drop-prefix"`, the patch, the units stopped once (`_with_units`), the connection file's `BOT_SERVICE` login rewritten (`_env_rewrite` with the role as both names), the units started, the record removed.
-- [ ] `rename` of a role with an unfinished drop record is refused with exit 9.
-- [ ] Executor: execute and read back as `bot-rename`; the card names the lost prefix, the dead old mentions, the directory's "shared" row and, for the last bot under a claimed prefix, the released claim; the rollback post names the bridge restart instead of `aimost bot rename <new> <old>`; `request.bot_request` takes `drop_prefix`.
-- [ ] `aimost bot rm`: refuse, exit 2, when the login by the rule is not in the chat and the role's own token answers another login.
+- [x] Extract the patch and read-back of `rename` into one function used by `rename` and `drop_prefix`; the existing rename tests stay green unchanged.
+- [x] `botadmin.drop_prefix(conn, api, role, prefix, apply, local)`: the server checks of `rename` (`_server_checks`), no session refusal, the record `<state>/rename/<role>.json` with `"kind": "drop-prefix"`, the patch, the units stopped once (`_with_units`), the connection file's `BOT_SERVICE` login rewritten (`_env_rewrite` with the role as both names), the units started, the record removed.
+- [x] `rename` of a role with an unfinished drop record is refused with exit 9.
+- [x] Executor: execute and read back as `bot-rename`; the card names the lost prefix, the dead old mentions, the directory's "shared" row and, for the last bot under a claimed prefix, the released claim; the rollback post names the bridge restart instead of `aimost bot rename <new> <old>`; `request.bot_request` takes `drop_prefix`.
+- [x] `aimost bot rm`: refuse, exit 2, when the login by the rule is not in the chat and the role's own token answers another login.
 - Verify: `AIMOST_IT=0 python3 -m unittest tests.test_botadmin tests.test_admin -v`, then `python3 -m unittest tests.test_admin_it.BotRename -v` on the disposable Mattermost.
 
 ## 3. The command and the docs

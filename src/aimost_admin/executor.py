@@ -996,19 +996,42 @@ class Admin:
             raise Refused(f"the name @{new} is taken")
         shown = b.get("display_name")
         move_display = shown == old
-        lines = [f"Rename the bot @{old} to @{new}, owner @{owner_login}",
-                 (f"Display name: {code(old, 64)} → {code(new, 64)} (it was the old login)" if move_display
-                  else f"Display name {code(shown, 64)} is kept; the description is not touched"),
-                 "Stay: id, tokens, posts, threads, channels, owner — the same account under a new login",
-                 f"Old posts keep the text `@{old}`; a new `@{old}` mention reaches nobody, a `@{new}` mention reaches the bot",
-                 f"Not done here: the owner's local state — `aimost bot rename {old} {new}` on their machine."]
+        disp = (f"Display name: {code(old, 64)} → {code(new, 64)} (it was the old login)" if move_display
+                else f"Display name {code(shown, 64)} is kept; the description is not touched")
+        if drop:
+            lines = [f"Drop the prefix of the bot @{old}: it becomes @{new}, owner @{owner_login}", disp,
+                     "Stay: id, tokens, posts, threads, channels, owner — the same account under a bare login",
+                     f"Old posts keep the text `@{old}`; a mention of `@{old}` reaches nobody afterwards, a `@{new}` mention "
+                     "reaches the bot once the owner's bridge has restarted",
+                     "The directory shows the bot as \"shared\" until it is built another way; the owner stays the owner",
+                     ] + self._drop_claim_lines(pre, owner_login, own, u["id"]) + [
+                     f"Not done here: the owner's local state — `aimost bot rename {new} --drop-prefix"
+                     + (f" --prefix {pre}" if pre != owner_login else "") + " --local --apply` on their machine."]
+        else:
+            lines = [f"Rename the bot @{old} to @{new}, owner @{owner_login}", disp,
+                     "Stay: id, tokens, posts, threads, channels, owner — the same account under a new login",
+                     f"Old posts keep the text `@{old}`; a new `@{old}` mention reaches nobody, a `@{new}` mention reaches the bot",
+                     f"Not done here: the owner's local state — `aimost bot rename {old} {new}` on their machine."]
         owners = [x for x in self.env.get("EDGE_CHANNEL_OWNERS", "").replace(" ", "").split(",") if x.endswith(":" + old)]
         if owners:
             lines.append("Residue for the edge's admin — EDGE_CHANNEL_OWNERS names the old login: " + ", ".join(owners))
         if self.env.get("EDGE_ADMIN_REQUESTER", "").strip() == u["id"]:
             lines.append("Residue for the edge's admin — EDGE_ADMIN_REQUESTER is this bot's id, so it needs no change")
         return {"lines": lines, "resolved": [u["id"], own, old, new, move_display],
-                "data": {"bot": u["id"], "owner": own, "old": old, "new": new, "display": shown, "move_display": move_display}}
+                "data": {"bot": u["id"], "owner": own, "old": old, "new": new, "display": shown, "move_display": move_display,
+                         **({"drop": True} if drop else {})}}
+
+    def _drop_claim_lines(self, pre: str, owner_login: str, owner_id: str, bot_id: str) -> List[str]:
+        """What a drop does to the prefix: the count of the owner's live bots that keep it and, for a claimed prefix, its
+        release when none does (the hold follows the live bots, ``prefix_holder``)."""
+        keep = [b for b in self._live_bots() if b.get("owner_id") == owner_id and b.get("user_id") != bot_id
+                and (b.get("username") or "").startswith(pre + "-")]
+        n = len(keep)
+        lines = [f"Live bots of the owner that keep the prefix `{pre}-`: {n}"]
+        if pre != owner_login and self.prefix_holder(pre) == owner_login and not n:
+            lines.append(f"This is the owner's last live bot under the claimed prefix `{pre}`: the claim is released at once "
+                         "and another person's `/bot prefix` of it proceeds")
+        return lines
 
     def _all_bots(self) -> List[dict]:
         """Every bot, enabled or disabled, page by page — the batch of a prefix rename (the one action whose path list
@@ -1192,7 +1215,9 @@ class Admin:
                               + (f", display name back to {code(old, 64)}" if d.get("move_display") else ""),
                               "Mentions written under the new name stay as text; a directory post published meanwhile is not "
                               "restored.",
-                              f"The owner's local state is moved back by `aimost bot rename {new} {old}`."],
+                              ("The bridge must be restarted to learn the login back, and `BOT_SERVICE`, if it names the "
+                               f"login, is changed by hand to `{old}`." if d.get("drop") else
+                               f"The owner's local state is moved back by `aimost bot rename {new} {old}`.")],
                     "resolved": [bid, old, new], "data": d, "of": action}
         if action == "bot-prefix-rename":
             d = bk["data"]

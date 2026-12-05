@@ -389,12 +389,16 @@ class BotRename(World):
         self.refused(self.rename(old="helper", new="ann-helper")[1], "admin token")
         self.assertEqual(c.users[gone]["username"], "ann-gone")
 
+    def relogin(self, name):
+        """The bot of this test already carries another login (the user and the bot record agree, as on the server)."""
+        self.c.users[self.bot_user]["username"] = self.c.bots[self.bot_user]["username"] = name
+
     def drop(self, old="ann-ai-most", new="ai-most", **kw):
         return self.ask("bot-rename", {"username": old, "new_username": new, "drop_prefix": True}, **kw)
 
     def test_drop_prefix(self):
         """Status/admin spec: the prefix comes off, nothing else; the same account answers the bare login."""
-        self.c.users[self.bot_user]["username"] = "ann-ai-most"
+        self.relogin("ann-ai-most")
         self.c.bots[self.bot_user]["display_name"] = "ann-ai-most"
         self.assertIn("dry run ready", self.drop()[1])
         self.assertEqual(self.patches(), [], "a dry run writes nothing")
@@ -409,7 +413,7 @@ class BotRename(World):
     def test_drop_prefix_refusals(self):
         """A drop takes the prefix off and nothing else; an edge without the field refuses the same target."""
         c = self.c
-        c.users[self.bot_user]["username"] = "ann-ai-most"
+        self.relogin("ann-ai-most")
         c.user("helper", bot=True, owner=self.ann)
         self.refused(self.drop(new="ann-ai-delegate")[1], "exactly")
         self.refused(self.drop(new="ai-most-2")[1], "exactly")
@@ -432,12 +436,59 @@ class BotRename(World):
     def test_a_refusal_has_its_exit_code(self):
         """Drift guard: the drop's refusals through the CLI's reading of them (``request.refusal``)."""
         said = lambda text: f"admin: request {'p' * 26} in ~log; edge: {text}"
-        self.c.users[self.bot_user]["username"] = "ann-ai-most"
+        self.relogin("ann-ai-most")
         self.c.user("helper", bot=True, owner=self.ann)
         self.assertEqual(request.refusal(said(self.drop(old="helper", new="h")[1]))[0], 10, "no prefix to drop")
         self.assertEqual(request.refusal(said(self.rename(old="ann-ai-most", new="ai-most")[1]))[0], 7,
                          "an edge that does not know the field")
         self.assertEqual(request.refusal(said(self.drop(new="ann-x")[1]))[0], 2)
+
+    def test_the_drop_card_says_what_changes_for_others(self):
+        self.relogin("ann-ai-most")
+        self.c.user("ann-docs", bot=True, owner=self.ann)
+        self.drop()
+        msg = self.confirm_post()["message"]
+        self.assertIn("`ann-`", msg)
+        self.assertIn("reaches nobody", msg)
+        self.assertIn('"shared"', msg, "the directory")
+        self.assertIn("keep the prefix `ann-`: 2", msg, "the count of bots that keep the prefix (ann-docs and ann-admin)")
+        self.assertNotIn("released", msg)
+        self.assertIn("aimost bot rename ai-most --drop-prefix --local --apply", msg)
+        self.assertIn("Old posts keep the text `@ann-ai-most`", msg)
+
+    def test_drop_last_bot_frees_the_claim(self):
+        c = self.c
+        self.relogin("ep-review")
+        (self.tmp / "state").mkdir(exist_ok=True)
+        (self.tmp / "state" / "journal.jsonl").write_text(json.dumps(
+            {"at": 1, "action": "bot-prefix-claim", "origin": "ann", "token": "ep", "result": "done"}) + "\n")
+        self.assertEqual(self.adm.prefix_holder("ep"), "ann")
+        eve = c.user("eve")
+        self.make_edge(EDGE_ADMIN_ORIGINS="bot-create=ann|eve")
+        claim = lambda: self.ask("bot-prefix-claim", {"token": "ep", "claimant": "eve", "claimant_id": eve}, origin="eve")[1]
+        self.assertIn("held by @ann", claim(), "while the bot lives, the prefix is held")
+        self.drop(old="ep-review", new="review")
+        self.assertIn("claim", self.confirm_post()["message"])
+        self.assertIn("released", self.confirm_post()["message"])
+        self.assertIn("aimost bot rename review --drop-prefix --prefix ep --local --apply", self.confirm_post()["message"])
+        self.assertIn("✅ done 1 of 1", self.press()["update"]["message"])
+        self.assertIsNone(self.adm.prefix_holder("ep"), "no hold period")
+        self.assertIn("dry run ready", claim(), "another person's claim proceeds like a first claim")
+
+    def test_drop_prefix_rollback(self):
+        self.relogin("ann-ai-most")
+        self.c.bots[self.bot_user]["display_name"] = "ann-ai-most"
+        self.drop()
+        self.press()
+        out = self.adm.command({"user_id": self.req_bot, "token": TOK}, ["rollback", self.confirm_post()["id"]])
+        self.assertIn("dry run ready", out)
+        msg = self.confirm_post()["message"]
+        self.assertIn("restarted", msg)
+        self.assertIn("BOT_SERVICE", msg)
+        self.assertNotIn("aimost bot rename ai-most ann-ai-most", msg)
+        self.assertIn("✅ done 1 of 1", self.press()["update"]["message"])
+        self.assertEqual(self.c.users[self.bot_user]["username"], "ann-ai-most")
+        self.assertEqual(self.c.bots[self.bot_user]["display_name"], "ann-ai-most")
 
     def test_server_name_rules(self):
         """The probe of group 0: the server also refuses a leading, trailing or doubled dot; lower-case only."""

@@ -240,6 +240,9 @@ class Rm(IsolatedTest):
         self.env_file.write_text("URL=u\nTEAM=t\nOWNER=probe\nSESSIONS=x,deploy\n")
         self.tok = botadmin.token_path(self.conn, "deploy")
         botadmin.write_secret(self.tok, "secret-token")
+        p = mock.patch.object(botadmin, "_me", mock.Mock(side_effect=mm.HTTPError("u", 401, "no", {}, io.BytesIO(b"{}"))))
+        p.start()                      # the default token of these tests is a revoked one: it says nothing
+        self.addCleanup(p.stop)
 
     def chat(self, bot_owner_id="ownid", exists=True, is_bot=True, tokens=("tk1", "tk2")):
         state = {"revoked": [], "disabled": False}
@@ -305,6 +308,27 @@ class Rm(IsolatedTest):
         with self.assertRaises(botadmin.Refused) as e:
             botadmin.rm({"NAME": "probe", "TEAM": "t"}, self.chat(), "deploy", shared=True)
         self.assertEqual(e.exception.code, 2, "a shared bot without OWNER — whose is it?")
+
+    def test_refuses_a_stranded_bot(self):
+        """After a prefix drop the rule `<prefix>-<role>` finds nothing, but the role's token answers the bare login:
+        `rm` must not forget the role locally and leave a live bot behind (status spec, "rm finds a dropped bot")."""
+        with mock.patch.object(botadmin, "_me", lambda conn, token: "deploy"):
+            with self.assertRaises(botadmin.Refused) as e:
+                botadmin.rm(self.conn, self.chat(exists=False), "deploy")
+        self.assertEqual(e.exception.code, 2)
+        self.assertIn("@deploy", str(e.exception))
+        self.assertIn("--shared", str(e.exception))
+        self.assertTrue(self.tok.exists(), "the token file stays")
+        self.assertIn("deploy", self.env_file.read_text().splitlines()[3], "the SESSIONS entry stays")
+        with mock.patch.object(botadmin, "_me", lambda conn, token: "probe-deploy"):
+            self.assertIn("not in the chat", botadmin.rm(self.conn, self.chat(exists=False), "deploy"),
+                          "a token that answers the login by the rule is no stranded bot")
+
+    def test_a_refused_token_says_nothing(self):
+        for err in (mm.HTTPError("u", 401, "no", {}, io.BytesIO(b"{}")), OSError("down")):
+            self.setUp()
+            with mock.patch.object(botadmin, "_me", mock.Mock(side_effect=err)):
+                self.assertIn("not in the chat", botadmin.rm(self.conn, self.chat(exists=False), "deploy"))
 
     def test_forget_is_local_only_and_safe_twice(self):
         self.assertEqual(botadmin.forget(self.conn, "deploy"), (True, True))
@@ -585,6 +609,149 @@ class Rename(RenameBase):
         with mock.patch.object(request, "send", lambda *a, **k: self.fail("sent")), \
                 mock.patch.object(cli_bot.connections, "bot", lambda c, n: None):
             self.assertEqual(cli_bot.main(["rename", "ext-ai", "ai-delegate", "--apply", "--via", "probe"]), 8)
+
+
+class DropPrefix(RenameBase):
+    """``aimost bot rename <role> --drop-prefix`` on a fake chat (status spec: "The owner drops a role bot's prefix in
+    place"): the role keeps its name, so the bot is patched and the bridge restarted, and no file moves."""
+
+    def setUp(self):
+        super().setUp()
+        self.env_file.write_text("URL=u\nTEAM=t\nOWNER=ann\nSESSIONS=x,ext-ai,review\nBOT_SERVICE=ann-ext-ai,ann-review\n")
+        self.chat.users["ann-review"] = {"id": "b-2", "is_bot": True}
+        self.chat.bots["b-2"] = {"owner_id": "u-ann", "display_name": "ann-review", "description": "", "delete_at": 0}
+        botadmin.write_secret(botadmin.token_path(self.conn, "review"), "review-token")
+        self.units = []
+        for p in (mock.patch.object(botadmin, "_unit_active", lambda u: True),
+                  mock.patch.object(botadmin, "_unit_ctl", lambda a, u: self.units.append((a, u)))):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _me(self, conn, token):
+        if isinstance(self.me_ok, Exception):
+            raise self.me_ok
+        return next(k for k, v in self.chat.users.items() if v["id"] == "b-1")
+
+    def rename(self, role="ext-ai", **kw):
+        return botadmin.drop_prefix(self.conn, kw.pop("api", self.chat), role, kw.pop("prefix", ""), **kw)
+
+    def test_plan_writes_nothing(self):
+        before = self.tree()
+        out = self.rename()
+        self.assertEqual((self.tree(), self.chat.writes, self.units), (before, [], []))
+        self.assertIn("@ann-ext-ai → @ext-ai", out)
+        self.assertIn("role ext-ai unchanged", out)
+        self.assertIn("BOT_SERVICE: will change", out)
+        self.assertIn("aimost-link.service", out)
+        self.assertIn("reaches nobody", out)
+        self.assertIn('"shared"', out)
+        self.assertIn("residue:", out)
+        self.assertIn("rm ext-ai --shared", out)
+        self.assertIn("aimost agents publish", out)
+
+    def test_with_admin_token_and_a_live_session(self):
+        self.agents = [{"name": "ext-ai", "status": "busy"}]
+        tok = botadmin.token_path(self.conn, "ext-ai")
+        out = self.rename(apply=True)
+        self.assertEqual(self.chat.users["ext-ai"]["id"], "b-1", "the same id")
+        self.assertNotIn("ann-ext-ai", self.chat.users)
+        self.assertEqual(self.chat.writes, [("PUT", "/bots/b-1", {"username": "ext-ai", "display_name": "ext-ai"})])
+        self.assertEqual(tok.read_text(), "secret-token", "the token file stays where it is")
+        self.assertEqual(self.env_file.read_text(),
+                         "URL=u\nTEAM=t\nOWNER=ann\nSESSIONS=x,ext-ai,review\nBOT_SERVICE=ext-ai,ann-review\n")
+        self.assertEqual(self.units, [("stop", "aimost-link.service"), ("stop", "aimost-dispatch.service"),
+                                      ("start", "aimost-link.service"), ("start", "aimost-dispatch.service")])
+        self.assertIn("checked: the role's token answers @ext-ai", out)
+        self.assertFalse(botadmin._record_path("ext-ai").exists(), "the record is gone")
+
+    def test_local_waits_for_the_server(self):
+        before = self.tree()
+        with self.assertRaises(botadmin.Refused) as e:
+            self.rename(api=None, apply=True, local=True)          # the token still answers the prefixed login
+        self.assertEqual(e.exception.code, 3)
+        self.assertIn("still answers @ann-ext-ai", str(e.exception))
+        self.assertEqual((self.tree(), self.units), (before, []), "the local half never runs ahead of the server")
+        self.chat.users["ext-ai"] = self.chat.users.pop("ann-ext-ai")      # the press happened
+        out = self.rename(api=None, apply=True, local=True)
+        self.assertEqual(self.chat.writes, [], "--local touches nothing on the server")
+        self.assertIn("BOT_SERVICE=ext-ai,ann-review", self.env_file.read_text())
+        self.assertEqual(len(self.units), 4)
+        self.assertIn("BOT_SERVICE: changed", out)
+
+    def test_resume_and_twice(self):
+        """A run that patched the bot and stopped before the units came back is finished by the same command; the next
+        one is the "already bare" refusal."""
+        real = botadmin._unit_ctl
+        calls = []
+        def broken(a, u):
+            calls.append(a)
+            if a == "stop":
+                raise OSError("no bus")
+        with mock.patch.object(botadmin, "_unit_ctl", broken):
+            with self.assertRaises(botadmin.Refused) as e:
+                self.rename(apply=True)
+        self.assertEqual(e.exception.code, 3)
+        self.assertIn("ext-ai", self.chat.users, "the server half is done")
+        self.assertTrue(botadmin._record_path("ext-ai").exists(), "the record stays")
+        self.assertIn("BOT_SERVICE=ann-ext-ai", self.env_file.read_text(), "the local half did not run")
+        n = len(self.chat.writes)
+        out = self.rename(apply=True)
+        self.assertIn("@ext-ai already, same id", out)
+        self.assertEqual(len(self.chat.writes), n, "no second patch")
+        self.assertIn("BOT_SERVICE=ext-ai,ann-review", self.env_file.read_text())
+        self.assertFalse(botadmin._record_path("ext-ai").exists())
+        self.assertIn("already bare", self.refused(10))
+
+    def test_record_is_a_drop_record(self):
+        def broken(a, u):
+            raise OSError("no bus")
+        with mock.patch.object(botadmin, "_unit_ctl", broken), self.assertRaises(botadmin.Refused):
+            self.rename(apply=True)
+        rec = json.loads(botadmin._record_path("ext-ai").read_text())
+        self.assertEqual((rec["kind"], rec["old"], rec["new"], rec["id"]), ("drop-prefix", "ext-ai", "ext-ai", "b-1"))
+        with self.assertRaises(botadmin.Refused) as e:          # a rename of a role with an unfinished drop
+            botadmin.rename(self.conn, self.chat, "ext-ai", "ai-delegate", shared=True, apply=True)
+        self.assertEqual(e.exception.code, 9)
+        self.assertIn("drop", str(e.exception))
+
+    def test_refusals(self):
+        self.assertIn("rename ann-ext-ai", self.refused(2, role="ann-ext-ai"))
+        self.chat.users["ext-ai"] = {"id": "u-p", "is_bot": False}
+        self.assertIn("held by a person", self.refused(9))
+        del self.chat.users["ext-ai"]
+        self.chat.bots["b-1"]["owner_id"] = "u-eve"
+        self.refused(7)
+        self.chat.bots["b-1"]["owner_id"] = "u-ann"
+        self.chat.users["ann-ext-ai"]["is_bot"] = False
+        self.refused(4)
+        self.chat.users["ann-ext-ai"]["is_bot"] = True
+        self.chat.bots["b-1"]["delete_at"] = 7
+        self.assertIn("disabled", self.refused(10))
+        self.chat.bots["b-1"]["delete_at"] = 0
+        del self.chat.users["ann-ext-ai"]
+        self.assertIn("not in the chat", self.refused(10))
+        self.chat.users["ext-ai"] = {"id": "b-1", "is_bot": True}     # already bare, no record
+        self.assertIn("already bare", self.refused(10))
+
+    def test_neighbour_untouched(self):
+        keep = {p: p.read_bytes() for p in (botadmin.token_path(self.conn, "review"),
+                                            self.tmp / "state" / "inbox" / "review.jsonl")}
+        self.rename(apply=True)
+        self.assertEqual({p: p.read_bytes() for p in keep}, keep)
+        self.assertIn("ann-review", self.env_file.read_text())
+        self.assertEqual(self.chat.users["ann-review"]["id"], "b-2")
+
+    def test_a_patch_without_effect_is_not_done(self):
+        self.chat.__class__ = type("Dead", (FakeChat,), {"__call__": lambda s, m, p, b=None:
+                                   {} if m == "PUT" else FakeChat.__call__(s, m, p, b)})
+        before = self.tree()
+        with self.assertRaises(botadmin.Refused) as e:
+            self.rename(apply=True)
+        self.assertEqual((e.exception.code, self.tree(), self.units), (3, before, []))
+
+    def test_a_prefix_option_names_the_prefix(self):
+        self.chat.users["ep-ext-ai"] = self.chat.users.pop("ann-ext-ai")
+        self.assertIn("@ep-ext-ai → @ext-ai", self.rename(prefix="ep"))
 
 
 class ResumeNeedsProof(RenameBase):

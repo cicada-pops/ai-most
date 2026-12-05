@@ -236,6 +236,8 @@ def rm(conn: Connection, api: Api, role: str, shared: bool = False, prefix: str 
 
     u = _get(api, f"/users/username/{name}")
     if not u:
+        if not shared:
+            _refuse_stranded(conn, role, name)
         # the chat does not list this name — nothing to retire; the local state is still cleaned
         removed, unadmitted = forget(conn, role)
         out = (f"{role} → @{name}: the bot is not in the chat (retired or never was), " +
@@ -267,6 +269,25 @@ def rm(conn: Connection, api: Api, role: str, shared: bool = False, prefix: str 
            ("token file removed" if removed else "no token file") + ", " +
            ("left SESSIONS" if unadmitted else "not in SESSIONS"))
     return out + _local_copies_note(role, flags, removed, unadmitted)
+
+
+def _refuse_stranded(conn: Connection, role: str, name: str) -> None:
+    """The login by the prefix rule is not in the chat, but the role's own token answers another one — a bot whose prefix
+    was dropped: forgetting the role here would leave it live with no local trace. A token the chat refuses (or a chat that
+    cannot be asked) says nothing."""
+    p = token_path(conn, role)
+    tok = p.read_text().strip() if p.is_file() else ""
+    if not tok:
+        return
+    try:
+        login = _me(conn, tok)
+    except (HTTPError, OSError):
+        return
+    if login == name:
+        return
+    how = (f"it is found by `aimost bot rm {role} --shared`" if login == role else
+           f"its login is not built by the rule of `bot add`: retire it by hand")
+    raise Refused(2, f"@{name} is not in the chat, but the role's own token answers @{login} — {how}; nothing is changed")
 
 
 def _local_copies_note(role: str, flags: str, removed: bool, unadmitted: bool) -> str:
@@ -337,11 +358,27 @@ def _record(old: str, new: str) -> Optional[dict]:
     return r if isinstance(r, dict) and r.get("new") == new else None
 
 
-def _write_record(conn: Connection, old: str, new: str, bot_id: str) -> None:
-    """The rename record: written before the first write of a run, removed after the last (``_drop_record``)."""
+def _write_record(conn: Connection, old: str, new: str, bot_id: str, kind: str = "") -> None:
+    """The rename record: written before the first write of a run, removed after the last (``_drop_record``). A prefix
+    drop has the role on both sides and ``kind`` "drop-prefix"."""
     p = _record_path(old)
     paths.private_dir(p.parent)
-    _atomic_text(p, json.dumps({"old": old, "new": new, "connection": conn["NAME"], "id": bot_id, "at": int(time.time())}))
+    rec = {"old": old, "new": new, "connection": conn["NAME"], "id": bot_id, "at": int(time.time())}
+    if kind:
+        rec["kind"] = kind
+    _atomic_text(p, json.dumps(rec))
+
+
+DROP_KIND = "drop-prefix"
+
+
+def _unfinished_drop(role: str) -> bool:
+    """Is a prefix drop of the role recorded and not finished?"""
+    try:
+        r = json.loads(_record_path(role).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(r, dict) and r.get("kind") == DROP_KIND
 
 
 def _drop_record(old: str) -> None:
@@ -802,20 +839,24 @@ def _own_token_answers(conn: Connection, old: str, new: str, login: str) -> bool
         return False
 
 
-def _server_checks(conn: Connection, api: Api, old: str, new: str, ol: str, nl: str) -> dict:
+def _server_checks(conn: Connection, api: Api, old: str, new: str, ol: str, nl: str, drop: bool = False) -> dict:
     """The checks that read the server; Refused(4, 7, 10). Reads only. ``resume`` — the bot already answers the new
-    login (a rename finished on the server by an earlier run or by the press): the patch is skipped."""
+    login (a rename finished on the server by an earlier run or by the press): the patch is skipped. For a ``drop`` only
+    the record proves it: the role's token answers the bare login also when the bot always was bare."""
     owner_login = conn.get("OWNER", "")
     foreign = (f"neither {owner_login or 'the connection OWNER'} nor the holder of the admin token — "
                "not renaming someone else's bot")
     u = _get(api, f"/users/username/{ol}")
     if not u:
         n = _get(api, f"/users/username/{nl}")
-        if n and n.get("is_bot") and (_record(old, new) or _own_token_answers(conn, old, new, nl)):
+        if n and n.get("is_bot") and (_record(old, new) if drop else (_record(old, new) or _own_token_answers(conn, old, new, nl))):
             b = api("GET", f"/bots/{n['id']}?include_deleted=true") or {}
             if b.get("owner_id") not in _allowed_owners(conn, api):
                 raise Refused(7, f"@{nl}'s owner is {foreign}")
             return {"id": n["id"], "bot": b, "resume": True}
+        if drop and n and n.get("is_bot"):
+            raise Refused(10, f"@{nl} already answers the bare login and no unfinished drop of {old} is recorded — "
+                              "already bare, nothing to drop")
         raise Refused(10, f"@{ol} is not in the chat" + (f" and neither is a bot @{nl}" if _record(old, new) else "") +
                           " — no bot to rename")
     if not u.get("is_bot"):
@@ -902,6 +943,26 @@ def _render_items(items: List[Tuple[str, str]]) -> List[str]:
     return [f"  {label}: {state}" for label, state in items]
 
 
+def _patch_login(api: Api, bot_id: str, bot: dict, ol: str, nl: str) -> bool:
+    """Rename the bot in place and read again: True only when the id answers ``nl`` and ``ol`` is not found. The display
+    name follows only when it equals the old login; the description is never sent."""
+    body = {"username": nl}
+    if (bot.get("display_name") or "") == ol:
+        body["display_name"] = nl
+    try:
+        api("PUT", f"/bots/{bot_id}", body)
+    except HTTPError:
+        pass      # a 400 can have written (the server lower-cases): only the read-back decides
+    return (api("GET", f"/users/{bot_id}") or {}).get("username") == nl and not _get(api, f"/users/username/{ol}")
+
+
+def _refuse_unfinished_drop(*roles: str) -> None:
+    for r in roles:
+        if _unfinished_drop(r):
+            raise Refused(9, f"a prefix drop of {r} is unfinished — finish it first: `aimost bot rename {r} "
+                             "--drop-prefix --apply` (the same command)")
+
+
 def rename(conn: Connection, api: Optional[Api], old: str, new: str, shared: bool = False, prefix: str = "",
            apply: bool = False, local: bool = False) -> str:
     """Plan (no ``apply``: nothing written, nothing sent) or do a rename; returns the text to print. Raises Refused.
@@ -909,6 +970,7 @@ def rename(conn: Connection, api: Optional[Api], old: str, new: str, shared: boo
     the role's own token proves the server half. The order: checks; the rename record; the server half; the units
     stopped; the local half; the units started; the record removed (``_local_half``, status spec)."""
     ol, nl = rename_names(conn, old, new, shared, prefix)
+    _refuse_unfinished_drop(old, new)
     info: dict = {"id": "", "bot": {}, "resume": False}
     if api is not None and not local:
         info = _server_checks(conn, api, old, new, ol, nl)
@@ -979,18 +1041,126 @@ def rename(conn: Connection, api: Optional[Api], old: str, new: str, shared: boo
         made = _record(old, new) is None
         if made:
             _write_record(conn, old, new, info["id"])       # before the first write
-        body = {"username": nl}
-        if (info["bot"].get("display_name") or "") == ol:
-            body["display_name"] = nl
-        try:
-            api("PUT", f"/bots/{info['id']}", body)
-        except HTTPError:
-            pass      # a 400 can have written (the server lower-cases): only the read-back decides
-        if (api("GET", f"/users/{info['id']}") or {}).get("username") != nl or _get(api, f"/users/username/{ol}"):
+        if not _patch_login(api, info["id"], info["bot"], ol, nl):
             if made:
                 _drop_record(old)
             raise Refused(3, f"the chat did not rename @{ol} to @{nl} (read back: not done) — nothing local moved")
         head = f"{old} → {new}: @{ol} is now @{nl}, same id; local half"
+    return finish(head, True)
+
+
+# ── the prefix drop: ``aimost bot rename <role> --drop-prefix`` ─────────────────────────────────────────────────────────
+def _drop_env(conn: Connection, ol: str, nl: str) -> Optional[str]:
+    """The connection file's text with the bot's login ``ol`` → ``nl`` where ``BOT_SERVICE`` names it, or None when no
+    entry does (or there is no file). No role name is rewritten: the role does not change."""
+    try:
+        text = _conn_file(conn).read_text(encoding="utf-8")
+    except OSError:
+        return None
+    out, _ = _env_rewrite(text, "\0", "\0", ol, nl)
+    return out if out != text else None
+
+
+def drop_residue(conn: Connection, role: str, ol: str, nl: str, here: bool, prefix: str = "", description: str = "") -> List[str]:
+    """What the CLI does not change — each with its exact command."""
+    pf = f" --prefix {prefix}" if prefix else ""
+    out = [f"later `aimost bot rm {role} --shared` and `aimost bot rename {role} <new name> --shared`: the rule "
+           f"`<prefix>-<role>` no longer finds this bot",
+           "`aimost agents publish` — the directory shows the bot as \"shared\" (it reads the owner from the prefix)",
+           f"the edge's settings that name the old login `{ol}` (EDGE_CHANNEL_OWNERS, EDGE_ADMIN_REQUESTER) — for the edge's admin",
+           "the bot's description" + (f" names the prefix — rewrite it" if ol in description else
+                                      f" — if it names the prefix `{ol}`, rewrite it"),
+           "a bridge not run by the user units (started by hand) learns the new login only at its next start — restart it"]
+    if not here:
+        out.append(f"nothing of the role is on this machine: on the owner's machine run "
+                   f"`aimost bot rename {role} --drop-prefix{pf} --local --apply`")
+    return out
+
+
+def drop_prefix(conn: Connection, api: Optional[Api], role: str, prefix: str = "", apply: bool = False,
+                local: bool = False) -> str:
+    """Plan (no ``apply``: nothing written, nothing sent) or do a prefix drop: the role's bot ``<prefix>-<role>`` becomes
+    ``<role>``, the role's name and files stay. The order: checks; the record; the server half; the units stopped; the
+    connection file's login rewritten; the units started; the record removed. Raises Refused. ``api`` and ``local`` as
+    in ``rename``. No live-session refusal: nothing keyed by the role's name moves."""
+    ol, nl = drop_names(conn, role, prefix)
+    info: dict = {"id": "", "bot": {}, "resume": False}
+    if _record_path(role).exists() and not _unfinished_drop(role) and not local:
+        raise Refused(9, f"a rename of {role} is unfinished — finish it first (the same command)")
+    if api is not None and not local:
+        info = _server_checks(conn, api, role, role, ol, nl, drop=True)
+        if not info["resume"]:
+            taken = _taken_by(api, nl)
+            if taken:
+                raise Refused(9, f"@{nl} is already held by {taken} — it cannot be the bare login of this bot")
+    here = token_path(conn, role).is_file()
+    desc = (info["bot"] or {}).get("description") or ""
+    resid = drop_residue(conn, role, ol, nl, here, prefix, desc)
+    env_new = _drop_env(conn, ol, nl)
+    if not apply:
+        out = [f"plan: @{ol} → @{nl} (role {role} unchanged); nothing is written and nothing is sent",
+               ("server: the bot is patched in place — same id, tokens, posts, channels, owner"
+                if not local else "server: not touched (--local)")]
+        if not local and api is None:
+            out[-1] += " (not asked: no token to read with)"
+        out += ["local:", f"  connection file BOT_SERVICE: {'will change' if env_new is not None else 'not there'}",
+                "  restart: " + ", ".join(UNITS) + " (those that are active)",
+                "  no file moves: the token file, SESSIONS and the files keyed by the role keep their place",
+                "what a drop changes for others:",
+                f"  - a mention of @{ol} reaches nobody afterwards (old posts keep the text); until the bridge restarted "
+                f"it still routes @{ol} and not @{nl}",
+                "  - the directory (`aimost agents publish`) shows the bot as \"shared\"; the owner stays the owner",
+                f"  - when it is the owner's last live bot under a claimed prefix, the prefix is released at once"]
+        out += ["residue:"] + [f"  - {r}" for r in resid] + ["run it with --apply"]
+        return "\n".join(out)
+
+    def finish(head: str, check: bool) -> str:
+        def work():
+            new_text = _drop_env(conn, ol, nl)
+            if new_text is not None:
+                _atomic_text(_conn_file(conn), new_text)
+            return [("connection file BOT_SERVICE", "changed" if new_text is not None else "not there")]
+        items, warn = _with_units(work, [])
+        note = ""
+        tok = _own_token(conn, role, role) if check else None
+        _drop_record(role)
+        if tok:
+            try:
+                note = f"checked: the role's token answers @{_me(conn, tok)}"
+            except (HTTPError, OSError) as e:
+                note = f"the role's token does not answer: {e}"
+        return "\n".join([head] + _render_items(items) + ["bridge units restarted (those that were active)"] +
+                          ([note] if note else []) + [f"WARNING: {w}" for w in warn] + ["residue:"] +
+                          [f"  - {r}" for r in resid])
+
+    if local:
+        tok = _own_token(conn, role, role)
+        if tok is None:
+            return (f"{role}: no token file on this machine — nothing to restart here; on the owner's machine run "
+                    f"`aimost bot rename {role} --drop-prefix{' --prefix ' + prefix if prefix else ''} --local --apply`")
+        try:
+            me = _me(conn, tok)
+        except HTTPError as e:
+            raise Refused(3, f"the role's own token does not answer ({e.code}) — the server half is not proven; "
+                             "nothing local changes")
+        except OSError as e:
+            raise Refused(3, f"the chat cannot be asked ({type(e).__name__}) — nothing local changes")
+        if me != nl:
+            raise Refused(3, f"the role's own token still answers @{me}, not @{nl} — the server half is not done "
+                             "(wait for the press); nothing local changes")
+        return finish(f"{role}: the chat answers @{nl}; local half", False)
+
+    if info["resume"]:
+        head = f"{role}: @{nl} already, same id; local half"
+    else:
+        made = not _unfinished_drop(role)
+        if made:
+            _write_record(conn, role, role, info["id"], DROP_KIND)       # before the first write
+        if not _patch_login(api, info["id"], info["bot"], ol, nl):
+            if made:
+                _drop_record(role)
+            raise Refused(3, f"the chat did not rename @{ol} to @{nl} (read back: not done) — nothing local changed")
+        head = f"{role}: @{ol} is now @{nl}, same id; local half"
     return finish(head, True)
 
 
