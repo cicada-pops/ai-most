@@ -3,18 +3,15 @@ resumed session is the same session", "The wake log records reading, not launchi
 sessions launch", session mode).
 
 The delivery hook hands events to a session that is running a turn; the dispatcher covers the rest, every pass. The
-closed launch is a harness adapter's (``adapters``: the command that resumes the role's session); what stays here is
-the bridge's Claude Code support — the ``claude -p`` message nudge and the ``crossSessionInbound`` hint — and the
-policy around any launch. Liveness is asked of the role's adapter, for every harness alike (``live``: ``none`` | ``idle``
-| ``busy`` | ``waiting`` | None); the dispatcher reads no session list and no transcript for it:
+closed launch, the liveness and the nudge are a harness adapter's (``adapters``: the command that resumes the role's
+session, ``live``: ``none`` | ``idle`` | ``busy`` | ``waiting`` | None, ``nudge``); what stays here is the policy around
+them. The dispatcher reads no session list and no transcript, and runs no harness's program to deliver a message:
 
-    live and idle (the adapter's word) → an inter-session message "N new in inbox — /inbox", sent by
-        a ``claude -p`` whose model is the courier (``wakecourier``: a loopback server that plays the one scripted turn,
-        no tokens, no provider) — the standard path, independent of the terminal. A target that refuses is the wake's
-        failure; a fault of the courier itself (the harness changed its protocol) is a failure of kind ``courier`` and
-        the same pass goes on with the model messenger — a short ``claude -p`` on a cheap model, which carries
-        ``$AIMOST_WAKE_ARGS`` and the role's ``--settings`` so it runs where the role runs; ``AIMOST_WAKE_COURIER=model``
-        makes it the only path;
+    live and idle (the adapter's word) → the adapter's ``nudge`` with "N new in inbox — /inbox" — for every harness
+        alike; an adapter without ``nudge`` leaves its live session to its own hooks. ``target`` (the session is not
+        there) is the wake's failure of kind ``-p``; ``fault`` (the adapter's way is broken) is a failure of kind
+        ``courier`` and the same pass goes on with ``nudge(..., fallback=True)`` when the adapter's signature takes the
+        keyword; that the nudge was read is the inbox cursor's word, never the adapter's;
     live and busy → nothing (the hook delivers); an adapter that knows a busy session's turn has ended says ``idle``
         (the bundled ``claude`` one does, with AIMOST_BUSY_QUIET_S);
     live and waiting for a person (a permission prompt) → nothing: it needs a person, not a message;
@@ -48,6 +45,7 @@ State next to the inboxes: ``<role>.woke`` "<lines> <time> [mode]", ``<role>.ver
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -60,7 +58,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
-from . import activity, adapters, connections, inbox, paths, trace, turn_origin, wakecourier
+from . import activity, adapters, connections, inbox, paths, trace, turn_origin
 
 MODEL_RE = re.compile(r"^[a-z0-9][a-z0-9.-]*$")
 
@@ -421,12 +419,25 @@ def _sent(box: inbox.Inbox, kind: str, adapter: str, rc: Optional[int] = 0, resu
         pass
 
 
+def _unread_hint(mode: str) -> Optional[dict]:
+    """What the adapter that sent a nudge (mode ``message:<adapter>``) says an unread one may mean: its ``UNREAD_HINT``
+    (``key`` for the decision log, ``text`` for the log line); None when it has none or does not load."""
+    if not mode.startswith("message:"):
+        return None
+    try:
+        h = getattr(adapters.load(mode[len("message:"):]), "UNREAD_HINT", None)
+    except adapters.AdapterError:
+        return None
+    return h if isinstance(h, dict) and h.get("key") and h.get("text") else None
+
+
 def _verdict(box: inbox.Inbox, mode: str, seconds: int, read: bool) -> None:
     try:
-        kind = "launch" if mode.startswith("adapter:") else mode
+        kind = "launch" if mode.startswith("adapter:") else "message" if mode.startswith("message:") else mode
         d: Dict[str, object] = {"result": "read" if read else "not-read", "seconds": seconds, "kind": kind}
-        if not read and mode == "message":
-            d["hint"] = "crossSessionInbound"
+        h = None if read else _unread_hint(mode)
+        if h:
+            d["hint"] = str(h["key"])
         trace.record("wake-verdict", src="dispatch", role=box.name, data=d)
     except Exception:
         pass
@@ -454,7 +465,7 @@ def verify(box: inbox.Inbox, final: bool = False) -> None:
     t0, cur0, mode = int(v[0]), int(v[1]) if len(v) > 1 else 0, v[2] if len(v) > 2 else "?"
     age = int(time.time()) - t0
     fed = mode.startswith("adapter:")
-    shown = "adapter" if fed else mode
+    shown = "adapter" if fed else "message" if mode.startswith("message:") else mode
     if box.cursor() > cur0:
         log(f"wake {box.name} — read within {age} s ({shown})")
         _verdict(box, mode, age, True)
@@ -462,11 +473,9 @@ def verify(box: inbox.Inbox, final: bool = False) -> None:
         if fed:
             _feed_streak(box, mode[len("adapter:"):], True)
     elif final or age >= _env_f("AIMOST_WAKE_VERIFY_S", 300):
-        # a message wake can also die silently in the receiver: Claude Code holds an inbound inter-session
-        # message for review when the sender's permission mode class differs (crossSessionInbound) — name it
-        hint = (" — a held inbound message? the receiver gates cross-session messages unless its settings "
-                "accept them (crossSessionInbound) or match the sender's permission mode"
-                if mode == "message" else "")
+        # a message wake can also die silently in the receiver: the adapter that sent it may know why
+        h = _unread_hint(mode)
+        hint = f" — {h['text']}" if h else ""
         log(f"wake {box.name} — NOT read within {age} s ({shown}): the wake did not land{hint}")
         _verdict(box, mode, age, False)
         vf.unlink(missing_ok=True)
@@ -541,10 +550,11 @@ def wake_ok(name: str, kind: str) -> None:
         _save_streaks(st)
 
 
-def wake_failed(name: str, kind: str, box: inbox.Inbox, n: int, note: str = "") -> None:
+def wake_failed(name: str, kind: str, box: inbox.Inbox, n: int, note: str = "", adapter: str = "") -> None:
     """One failure is ordinary and stays in the log; a streak of the same kind is a defect — one DM per streak: from the
     role's bot, or, when it cannot speak (no connection named, the post failed), the relay DM of the registry alerts.
-    ``note`` is added to the alert text (a harness version change that likely caused it)."""
+    ``note`` is added to the alert text (the adapter's word on why its nudge broke), ``adapter`` names the adapter whose
+    nudge it is."""
     key = f"{name}{kind}"
     st = _streaks()
     rec = st.setdefault(key, {"streak": 0, "alerted": 0})
@@ -554,7 +564,7 @@ def wake_failed(name: str, kind: str, box: inbox.Inbox, n: int, note: str = "") 
             "AIMOST_WAKE_ALERT_COOLDOWN_S", 3600):
         if kind == "courier":
             # whether the model messenger really delivers is known only when the pass is over: the alert waits for it
-            _pending_courier[name] = (box, key, rec["streak"], note)
+            _pending_courier[name] = (box, key, rec["streak"], note, adapter)
         elif name in _alerted_in_pass:   # not stamped: nothing was sent
             log(f"ALERT wake {name}: {rec['streak']} failures in a row ({kind}) — events are not delivered")
             log(f"wake {name}: no second alert in this pass (the first one covers it)")
@@ -563,7 +573,7 @@ def wake_failed(name: str, kind: str, box: inbox.Inbox, n: int, note: str = "") 
             _alerted_in_pass.add(name)
             _pending_courier.pop(name, None)   # "events are not delivered" says more than "the courier is at fault"
             log(f"ALERT wake {name}: {rec['streak']} failures in a row ({kind}) — events are not delivered")
-            _alert_owner(name, box, _alert_text(name, kind, rec["streak"], note))
+            _alert_owner(name, box, _alert_text(name, kind, rec["streak"], note, adapter))
     _save_streaks(st)
 
 
@@ -571,23 +581,22 @@ def _flush_courier_alerts() -> None:
     """The end of a pass: a courier alert whose role had no worse alert in the pass goes out and is stamped."""
     pending = dict(_pending_courier)
     _pending_courier.clear()
-    for name, (box, key, streak, note) in pending.items():
+    for name, (box, key, streak, note, adapter) in pending.items():
         if name in _alerted_in_pass:
             continue
         st = _streaks()
         rec = st.setdefault(key, {"streak": streak, "alerted": 0})
         rec["alerted"] = time.time()
         _save_streaks(st)
-        log(f"ALERT wake {name}: {streak} failures in a row (courier) — the courier is at fault"
-            + (f", {note}" if note else "") + "; the model messenger wakes it meanwhile")
-        _alert_owner(name, box, _alert_text(name, "courier", streak, note))
+        log(f"ALERT wake {name}: {streak} failures in a row (courier) — the way of the nudge is at fault"
+            + (f", {note}" if note else ""))
+        _alert_owner(name, box, _alert_text(name, "courier", streak, note, adapter))
 
 
-def _alert_text(name: str, kind: str, streak: int, note: str) -> str:
+def _alert_text(name: str, kind: str, streak: int, note: str, adapter: str = "") -> str:
     if kind == "courier":
-        text = (f"🔁 {name}: the wake courier ({kind}) has failed {streak} in a row — the harness has probably changed what "
-                "it sends or expects; the model messenger delivers the wakes meanwhile and costs tokens. "
-                "`AIMOST_WAKE_COURIER=model` makes it the only path until the courier is fixed; details in dispatch.log.")
+        text = (f"🔁 {name}: the way of the {adapter or 'adapter'} nudge ({kind}) has failed {streak} in a row; "
+                "details in dispatch.log.")
     else:
         text = (f"🔁 {name}: the dispatcher's wake ({kind}) has failed {streak} in a row — unread events "
                 "are not delivered. Check the harness, the wake registry and the wake environment; details in dispatch.log.")
@@ -692,10 +701,6 @@ def _default_adapter() -> str:
     return "claude"
 
 
-# Until group 6c gives the nudge to the adapter: the adapters whose live idle session the bridge itself nudges.
-_BRIDGE_NUDGES = ("claude",)
-
-
 def _role_bug(box: inbox.Inbox, n: int, e: Exception) -> None:
     """A bug while handling one role: one log line, a streak failure, and the wake floor stamped — so it is not repeated
     every 5-second pass (nor a DM sent before the failure repeated)."""
@@ -730,14 +735,14 @@ def _peer_lines(box: inbox.Inbox) -> List[int]:
 def _cli_peer_wake(box: inbox.Inbox, peers: List[int], ask, source: str = "") -> None:
     """A `cli` session with unread local peer events: woken only when it is live and idle — never launched, resumed or
     reported as an orphan (a hand-started session that is closed is normal). ``ask(prev, now)`` is the role's adapter's
-    ``live`` (``silent`` when it did not answer; the skip is already recorded)."""
+    ``live`` with the adapter and its name (``silent`` when it did not answer; the skip is already recorded)."""
     name = box.name
     w = _read(box.dir / f"{name}.woke")
     prev, last = (int(w[0]) if w else 0), (int(w[1]) if len(w) > 1 else 0)
     now = int(time.time())
     if now - last < _env_f("AIMOST_WAKE_MIN_S", 120) or max(peers) <= prev:
         return
-    st = ask(prev, now)
+    st, mod, aname = ask(prev, now)
     if st == "silent":
         return
     if st == "none":
@@ -751,7 +756,7 @@ def _cli_peer_wake(box: inbox.Inbox, peers: List[int], ask, source: str = "") ->
     if st == "busy":
         _skip(box, "busy")
         return
-    _wake_idle(box, len(peers), name, prev, len(box._lines()), now, box.dir / f"{name}.woke")
+    _nudge_idle(box, len(peers), mod, aname, prev, len(box._lines()), now, box.dir / f"{name}.woke")
 
 
 def _one(box: inbox.Inbox, n: int, rows: Optional[list], entry: dict) -> None:
@@ -830,13 +835,13 @@ def _one(box: inbox.Inbox, n: int, rows: Optional[list], entry: dict) -> None:
             _sent(box, "cmd", "cmd", rc)
             _write(woke, prev, now)
         return
-    if st != "none" and aname not in _BRIDGE_NUDGES:
-        return   # a live session of a harness the bridge has no nudge for: its own hooks deliver
+    if st != "none" and not callable(getattr(mod, "nudge", None)):
+        return   # a live session of a harness with no nudge: its own hooks deliver
     if st == "busy":
         _skip(box, "busy")
         return
     if st == "idle":
-        _wake_idle(box, n, name, prev, total, now, woke)
+        _nudge_idle(box, n, mod, aname, prev, total, now, woke)
         return
     # nobody alive: launch through the entry's adapter as `relaunch` allows, or tell the owner
     if not registered:
@@ -907,152 +912,101 @@ def _role_settings(name: str) -> str:
         return ""
 
 
-def _wake_idle(box: inbox.Inbox, n: int, name: str, prev: int, total: int, now: int, woke: Path) -> None:
-    """The message to a live idle session: by the courier, and by the model messenger only when the owner chose it
-    (``AIMOST_WAKE_COURIER=model``) or the courier itself is at fault (the harness changed what it sends or expects)."""
-    if os.environ.get("AIMOST_WAKE_COURIER") != "model":
-        res = _courier_wake(box, n, name)
-        if res == "ok":
-            wake_ok(name, "-p")
-            wake_ok(name, "courier")
-            _sent(box, "message", "claude", 0)
-            log(f"wake {name} ({n}) — message")
-            _write(woke, total, now)
-            armed(box, "message")
-            return
-        if res != "fault":   # the target refused: a model would meet the same refusal and spend tokens
-            log(f"wake {name} ({n}) — claude -p failed ({res}), retry on the next pass")
-            wake_failed(name, "-p", box, n)
-            _sent(box, "message", "claude", result="failed")
+def nudge_text(name: str, n: int) -> str:
+    """The line a nudge carries to a live idle session (the turn-origin prefix marks it as the bridge's wake)."""
+    return f"{turn_origin.WAKE_PREFIX} {name}: {n} new in inbox — /inbox"
+
+
+def _accepts_fallback(fn) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "fallback" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _ask_nudge(box: inbox.Inbox, n: int, mod, aname: str, text: str, fallback: bool, prev: int, now: int
+               ) -> Optional[Tuple[str, str]]:
+    """The adapter's ``nudge``, bounded and never fatal: ``(verdict, note)`` with the verdict ``ok``, ``target`` or
+    ``fault``; None when it raised, hung or answered nothing known — logged in one line and counted as an ``adapter``
+    failure of this role, the wake floor stamped so the repeat is spaced."""
+    name = box.name
+    kw = {"fallback": True} if fallback else {}
+    try:
+        got = adapters.bounded(mod.nudge, max(wake_timeout(), 120) + 10, "nudge()", name, text, **kw)
+        v, note = (got, "") if isinstance(got, str) else (got[0], str(got[1])) if isinstance(got, (tuple, list)) \
+            and len(got) == 2 else (None, "")
+        if v not in ("ok", "target", "fault"):
+            raise adapters.AdapterError(f"nudge() answered {got!r}, not ok, target or fault")
+        return v, " ".join(note.split())[:300]
+    except (Exception, SystemExit) as e:
+        why = str(e) if isinstance(e, adapters.AdapterError) else \
+            f"nudge() raised {type(e).__name__}: {' '.join(str(e).split())[:200]}"
+        log(f"wake {name} — adapter {aname!r} {why}, the role is not nudged")
+        _skip(box, "adapter-error")
+        wake_failed(name, adapters.KIND, box, n)
+        _write(box.dir / f"{name}.woke", prev, now)
+        return None
+
+
+def _nudge_idle(box: inbox.Inbox, n: int, mod, aname: str, prev: int, total: int, now: int, woke: Path) -> None:
+    """The message to a live idle session, by the adapter's ``nudge``. The dispatcher keeps the policy: a ``target`` ends
+    the attempt as a failure of kind ``-p``; a ``fault`` is a failure of kind ``courier`` and is followed, when the
+    adapter's ``nudge`` accepts the keyword, by ``nudge(..., fallback=True)``, whose failure is a ``-p`` one. That the
+    nudge was read is the inbox cursor's word (``armed``), never the adapter's."""
+    name = box.name
+    text = nudge_text(name, n)
+    got = _ask_nudge(box, n, mod, aname, text, False, prev, now)
+    if got is None:
+        return
+    verdict, note = got
+    via_fallback = False
+    if verdict == "fault":
+        wake_failed(name, "courier", box, n, note=note, adapter=aname)
+        if not _accepts_fallback(mod.nudge):
+            log(f"wake {name} ({n}) — {aname} nudge fault, retry on the next pass")
+            _sent(box, "message", aname, result="failed")
             _write(woke, prev, now)
             return
-        log(f"wake {name} ({n}) — the courier is at fault, woken by the model messenger instead")
-    model = os.environ.get("AIMOST_WAKE_MODEL", "haiku")
-    prompt = (f"Load tools via ToolSearch 'select:SendMessage,ListAgents'. Send exactly one SendMessage to the local "
-              f"session named '{name}' with text: '{turn_origin.WAKE_PREFIX} {name}: {n} new in inbox — /inbox'. "
-              "Reply only 'done' or the error.")
-    # the messenger must live where the role's sessions live — on another provider it wakes the subscription, not the role
-    argv = [claude_bin(), "-p"] + shlex.split(os.environ.get("AIMOST_WAKE_ARGS", "")) + \
-        ["--model", model, "--permission-mode", "bypassPermissions"]
-    settings = _role_settings(name)
-    if settings:
-        argv += ["--settings", settings]
-    argv.append(prompt)
-    rc = wake_run(name, argv, cwd=_wake_dir(), timeout=120)
-    if rc != 0:
-        log(f"wake {name} ({n}) — claude -p failed, retry on the next pass")
-        wake_failed(name, "-p", box, n)
-        _sent(box, "message", "claude", rc)
-        _write(woke, prev, now)
+        got = _ask_nudge(box, n, mod, aname, text, True, prev, now)
+        if got is None:
+            return
+        verdict, note = got
+        via_fallback = True
+    if verdict == "ok":
+        wake_ok(name, "-p")
+        if not via_fallback:
+            wake_ok(name, "courier")
+        _sent(box, "message", aname, 0)
+        log(f"wake {name} ({n}) — message")
+        _write(woke, total, now)
+        armed(box, f"message:{aname}")
         return
-    wake_ok(name, "-p")
-    _sent(box, "message", "claude", 0)
-    log(f"wake {name} ({n}) — message")
-    _write(woke, total, now)
-    armed(box, "message")
+    if not via_fallback and verdict == "target":
+        wake_ok(name, "courier")   # the way did its whole turn; the refusal is the target's
+    log(f"wake {name} ({n}) — {aname} nudge failed" + (f" ({note})" if note else "") + ", retry on the next pass")
+    wake_failed(name, "-p", box, n, adapter=aname)
+    _sent(box, "message", aname, result="failed")
+    _write(woke, prev, now)
 
 
-_ver: dict = {"read": False, "current": None}
-
-
-def _forget_version() -> None:
-    """A dispatcher start, for the version guard: the installed version is read again at the next courier wake."""
-    _ver.update(read=False, current=None)
-
-
-def _courier_file() -> Path:
-    return paths.private_dir(paths.state_dir() / "wake") / "courier.json"
-
-
-def _claude_version() -> Optional[str]:
-    """``claude --version``, bounded; None when it did not answer (never fatal)."""
-    try:
-        r = subprocess.run([claude_bin(), "--version"], capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    out = r.stdout.strip()
-    return " ".join(out.split())[:80] if r.returncode == 0 and out else None
-
-
-def _version_change(force: bool = False) -> Optional[Tuple[str, str]]:
-    """(the version the courier was verified under, the installed one) when they differ — logged once for that change
-    (remembered in the record, so a restart does not repeat it); None when equal, unrecorded or unreadable. The
-    installed version is read once per dispatcher start, and again on ``force`` (after a courier failure)."""
-    if force or not _ver["read"]:
-        _ver["read"] = True
-        _ver["current"] = _claude_version()
-    cur = _ver["current"]
-    rec = _read_json(_courier_file())
-    old = rec.get("version")
-    if not cur or not isinstance(old, str) or cur == old:
-        return None
-    if rec.get("noticed") != cur:
-        log(f"claude changed from {old} to {cur}; the courier is unverified")
-        rec["noticed"] = cur
-        _write_json(_courier_file(), rec)
-    return old, cur
-
-
-def _record_version() -> None:
-    """A courier wake succeeded under the installed version: that is the version it is verified against."""
-    cur = _ver["current"]
-    if cur and _read_json(_courier_file()).get("version") != cur:
-        _write_json(_courier_file(), {"version": cur, "verified": int(time.time())})
-
-
-def _wake_dir() -> str:
-    return paths.private_dir(paths.state_dir() / "wake").as_posix()
-
-
-def _courier_wake(box: inbox.Inbox, n: int, name: str) -> str:
-    """One wake through the courier: ``ok``; the tool result of a refusal (the target is at fault — a missing session);
-    or ``fault`` (the courier is — no verdict, a protocol verdict, a launch that never reached it), already counted as
-    a failure of kind ``courier``. The outcome is the courier's verdict, never the exit code of ``claude -p``."""
-    wid = wakecourier.new_wake_id()
-    _version_change()
-    try:
-        wakecourier.start()
-        argv = wakecourier.launch_argv(claude_bin(), wid, name,
-                                       f"{turn_origin.WAKE_PREFIX} {name}: {n} new in inbox — /inbox")
-        rc = wake_run(name, argv, cwd=_wake_dir(), timeout=wake_timeout(), env=wakecourier.launch_env(os.environ))
-        v = wakecourier.take(wid)
-    except OSError as e:
-        rc, v = 127, None
-        why = f"the courier did not start ({e})"
-    else:
-        why = ""
-    if v is not None and v[0] == "ok":
-        _record_version()
-        return "ok"
-    if v is not None and v[0] == "target":
-        wake_ok(name, "courier")   # the courier did its whole turn; the refusal is the target's
-        return v[1] or "no detail"
-    if not why:
-        why = f"protocol: {v[1]}" if v is not None else \
-            (f"claude -p timed out after {wake_timeout():g} s" if rc == 124 else f"no verdict, claude -p exit {rc}")
-    chg = _version_change(force=True)
-    note = f"after the claude change {chg[0]} → {chg[1]}" if chg else ""
-    log(f"wake {name} — courier fault: {why}" + (f" ({note})" if note else ""))
-    wake_failed(name, "courier", box, n, note=note)
-    return "fault"
-
-
-def _ask_live(box: inbox.Inbox, n: int, entry: dict, prev: int, now: int) -> str:
-    """The liveness of a role by its entry's adapter (the default adapter for an unlisted role): ``none`` for a role
-    that has no way to say, else `_adapter_live`'s answer."""
+def _ask_live(box: inbox.Inbox, n: int, entry: dict, prev: int, now: int) -> Tuple[str, Optional[object], str]:
+    """The liveness of a role by its entry's adapter (the default adapter for an unlisted role) with the adapter and its
+    name: ``none`` for a role that has no way to say, ``silent`` for a live one the bridge cannot nudge, else
+    `_adapter_live`'s answer."""
     aname = str(entry.get("adapter") or _default_adapter())
     if entry.get("argv") is not None:
-        return "none"
+        return "none", None, aname
     try:
         mod = adapters.load(aname)
     except adapters.AdapterError:
-        return "none"
+        return "none", None, aname
     if not adapters.has_live(mod):
-        return "none"
+        return "none", mod, aname
     st = _adapter_live(box, n, mod, aname, prev, now)
-    if st not in ("none", "silent") and aname not in _BRIDGE_NUDGES:
-        return "silent"   # no nudge of the bridge for that harness: its own hooks deliver
-    return st
+    if st not in ("none", "silent") and not callable(getattr(mod, "nudge", None)):
+        return "silent", mod, aname   # no nudge for that harness: its own hooks deliver
+    return st, mod, aname
 
 
 def _adapter_live(box: inbox.Inbox, n: int, mod, aname: str, prev: int, now: int) -> str:

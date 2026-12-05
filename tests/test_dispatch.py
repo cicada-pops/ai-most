@@ -19,6 +19,7 @@ from unittest import mock
 from fakes import SessionTest
 
 from aimost import adapters, dispatch, hours, inbox, paths, trace, turn_origin, wakecourier
+from aimost.adapters import claude as claude_adapter
 from aimost.adapters import codex as codex_adapter
 
 
@@ -30,7 +31,7 @@ class DispatchTest(SessionTest):
         os.environ["AIMOST_WAKE_NO_SCOPE"] = "1"
         os.environ["AIMOST_WAKE_COURIER"] = "model"   # the idle tests of the model messenger; ``Courier`` unsets it
         self.addCleanup(wakecourier.stop)
-        dispatch._forget_version()
+        claude_adapter._forget_version()
         dispatch._wake_memo.clear()
         paths.config_dir().mkdir(parents=True)
         self.wake_list("steward")
@@ -156,7 +157,7 @@ class WakeAlert(DispatchTest):
         env = dict(AIMOST_WAKE_MIN_S="0")
         for _ in range(4):
             self.once(**env)
-        self.assertIn("claude -p failed", self.dlog())
+        self.assertIn("claude nudge failed (claude -p exit 1)", self.dlog())
         self.assertEqual(self.posted(), "", "below the threshold: log only")
         self.once(**env)
         self.assertIn("ALERT wake steward", self.dlog())
@@ -266,6 +267,13 @@ class Courier(DispatchTest):
         self.once(AIMOST_WAKE_VERIFY_S="0")
         self.assertIn("NOT read within", self.dlog(), "the wake is verified by the cursor as before")
 
+    def test_an_unread_message_names_the_gate_of_claude_code_and_the_adapters_alone_do(self):
+        self.once()
+        self.once(AIMOST_WAKE_VERIFY_S="0")
+        self.assertIn("(crossSessionInbound)", self.dlog())
+        self.assertEqual([r["data"].get("hint") for r in trace.read_all() if r["code"] == "wake-verdict"],
+                         ["crossSessionInbound"])
+
     def test_the_model_messenger_by_choice(self):
         self.once(AIMOST_WAKE_COURIER="model")
         self.assertEqual(self.n("-p --model haiku"), 1)
@@ -361,7 +369,7 @@ class Courier(DispatchTest):
         (self.tmp / "claude" / "model_rc").write_text("1")
         self.once()
         self.assertEqual((self.streak("courier"), self.streak("-p")), (1, 1))
-        self.assertIn("claude -p failed, retry on the next pass", self.dlog())
+        self.assertRegex(self.dlog(), r"claude nudge failed \(claude -p exit 1\), retry on the next pass")
         self.once()
         self.assertEqual(self.n("-p --model haiku"), 2, "retried on the next pass")
 
@@ -371,7 +379,7 @@ class Courier(DispatchTest):
         self.assertEqual(self.n("--model haiku"), 0)
         self.assertEqual(self.p_calls(), 1)
         self.assertEqual((self.streak("-p"), self.streak("courier")), (1, 0))
-        self.assertRegex(self.dlog(), r"wake steward \(1\) — claude -p failed.*No agent named 'steward' is reachable")
+        self.assertRegex(self.dlog(), r"wake steward \(1\) — claude nudge failed \(.*No agent named 'steward' is reachable")
         self.once()
         self.assertEqual(self.p_calls(), 2, "retried on the next pass, as a failed wake is")
 
@@ -419,7 +427,7 @@ class Courier(DispatchTest):
     def courier_ok_then_update(self, new="2.1.400 (Claude Code)"):
         self.once()   # a success under the version the fake reports: it is recorded
         (self.tmp / "claude" / "version").write_text(new)
-        dispatch._forget_version()   # a dispatcher start (the version is read once per start)
+        claude_adapter._forget_version()   # a dispatcher start (the version is read once per start)
 
     def test_a_version_is_recorded_at_the_first_courier_success_and_read_once(self):
         self.once()
@@ -458,7 +466,7 @@ class Courier(DispatchTest):
         self.courier_ok_then_update()
         self.mode("garbage")
         self.wake_n()
-        dispatch._forget_version()   # the dispatcher restarts, the version is still the new one
+        claude_adapter._forget_version()   # the dispatcher restarts, the version is still the new one
         self.wake_n()
         self.assertEqual(self.dlog().count("claude changed from"), 1)
 
@@ -628,7 +636,7 @@ class Wake(DispatchTest):
         self.once()
         self.once()
         self.assertEqual(self.n("-p --model"), 2)
-        self.assertIn("claude -p failed, retry on the next pass", self.dlog())
+        self.assertRegex(self.dlog(), r"claude nudge failed \(claude -p exit 1\), retry on the next pass")
 
     def test_nobody_to_wake_tells_the_owner_once(self):
         self.wake_list("ghost")
@@ -714,7 +722,7 @@ class Policy(DispatchTest):
         self.assertNotIn("customTitle", src)
         for gone in ("def session_id_of", "def session_dir", "--resume"):
             self.assertNotIn(gone, src.split("# ── wake list")[1], gone)
-        self.assertIn("the bridge's Claude Code support", src.split('from __future__')[0])
+        self.assertNotIn("Claude Code support", src.split('from __future__')[0], "the nudge is the adapter's (6c)")
         self.assertNotIn("one role per line", src.split('from __future__')[0])
 
     def test_busy_path_still_nudges_after_the_turn_ended(self):
@@ -1189,6 +1197,153 @@ class Policy(DispatchTest):
         self.assertIn("aimost wake add steward --relaunch on", self.posted())
 
 
+class NudgeContract(DispatchTest):
+    """Group 6c: the nudge is a capability of the harness — the dispatcher asks the role's adapter's ``nudge`` for any
+    harness, keeps the streaks, the floors and the cursor verdict, and runs no courier and no ``claude`` for a role of
+    another adapter."""
+
+    NX = ("def live(name):\n    return LIVE\nLIVE = 'idle'\n"
+          "def nudge(name, text, *, fallback=False):\n"
+          "    open(%(calls)r, 'a').write(f'{name}|{fallback}|{text}\\n')\n"
+          "    v = open(%(dir)r + '/v-' + str(fallback)).read().split(None, 1)\n"
+          "    return v[0] if len(v) == 1 else (v[0], v[1])\n")
+    NOFB = ("def live(name):\n    return 'idle'\n"
+            "def nudge(name, text):\n    open(%(calls)r, 'a').write(f'{name}|{text}\\n')\n    return 'fault'\n")
+    NONUDGE = ("def live(name):\n    return 'idle'\n"
+               "def wake(name, **kw):\n    open(%(calls)r, 'a').write('woke\\n'); return ['true'], '/'\n")
+
+    def registry(self, *tables):
+        paths.wake_list().write_text("version = 1\n" + "".join("\n[[entry]]\n" + t + "\n" for t in tables))
+
+    def install(self, body=None, verdict="ok", fallback_verdict="ok"):
+        d = self.tmp / "nxad"
+        d.mkdir(exist_ok=True)
+        (d / "nx.py").write_text((body or self.NX) % {"calls": str(self.tmp / "nx-calls"), "dir": str(d)})
+        (d / "v-False").write_text(verdict)
+        (d / "v-True").write_text(fallback_verdict)
+        os.environ["AIMOST_ADAPTERS_DIR"] = str(d)
+        self.addCleanup(os.environ.pop, "AIMOST_ADAPTERS_DIR", None)
+        self.registry('name = "steward"\nadapter = "nx"\nrelaunch = "on"')
+
+    def nx_calls(self):
+        try:
+            return (self.tmp / "nx-calls").read_text().splitlines()
+        except FileNotFoundError:
+            return []
+
+    def streaks(self):
+        try:
+            return json.loads((paths.inbox_dir() / "wake-failures.json").read_text())
+        except OSError:
+            return {}
+
+    def streak(self, kind):
+        return (self.streaks().get("steward" + SEP + kind) or {}).get("streak", 0)
+
+    def recs(self, *codes):
+        return [r for r in trace.read_all() if not codes or r["code"] in codes]
+
+    def test_a_live_role_of_another_adapter_is_nudged_by_its_own_nudge(self):
+        self.install()
+        self.once()
+        self.assertEqual(self.nx_calls(),
+                         [f"steward|False|{turn_origin.WAKE_PREFIX} steward: 1 new in inbox — /inbox"])
+        self.assertEqual((self.calls(), wakecourier.alive()), ("", False), "no claude run, no courier")
+        self.assertIn("wake steward (1) — message", self.dlog())
+        self.assertEqual(self.streaks(), {})
+
+    def test_the_sent_wake_record_carries_the_adapters_name(self):
+        self.install()
+        self.once()
+        (r,) = self.recs("wake-sent")
+        self.assertEqual(r["data"], {"kind": "message", "adapter": "nx", "result": "ok"})
+
+    def test_a_target_verdict_is_a_p_failure_and_nothing_else_runs(self):
+        self.install(verdict="target no such session here")
+        self.once()
+        self.assertEqual(self.nx_calls(), [f"steward|False|{turn_origin.WAKE_PREFIX} steward: 1 new in inbox — /inbox"],
+                         "no second call after a target")
+        self.assertEqual((self.streak("-p"), self.streak("courier")), (1, 0))
+        self.assertRegex(self.dlog(), r"wake steward \(1\) — nx nudge failed \(no such session here\)")
+        self.assertEqual(self.calls(), "")
+        (r,) = self.recs("wake-sent")
+        self.assertEqual((r["data"]["adapter"], r["data"]["result"]), ("nx", "failed"))
+
+    def test_a_fault_is_a_courier_failure_and_the_fallback_is_asked(self):
+        self.install(verdict="fault the way is broken", fallback_verdict="ok")
+        self.once()
+        self.assertEqual([c.split("|")[1] for c in self.nx_calls()], ["False", "True"])
+        self.assertEqual((self.streak("courier"), self.streak("-p")), (1, 0))
+        self.assertIn("wake steward (1) — message", self.dlog())
+
+    def test_a_fault_then_a_failed_fallback_counts_both_kinds(self):
+        self.install(verdict="fault", fallback_verdict="target gone")
+        self.once()
+        self.assertEqual((self.streak("courier"), self.streak("-p")), (1, 1))
+
+    def test_a_fault_of_an_adapter_whose_nudge_takes_no_fallback_is_asked_once(self):
+        self.install(self.NOFB)
+        self.once()
+        self.assertEqual(len(self.nx_calls()), 1)
+        self.assertEqual((self.streak("courier"), self.streak("-p")), (1, 0))
+        self.once()
+        self.assertEqual(len(self.nx_calls()), 2, "retried on the next pass")
+
+    def test_the_note_of_a_fault_reaches_the_owner_in_the_courier_alert(self):
+        self.install(verdict="fault after the nx change 1 -> 2", fallback_verdict="ok")
+        for _ in range(5):
+            self.box.put("more", via="chan9")
+            self.once()
+        self.assertRegex(self.posted(), r"nx.*\(courier\).*After the nx change 1 -> 2")
+        self.assertEqual(self.posted().count("in a row"), 1)
+
+    def test_a_live_session_of_an_adapter_without_nudge_is_left_to_its_hooks(self):
+        # cannot be red on the old code: the old seam also skipped every adapter but claude
+        self.install(self.NONUDGE)
+        self.once()
+        self.assertEqual((self.nx_calls(), self.calls(), self.streaks()), (["woke"][:0], "", {}))
+        self.assertFalse((self.box.dir / "steward.woke").exists(), "nothing was sent, no wake floor stamped")
+        self.assertEqual(self.recs("wake-sent"), [])
+
+    def test_the_cursor_not_the_adapters_verdict_decides_read(self):
+        self.install(verdict="ok")
+        self.once()
+        self.once(AIMOST_WAKE_VERIFY_S="0")
+        self.assertRegex(self.dlog(), r"wake steward — NOT read within \d+ s \(message\)")
+        self.assertNotIn("crossSessionInbound", self.dlog(), "another harness's gate is not named for it")
+        self.assertEqual(self.recs("wake-verdict")[-1]["data"]["result"], "not-read", "'ok' is not 'read'")
+        self.box.put("again", via="chan9")
+        self.once()
+        self.box.unread(ack=True)
+        self.once(AIMOST_WAKE_VERIFY_S="0")
+        self.assertRegex(self.dlog(), r"wake steward — read within \d+ s \(message\)")
+        self.assertEqual(self.recs("wake-verdict")[-1]["data"]["result"], "read")
+
+    def test_an_adapter_that_raises_in_nudge_is_an_adapter_failure_of_its_role(self):
+        self.install("def live(name):\n    return 'idle'\ndef nudge(name, text):\n    raise RuntimeError('boom')\n")
+        self.once()
+        self.assertEqual(self.streak("adapter"), 1)
+        self.assertRegex(self.dlog(), r"wake steward — adapter 'nx' nudge\(\) raised RuntimeError: boom")
+
+    def test_the_dispatcher_runs_no_courier_and_names_no_harness_program(self):
+        src = Path(dispatch.__file__).read_text()
+        for gone in ("wakecourier", "_BRIDGE_NUDGES", "_courier_wake", "_version_change", "SendMessage",
+                     "crossSessionInbound", "AIMOST_WAKE_COURIER", "AIMOST_WAKE_MODEL"):
+            self.assertNotIn(gone, src, gone)
+
+    def test_an_adapter_without_wake_has_nobody_to_wake_with_its_hint(self):
+        d = self.tmp / "nxad"
+        d.mkdir()
+        (d / "nw.py").write_text("def live(name):\n    return 'none'\ndef hint(name):\n    return 'open ' + name + ' by hand'\n")
+        os.environ["AIMOST_ADAPTERS_DIR"] = str(d)
+        self.addCleanup(os.environ.pop, "AIMOST_ADAPTERS_DIR", None)
+        self.registry('name = "steward"\nadapter = "nw"\nrelaunch = "on"')
+        self.box.put("two", via="chan9")
+        self.once()
+        self.assertRegex(self.posted(), r"nobody to wake.*open steward by hand")
+        self.assertEqual(self.streaks(), {}, "a missing wake is a shape, not a failure")
+
+
 class OwnCommand(DispatchTest):
     def test_cmd_line_wakes_with_env_even_live(self):
         out = self.tmp / "cmd.out"
@@ -1464,7 +1619,8 @@ class Trace(DispatchTest):
         self.once()
         with mock.patch.object(dispatch, "wake_run", return_value=124):
             self.once()
-        self.assertEqual([r["data"]["result"] for r in self.recs("wake-sent")], ["failed", "timeout"])
+        # a nudge is judged by the adapter's verdict: how the adapter's own run ended is not the dispatcher's to name
+        self.assertEqual([r["data"]["result"] for r in self.recs("wake-sent")], ["failed", "failed"])
 
     def test_wake_sent_by_own_command_and_resume(self):
         out = self.tmp / "cmd.out"

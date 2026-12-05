@@ -602,6 +602,19 @@ class Start(IsolatedTest):
         self.assertTrue(alive.exists())
 
 
+class Reach(IsolatedTest):
+    """The courier is Claude Code's way of sending a message: only the bundled ``claude`` adapter reaches it."""
+
+    def test_only_the_claude_adapter_imports_the_courier(self):
+        import re
+        src_dir = Path(wakecourier.__file__).resolve().parent
+        pat = re.compile(r"^\s*(from\s+(\.+|aimost\.?)\s*import\s+[^\n]*\bwakecourier\b|from\s+(\.+|aimost\.)wakecourier\b"
+                         r"|import\s+aimost\.wakecourier\b|import\s+wakecourier\b)", re.M)
+        found = sorted(str(f.relative_to(src_dir)) for f in src_dir.rglob("*.py")
+                       if f.name != "wakecourier.py" and pat.search(f.read_text(encoding="utf-8")))
+        self.assertEqual(found, ["adapters/claude.py"])
+
+
 def _local_addresses():
     try:
         return socket.gethostbyname_ex(socket.gethostname())[2]
