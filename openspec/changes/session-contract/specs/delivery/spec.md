@@ -72,8 +72,7 @@ Test: `tests/test_adapters.py` (Shadow)
 #### Scenario: the installation's default relaunch
 - **WHEN** `AIMOST_DEFAULT_RELAUNCH=on` is set, and unread events arrive for two listed closed roles, one entry with no `relaunch`, the other with `relaunch = "warn"`
 - **THEN** the first is resumed and the second is not launched and earns the "nobody to wake" DM with the start hint; with the setting absent the first is not launched either (`warn`); an unlisted role is never launched by this setting
-Test: `tests/test_dispatch.py` (Wake)
-Test: `tests/test_adapters.py` (Shadow)
+Test: `tests/test_dispatch.py` (Wake) Test: `tests/test_adapters.py` (Shadow)
 
 #### Scenario: five roles, one query
 - **WHEN** five roles of the bundled `claude` adapter have unread events in one dispatcher pass
