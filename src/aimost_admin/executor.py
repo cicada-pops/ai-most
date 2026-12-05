@@ -68,6 +68,7 @@ SYSTEM_TYPES = ("system_join_channel", "system_leave_channel", "system_add_to_ch
 ACTIONS = ("posts-delete", "system-messages-delete", "sidebar-category", "channel-member-add", "channel-member-remove",
            "bot-create", "bot-enable", "bot-delete", "bot-rename", "bot-prefix-rename", "bot-prefix-claim", "user-invite")
 # a bot prefix is claimed by the same people who may order a bot — the gate of bot-create serves both
+CLI_PREFIX = re.compile(r"[a-z0-9][a-z0-9_-]{0,30}")      # what `aimost bot --prefix` takes (botadmin.PREFIX_RE)
 BOT_PREFIX = re.compile(r"[a-z0-9][a-z0-9._-]{0,31}")
 RESERVED_PREFIXES = ("help", "status")   # words of the command itself, never tokens
 IRREVERSIBLE = ("posts-delete", "system-messages-delete")
@@ -1006,7 +1007,10 @@ class Admin:
                      "The directory shows the bot as \"shared\" until it is built another way; the owner stays the owner",
                      ] + self._drop_claim_lines(pre, owner_login, own, u["id"]) + [
                      f"Not done here: the owner's local state — `aimost bot rename {new} --drop-prefix"
-                     + (f" --prefix {pre}" if pre != owner_login else "") + " --local --apply` on their machine."]
+                     + (f" --prefix {pre}" if pre != owner_login and CLI_PREFIX.fullmatch(pre) else "")
+                     + " --local --apply` on their machine"
+                     + (f" (the CLI's `--prefix` refuses the prefix `{pre}`: change the bot's login to `{new}` in "
+                        "`BOT_SERVICE` by hand and restart the bridge)" if pre != owner_login and not CLI_PREFIX.fullmatch(pre) else "") + "."]
         else:
             lines = [f"Rename the bot @{old} to @{new}, owner @{owner_login}", disp,
                      "Stay: id, tokens, posts, threads, channels, owner — the same account under a new login",

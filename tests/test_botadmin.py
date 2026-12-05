@@ -794,6 +794,28 @@ class DropPrefix(RenameBase):
         self.assertEqual(rc, 0)
         self.assertIn("--drop-prefix --local --apply", out)
 
+    def test_local_never_wipes_a_rename_record(self):
+        botadmin._write_record(self.conn, "ext-ai", "ai-delegate", "b-1")
+        self.chat.users["ext-ai"] = self.chat.users.pop("ann-ext-ai")
+        self.rename(api=None, apply=True, local=True)
+        self.assertEqual(json.loads(botadmin._record_path("ext-ai").read_text())["new"], "ai-delegate")
+
+    def test_the_edge_path_leaves_a_rename_record_alone(self):
+        botadmin._write_record(self.conn, "ext-ai", "ai-delegate", "b-1")
+        from aimost_admin import request
+        with mock.patch.object(request, "send", lambda *a, **k: self.fail("sent")):
+            rc, out, err = self.cli("ext-ai", "--drop-prefix", "--apply", admin=False)
+        self.assertEqual(rc, 9, out + err)
+        self.assertIn("rename", err)
+        self.assertTrue(botadmin._record_path("ext-ai").exists())
+
+    def test_rm_advises_the_prefix_the_token_answers(self):
+        with mock.patch.object(botadmin, "_me", lambda c, t: "ep-ext-ai"), self.assertRaises(botadmin.Refused) as e:
+            botadmin.rm(self.conn, self.chat, "ext-ai", prefix="zz")
+        self.assertEqual(e.exception.code, 2)
+        self.assertIn("rm ext-ai --prefix ep", str(e.exception))
+        self.assertNotIn("by hand", str(e.exception))
+
     def test_a_prefix_option_names_the_prefix(self):
         self.chat.users["ep-ext-ai"] = self.chat.users.pop("ann-ext-ai")
         self.assertIn("@ep-ext-ai → @ext-ai", self.rename(prefix="ep"))

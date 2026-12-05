@@ -285,8 +285,10 @@ def _refuse_stranded(conn: Connection, role: str, name: str) -> None:
         return
     if login == name:
         return
+    pre = login[:-len(role) - 1] if login.endswith("-" + role) else ""
     how = (f"it is found by `aimost bot rm {role} --shared`" if login == role else
-           f"its login is not built by the rule of `bot add`: retire it by hand")
+           f"it is found by `aimost bot rm {role} --prefix {pre}`" if pre and PREFIX_RE.match(pre) else
+           "its login is not built by the rule of `bot add`: retire it by hand")
     raise Refused(2, f"@{name} is not in the chat, but the role's own token answers @{login} — {how}; nothing is changed")
 
 
@@ -1077,6 +1079,12 @@ def drop_residue(conn: Connection, role: str, ol: str, nl: str, here: bool, pref
     return out
 
 
+def refuse_other_record(role: str) -> None:
+    """Refused(9) when a record of a rename of the role stands: a drop never overwrites or removes it."""
+    if _record_path(role).exists() and not _unfinished_drop(role):
+        raise Refused(9, f"a rename of {role} is unfinished — finish it first (the same command)")
+
+
 def drop_prefix(conn: Connection, api: Optional[Api], role: str, prefix: str = "", apply: bool = False,
                 local: bool = False) -> str:
     """Plan (no ``apply``: nothing written, nothing sent) or do a prefix drop: the role's bot ``<prefix>-<role>`` becomes
@@ -1085,8 +1093,8 @@ def drop_prefix(conn: Connection, api: Optional[Api], role: str, prefix: str = "
     in ``rename``. No live-session refusal: nothing keyed by the role's name moves."""
     ol, nl = drop_names(conn, role, prefix)
     info: dict = {"id": "", "bot": {}, "resume": False}
-    if _record_path(role).exists() and not _unfinished_drop(role) and not local:
-        raise Refused(9, f"a rename of {role} is unfinished — finish it first (the same command)")
+    if not local:
+        refuse_other_record(role)
     if api is not None and not local:
         info = _server_checks(conn, api, role, role, ol, nl, drop=True)
         if not info["resume"]:
@@ -1123,7 +1131,8 @@ def drop_prefix(conn: Connection, api: Optional[Api], role: str, prefix: str = "
         items, warn = _with_units(work, [])
         note = ""
         tok = _own_token(conn, role, role) if check else None
-        _drop_record(role)
+        if _unfinished_drop(role):          # a record of an unfinished rename of the role is not this run's to remove
+            _drop_record(role)
         if tok:
             try:
                 note = f"checked: the role's token answers @{_me(conn, tok)}"

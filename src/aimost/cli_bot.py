@@ -393,6 +393,7 @@ def _drop_prefix(conn, role: str, prefix: str, apply: bool, local: bool, admin) 
                 out = botadmin.drop_prefix(conn, None, role, prefix)
             print("aimost bot: " + out)
             return 0
+        botadmin.refuse_other_record(role)
         try:
             from aimost_admin import request
         except ImportError:

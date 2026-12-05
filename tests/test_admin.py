@@ -490,6 +490,18 @@ class BotRename(World):
         self.assertEqual(self.c.users[self.bot_user]["username"], "ann-ai-most")
         self.assertEqual(self.c.bots[self.bot_user]["display_name"], "ann-ai-most")
 
+    def test_the_card_does_not_suggest_a_prefix_the_cli_refuses(self):
+        """The edge's prefix may hold a dot; the CLI's `--prefix` refuses it: the card says what to do instead."""
+        self.relogin("e.p-review")
+        (self.tmp / "state").mkdir(exist_ok=True)
+        (self.tmp / "state" / "journal.jsonl").write_text(json.dumps(
+            {"at": 1, "action": "bot-prefix-claim", "origin": "ann", "token": "e.p", "result": "done"}) + "\n")
+        self.drop(old="e.p-review", new="review")
+        msg = self.confirm_post()["message"]
+        self.assertNotIn("--prefix e.p", msg)
+        self.assertIn("`e.p`", msg)
+        self.assertIn("--local --apply", msg)
+
     def test_server_name_rules(self):
         """The probe of group 0: the server also refuses a leading, trailing or doubled dot; lower-case only."""
         def form(new):
