@@ -4,7 +4,7 @@
 A session that has a bot SHALL ask the owner where the owner spoke last.
 With an explicit `chat` label — always with buttons in chat (`aimost post --ask`); with an explicit `cli` label — in the terminal.
 Without a label (`auto`): the terminal dialog (AskUserQuestion) SHALL be allowed when the owner typed into the session — in the current turn, or in an earlier turn less than `AIMOST_ASK_TERMINAL_S` (1800 s) ago — and no owner's chat event was handed to the session after that; otherwise it SHALL be refused with a hint to `--ask` in the thread of the owner's latest chat event (the DM when there is none).
-An inbox wake-up, a session's message and a session-lifecycle command a tool printed into the pane MUST NOT count as the owner typing; the commands are the owner's setting — `<config>/lifecycle`, one command name per line, and `AIMOST_LIFECYCLE` over it — and by default `/wake-up`, `/compact` and `/self-compact`.
+An inbox wake-up, a session's message and a session-lifecycle command a tool printed into the pane MUST NOT count as the owner typing; the commands are the harness's own, named by the bundled adapter of the harness whose hook asks (its module constant `LIFECYCLE`; an adapter without one — `/wake-up`, `/compact` and `/self-compact`), and the owner's setting adds to them — `<config>/lifecycle`, one command name per line, and `AIMOST_LIFECYCLE`, space-separated, both added — and MUST NOT remove one: a setting naming one new command leaves the harness's commands in force.
 
 #### Scenario: a question in the terminal, label chat
 - **WHEN** a session with a bot and the label `chat` calls the terminal question dialog
@@ -43,5 +43,10 @@ Test: `tests/test_turn_origin.py` (TypedInTurn.test_lifecycle_commands_printed_b
 
 #### Scenario: a lifecycle command of the owner's own
 - **WHEN** `<config>/lifecycle` lists `park`, and a tool prints `/park` into the pane before the session asks a question
-- **THEN** it does not count as the owner typing; `/other` does, and a broken file leaves the three default commands in force
+- **THEN** it does not count as the owner typing, and neither does a `/wake-up` a restart printed after it; `/other` does, and a broken file leaves the harness's commands in force
+Test: `tests/test_turn_origin.py` (TypedInTurn)
+
+#### Scenario: the harness names its own commands
+- **WHEN** the bundled adapter of a harness names `new` and `compact` in its `LIFECYCLE`, a tool prints `/new` into a session of that harness, and the owner's setting is empty
+- **THEN** `/new` does not count as the owner typing in that harness's session, and counts in a session of a harness whose adapter does not name it
 Test: `tests/test_turn_origin.py` (TypedInTurn)
