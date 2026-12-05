@@ -139,6 +139,40 @@ class SessionCwd(Conf):
         self.assertEqual(cn.latest_title(p, tail_bytes=1000), "r")
         self.assertEqual(cn.latest_title(p), "r")
 
+    def test_two_sessions_ending_with_the_role_give_the_newer(self):
+        self.renamed("-a", "s1", ["r"], "/a")
+        self.renamed("-b", "s2", ["r"], "/b")                  # a resumed copy
+        os.utime(self.claude / "projects" / "-a" / "s1.jsonl", (1, 1))
+        self.assertEqual(cn.session_cwd("r"), "/b")
+
+    def test_a_title_quoted_in_a_message_is_not_the_title(self):
+        d = self.claude / "projects" / "-q"
+        d.mkdir(parents=True)
+        recs = [{"type": "user", "cwd": "/q", "toolUseResult": {"customTitle": "r"}},
+                {"type": "custom-title", "customTitle": "other"}]
+        (d / "s1.jsonl").write_text("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in recs))
+        self.assertIsNone(cn.session_cwd("r"))
+
+    def test_a_rename_in_a_very_long_transcript_beyond_the_tail_decides(self):
+        d = self.claude / "projects" / "-long"
+        d.mkdir(parents=True)
+        recs = [{"type": "user", "cwd": "/long"}, {"type": "custom-title", "customTitle": "r"},
+                {"type": "custom-title", "customTitle": "other"}] + [{"type": "assistant", "text": "x" * 1000}] * 300
+        (d / "s1.jsonl").write_text("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in recs))
+        saved = cn.TAIL_BYTES
+        cn.TAIL_BYTES = 10_000
+        self.addCleanup(setattr, cn, "TAIL_BYTES", saved)
+        self.assertIsNone(cn.session_cwd("r"))
+
+    def test_a_renamed_away_answer_is_not_kept_past_the_cache_lifetime(self):
+        self.renamed("-old", "s1", ["r"], "/old")
+        self.assertEqual(cn.session_cwd("r"), "/old")
+        self.renamed("-old", "s1", ["r", "other"], "/old")     # renamed after the answer was cached
+        self.assertEqual(cn.session_cwd("r"), "/old", "inside the lifetime the cache answers")
+        self.addCleanup(setattr, cn, "CWD_TTL_S", cn.CWD_TTL_S)
+        cn.CWD_TTL_S = 0                                       # the lifetime is over
+        self.assertIsNone(cn.session_cwd("r"))
+
     def test_an_empty_title_record_is_ignored(self):
         d = self.claude / "projects" / "-e"
         d.mkdir(parents=True)

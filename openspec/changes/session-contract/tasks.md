@@ -8,18 +8,18 @@ Group 5 can be released only after group 6 is, because until then a shadowing `c
 
 ## 1. The latest name decides (red first) — this repo
 
-- [ ] Write the failing tests first: `tests/test_adapters.py` (Find: a session renamed away from the role is not the role's session and the role is "nobody to wake"; two sessions that both end with the role's title give the newer; a session whose title text appears inside a message but is not a title record; a title record in the middle of a very long transcript), `tests/test_connections.py` (SessionCwd: the same cases for the directory lookup, and the cache does not keep a renamed-away answer past its lifetime).
-- [ ] `connections`: one function that takes the candidates of `_find_transcripts` and keeps those whose last `custom-title` record names the role, streaming only the title records (no transcript read whole).
-- [ ] `adapters/claude.py` `find` and `connections.session_cwd` use it.
+- [x] Write the failing tests first: `tests/test_adapters.py` (Find: a session renamed away from the role is not the role's session and the role is "nobody to wake"; two sessions that both end with the role's title give the newer; a session whose title text appears inside a message but is not a title record; a title record in the middle of a very long transcript), `tests/test_connections.py` (SessionCwd: the same cases for the directory lookup, and the cache does not keep a renamed-away answer past its lifetime).
+- [x] `connections`: one function that takes the candidates of `_find_transcripts` and keeps those whose last `custom-title` record names the role, streaming only the title records (no transcript read whole).
+- [x] `adapters/claude.py` `find` and `connections.session_cwd` use it.
 
-Verify: `AIMOST_IT=0 python3 -m unittest tests.test_adapters tests.test_connections -v` — the check must catch: a renamed-away session resumed, a title quoted in a message taken as the title, the older of two sessions chosen, and a transcript read whole into memory.
+Verify: `AIMOST_IT=0 python3 -m unittest discover -s tests -t tests -k test_adapters -k test_connections` — the check must catch: a renamed-away session resumed, a title quoted in a message taken as the title, the older of two sessions chosen, and a transcript read whole into memory.
 
 ## 2. A background session is refused `cli` in one place (red first) — this repo
 
 - [ ] Write the failing tests first: `tests/test_commands.py` (Mode: `/agent mode <role> cli` and `aimost inbox mode <role> cli` both refuse a live background session with the same reason and leave the label alone; a closed session is not refused; `chat` and `auto` are never refused), `tests/test_inbox.py` (the CLI exit code 3 and the one-line reason).
 - [ ] One function that answers "is the role's live session background" from the list the bridge reads today; `link._mode` and `cli_inbox` call it.
 
-Verify: `AIMOST_IT=0 python3 -m unittest tests.test_commands tests.test_inbox -v` — the check must catch: a `cli` label written for a live background session through the command line, a refusal that differs between the two doors, and a refusal of a closed session.
+Verify: `AIMOST_IT=0 python3 -m unittest discover -s tests -t tests -k test_commands -k test_inbox` — the check must catch: a `cli` label written for a live background session through the command line, a refusal that differs between the two doors, and a refusal of a closed session.
 
 ## 3. The lifecycle words are a setting (red first) — this repo
 
@@ -27,7 +27,7 @@ Verify: `AIMOST_IT=0 python3 -m unittest tests.test_commands tests.test_inbox -v
 - [ ] `turn_origin`: the pattern is built from the setting, once per process, with today's list as the default.
 - [ ] `docs/adapters.md` or the hook docs: one sentence naming the setting for plugin authors.
 
-Verify: `AIMOST_IT=0 python3 -m unittest tests.test_turn_origin -v` — the check must catch: a listed command that counts as the owner typing, an empty or broken file that empties the list, and a default that changed.
+Verify: `AIMOST_IT=0 python3 -m unittest discover -s tests -t tests -k test_turn_origin` — the check must catch: a listed command that counts as the owner typing, an empty or broken file that empties the list, and a default that changed.
 
 ## 4. Plugin: one verb resumes and one says who is live — hand-off
 
@@ -51,7 +51,7 @@ Verify: with the file installed on a disposable home, the bridge's own `tests.te
 - [ ] `dispatch._one`: remove `own_list`; `_pass_once` no longer reads the list itself; the generic hourly line for an adapter that did not answer.
 - [ ] `docs/adapters.md`: the interface table with the meaning of `live` and of "idle".
 
-Verify: `AIMOST_IT=0 python3 -m unittest tests.test_adapters tests.test_dispatch -v` — the check must catch: a shadowing adapter whose `live` is ignored, five queries in one pass, a busy session with a finished turn that is not woken, a silent harness that stops the others, and a transcript read by the dispatcher.
+Verify: `AIMOST_IT=0 python3 -m unittest discover -s tests -t tests -k test_adapters -k test_dispatch` — the check must catch: a shadowing adapter whose `live` is ignored, five queries in one pass, a busy session with a finished turn that is not woken, a silent harness that stops the others, and a transcript read by the dispatcher.
 
 ## 6b. The sessions of a harness in one neutral row (red first) — this repo
 
@@ -59,7 +59,7 @@ Verify: `AIMOST_IT=0 python3 -m unittest tests.test_adapters tests.test_dispatch
 - [ ] `adapters/__init__`: `sessions` is optional, bounded, `None` when it did not answer.
 - [ ] `activity._states`, `status_sync`, `waiting_notify`, `link._mode` and the label default of `_one` read the rows; the `agentSetting` sniffing in `_one` is deleted.
 
-Verify: `AIMOST_IT=0 python3 -m unittest tests.test_activity tests.test_dispatch tests.test_commands -v` — the check must catch: a status computed from the raw agents list, a background session left without the `chat` default, and an adapter without `sessions` that raises.
+Verify: `AIMOST_IT=0 python3 -m unittest discover -s tests -t tests -k test_activity -k test_dispatch -k test_commands` — the check must catch: a status computed from the raw agents list, a background session left without the `chat` default, and an adapter without `sessions` that raises.
 
 ## 6c. The nudge, a capability of the harness, in the core interface group (red first) — this repo
 
@@ -69,7 +69,7 @@ Verify: `AIMOST_IT=0 python3 -m unittest tests.test_activity tests.test_dispatch
 - [ ] `dispatch._one`: the live idle path asks `nudge` of the role's adapter for any harness; the line that returns for a live session of an adapter that is not `claude` is removed; `wake` is optional.
 - [ ] `docs/adapters.md`: the interface table with `nudge` and its verdicts and the fallback keyword, the section "What the bridge needs from a harness" in words an adapter's author reads, and the `nudge` rows of the two bundled adapters.
 
-Verify: `AIMOST_IT=0 python3 -m unittest tests.test_dispatch tests.test_wakecourier tests.test_adapters -v` — the check must catch: a changed failure kind, a model messenger run after a `target`, a credential in the courier's environment, a courier or a `claude` run for a role of another adapter, a live session of an adapter without `nudge` that is nudged anyway, and a nudge judged read by the adapter's word and not by the cursor.
+Verify: `AIMOST_IT=0 python3 -m unittest discover -s tests -t tests -k test_dispatch -k test_wakecourier -k test_adapters` — the check must catch: a changed failure kind, a model messenger run after a `target`, a credential in the courier's environment, a courier or a `claude` run for a role of another adapter, a live session of an adapter without `nudge` that is nudged anyway, and a nudge judged read by the adapter's word and not by the cursor.
 
 ## 6e. The installation's defaults: harness and relaunch (red first) — this repo
 
@@ -78,14 +78,14 @@ Verify: `AIMOST_IT=0 python3 -m unittest tests.test_dispatch tests.test_wakecour
 - [ ] `dispatch._one`: an unlisted role uses the default adapter for `live` and `hint`.
 - [ ] `docs/adapters.md`: the two settings and their precedence, next to the other wake settings.
 
-Verify: `AIMOST_IT=0 python3 -m unittest tests.test_adapters tests.test_dispatch tests.test_wake_readers -v` — the check must catch: a `claude` hint for an unlisted role of a `codex` installation, an entry's own `relaunch` overridden by the default, and an unlisted role launched.
+Verify: `AIMOST_IT=0 python3 -m unittest discover -s tests -t tests -k test_adapters -k test_dispatch -k test_wake_readers` — the check must catch: a `claude` hint for an unlisted role of a `codex` installation, an entry's own `relaunch` overridden by the default, and an unlisted role launched.
 
 ## 6d. The bundled adapters are documented, and a test keeps it so (red first) — this repo
 
 - [ ] Write the failing tests first: `tests/test_adapters.py` (BundledDocs: `test_every_bundled_adapter_has_a_column` — for each name in `adapters.BUNDLED`, the table "The two adapters side by side" of `docs/adapters.md` has a column headed by that name; `test_the_documented_methods_equal_the_code` — for each such column, the rows named `wake`, `live`, `find`, `hint`, `sessions`, `nudge` whose cell does not begin with "Absent" equal the callables the module defines among them, so a function added to `claude.py` with the document unchanged is red, and a documented function the module lacks is red; a fixture module with an extra `sessions` proves the comparison is not vacuous).
 - [ ] Keep the section in step with each group that changes a bundled adapter: groups 1, 6, 6b, 6c and 7 edit it in the same commit as the code.
 
-Verify: `AIMOST_IT=0 python3 -m unittest tests.test_adapters -v` — the check must catch: a bundled function missing from the document, a documented function the module does not define, and a bundled adapter with no column.
+Verify: `AIMOST_IT=0 python3 -m unittest discover -s tests -t tests -k test_adapters` — the check must catch: a bundled function missing from the document, a documented function the module does not define, and a bundled adapter with no column.
 
 ## 7. One home for the harness's stores (red first; needs the owner's answer to Q1) — this repo
 
@@ -93,7 +93,7 @@ Verify: `AIMOST_IT=0 python3 -m unittest tests.test_adapters -v` — the check m
 - [ ] `claude_store.py`: the transcript path, the title with the incremental cache, the first working directory, the registry file, the parse of the agents list, the tail.
 - [ ] Delete `inbox.transcript_of` and the body of `inbox.session_name`, `dispatch.transcript_of`, `activity._transcript`, the inline glob of `activity.last_action`; `hooks` and `connections` call `claude_store`.
 
-Verify: `AIMOST_IT=0 python3 -m unittest tests.test_adapters tests.test_hooks tests.test_activity tests.test_connections -v` — the check must catch: a second reader of the transcript path, a title read from the whole file on every tool call, and a `CLAUDE_CONFIG_DIR` ignored by one of the readers.
+Verify: `AIMOST_IT=0 python3 -m unittest discover -s tests -t tests -k test_adapters -k test_hooks -k test_activity -k test_connections` — the check must catch: a second reader of the transcript path, a title read from the whole file on every tool call, and a `CLAUDE_CONFIG_DIR` ignored by one of the readers.
 
 ## 8. Plugin: the two guards and the leaking role variable — hand-off
 
