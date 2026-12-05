@@ -71,6 +71,15 @@ Verify: `AIMOST_IT=0 python3 -m unittest tests.test_activity tests.test_dispatch
 
 Verify: `AIMOST_IT=0 python3 -m unittest tests.test_dispatch tests.test_wakecourier tests.test_adapters -v` — the check must catch: a changed failure kind, a model messenger run after a `target`, a credential in the courier's environment, a courier or a `claude` run for a role of another adapter, a live session of an adapter without `nudge` that is nudged anyway, and a nudge judged read by the adapter's word and not by the cursor.
 
+## 6e. The installation's defaults: harness and relaunch (red first) — this repo
+
+- [ ] Write the failing tests first: `tests/test_adapters.py` (Shadow: with `AIMOST_DEFAULT_ADAPTER=codex` an unlisted role and an entry naming no adapter are asked of `codex`, the "nobody to wake" hint is the `codex` one; unset, both are `claude`), `tests/test_dispatch.py` (Wake: `AIMOST_DEFAULT_RELAUNCH=on` resumes an entry with no `relaunch`, an entry's `warn` or `off` wins over it, an unlisted role is never launched; unset, an absent value is `warn`), `tests/test_wake_readers.py` (a value that is not `on`, `warn` or `off` is named in the log and read as `warn`).
+- [ ] `wake_registry`: the absent `relaunch` reads `AIMOST_DEFAULT_RELAUNCH`; the absent adapter reads `AIMOST_DEFAULT_ADAPTER`.
+- [ ] `dispatch._one`: an unlisted role uses the default adapter for `live` and `hint`.
+- [ ] `docs/adapters.md`: the two settings and their precedence, next to the other wake settings.
+
+Verify: `AIMOST_IT=0 python3 -m unittest tests.test_adapters tests.test_dispatch tests.test_wake_readers -v` — the check must catch: a `claude` hint for an unlisted role of a `codex` installation, an entry's own `relaunch` overridden by the default, and an unlisted role launched.
+
 ## 6d. The bundled adapters are documented, and a test keeps it so (red first) — this repo
 
 - [ ] Write the failing tests first: `tests/test_adapters.py` (BundledDocs: `test_every_bundled_adapter_has_a_column` — for each name in `adapters.BUNDLED`, the table "The two adapters side by side" of `docs/adapters.md` has a column headed by that name; `test_the_documented_methods_equal_the_code` — for each such column, the rows named `wake`, `live`, `find`, `hint`, `sessions`, `nudge` whose cell does not begin with "Absent" equal the callables the module defines among them, so a function added to `claude.py` with the document unchanged is red, and a documented function the module lacks is red; a fixture module with an extra `sessions` proves the comparison is not vacuous).

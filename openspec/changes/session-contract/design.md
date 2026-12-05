@@ -128,7 +128,7 @@ The model flag and the owner's flags stay as they are: `MODEL_FLAG` informationa
 
 ### D3. Liveness for every harness, one query per pass
 
-The dispatcher asks `live(name)` of the entry's adapter for every role, an unlisted role included (it is a Claude Code session by default, that is the `claude` adapter), and the special case for `claude` disappears from `_one`.
+The dispatcher asks `live(name)` of the entry's adapter for every role, an unlisted role included (it is a session of the installation's default harness: the adapter `AIMOST_DEFAULT_ADAPTER` names, `claude` when it is not set), and the special case for `claude` disappears from `_one`.
 Whatever the adapter file says is then heard: a `claude.py` in the adapters directory that shadows the bundled one is the owner's replacement of the whole Claude Code support, liveness included.
 "Idle" in the answer is the adapter's word that the session can be told to read its inbox now: for Claude Code that includes "busy, but the turn ended or the transcript has been quiet", which moves into the bundled adapter with `AIMOST_BUSY_QUIET_S` (Q5).
 The dispatcher no longer reads a transcript for liveness.
@@ -246,14 +246,21 @@ Each default below was taken on 05.12 and awaits the owner's answer.
   Default taken 05.12: yes, bug fixes and Claude Code's format changes only, no new features; features go to the plugin's adapter.
 - Q-wake-optional.
   Is `wake` optional in the interface?
-  Default taken 05.12: yes, because a harness with none of state, deliver and bring back still works through its own hooks (the section "What the bridge needs from a harness"); an adapter without `wake` answers a closed role as `None` does.
+  Answered 05.12 by the owner: yes, because a harness with none of state, deliver and bring back still works through its own hooks (the section "What the bridge needs from a harness"); an adapter without `wake` answers a closed role as `None` does.
   Today `wake` is required (`docs/adapters.md`, the delivery spec).
 - Q-unlisted-default.
   What does the dispatcher assume for a role with no registry entry?
   Today it takes the role for a Claude Code session: `has_live = (not registered) or ...`
   and `own_list = (not registered) or aname == "claude"` (`dispatch.py:796-797`), and its "nobody to wake" message carries the `claude` hint.
   That is a Claude assumption in the dispatcher, outside the adapter seam; D3 turns it into "the adapter `claude`" and no more.
-  Whether the default adapter should be an owner's setting (for example `AIMOST_DEFAULT_ADAPTER`) is not decided; default taken 05.12: no change in this change.
+  Answered 05.12 by the owner: the installation names its default harness, `AIMOST_DEFAULT_ADAPTER`, `claude` when it is not set.
+  The usual installation is one subscription and one harness; its owner writes that harness once, and a role with no registry entry, or an entry naming no adapter, is a session of it.
+  A mixed installation names the other harness in that role's registry entry.
+- Q-relaunch-default.
+  Is there an installation-wide default for `relaunch`?
+  Answered 05.12 by the owner: yes, `AIMOST_DEFAULT_RELAUNCH` (`on`, `warn`, `off`), `warn` when it is not set; an entry's own value wins over it.
+  A server where every role runs in the background sets `on` once instead of in every entry; launching at the cost of a model stays the owner's explicit choice.
+  It applies to listed roles only: an unlisted role is never launched, it gets the hint.
 - Q-nudge-without-a-message-tool.
   How is a live session of a harness with no cross-session message tool nudged?
   Options:

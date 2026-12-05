@@ -61,8 +61,18 @@ Test: `tests/test_dispatch.py` (WakeAlert)
 Test: `tests/test_adapters.py` (Shadow)
 
 #### Scenario: an unlisted role
-- **WHEN** a role that is not in the wake registry has unread events
+- **WHEN** a role that is not in the wake registry has unread events, and the installation names no default adapter
 - **THEN** its liveness is asked of the adapter discovery finds under the name `claude`, as for a listed role that names no adapter
+
+#### Scenario: the installation's default adapter
+- **WHEN** `AIMOST_DEFAULT_ADAPTER=codex` is set, a role `foo` is not in the wake registry and has unread events, and a second role `bar` is listed with no adapter named
+- **THEN** both are asked of the adapter discovery finds under the name `codex`, and the "nobody to wake" DM of a closed `foo` carries the `codex` hint, never `claude -n foo`; an entry naming `claude` still uses `claude`
+Test: `tests/test_adapters.py` (Shadow)
+
+#### Scenario: the installation's default relaunch
+- **WHEN** `AIMOST_DEFAULT_RELAUNCH=on` is set, and unread events arrive for two listed closed roles, one entry with no `relaunch`, the other with `relaunch = "warn"`
+- **THEN** the first is resumed and the second is not launched and earns the "nobody to wake" DM with the start hint; with the setting absent the first is not launched either (`warn`); an unlisted role is never launched by this setting
+Test: `tests/test_dispatch.py` (Wake)
 Test: `tests/test_adapters.py` (Shadow)
 
 #### Scenario: five roles, one query
@@ -86,7 +96,7 @@ Test: `tests/test_dispatch.py` (Courier)
 Test: `tests/test_adapters.py` (FixtureAdapter)
 
 ### Requirement: Waking an idle or closed session
-The dispatcher SHALL wake a live idle session through its adapter's `nudge` (for the bundled `claude` adapter, an inter-session message "N in inbox — /inbox"); leave a busy one alone — a session its adapter reports busy, and for Claude Code that means its turn has not ended and its transcript changed recently, the adapter reporting `idle` for one whose turn ended or whose transcript has been silent for `AIMOST_BUSY_QUIET_S` (120 s); resume a closed role listed in the wake registry with the launch its entry resolves to — the named adapter's command, the adapter `claude` when the entry names none, or the entry's own `cmd` when it carries one — and a closed role is launched only as its entry's `relaunch` allows: `on` resumes as just said; `off` never launches — the unread events wait in the inbox, a live session of the role is still nudged, the log names the leave-alone once an hour (today's rhythm of the `cli` mode note), and the "nobody to wake" telling is not spoken, the owner having chosen this silence; `warn` — what an absent value means — launches nothing and does not keep that silence quiet: the owner is told with the same start hint as the "nobody to wake" DM, on its own stated rhythm — one direct message per batch of new events, never repeated by a timer (the unlisted role's note, not a listed role's timer repeat: a role whose relaunch stands at `warn` inherits the telling, not the 15-minute floor) — so a closed role teaches its owner the knob instead of leaving them to an evening of nothing.
+The dispatcher SHALL wake a live idle session through its adapter's `nudge` (for the bundled `claude` adapter, an inter-session message "N in inbox — /inbox"); leave a busy one alone — a session its adapter reports busy, and for Claude Code that means its turn has not ended and its transcript changed recently, the adapter reporting `idle` for one whose turn ended or whose transcript has been silent for `AIMOST_BUSY_QUIET_S` (120 s); resume a closed role listed in the wake registry with the launch its entry resolves to — the named adapter's command, the installation's default adapter when the entry names none (`AIMOST_DEFAULT_ADAPTER`, `claude` when it is not set; an unlisted role is asked of the same adapter), or the entry's own `cmd` when it carries one — and a closed role is launched only as its entry's `relaunch` allows: `on` resumes as just said; `off` never launches — the unread events wait in the inbox, a live session of the role is still nudged, the log names the leave-alone once an hour (today's rhythm of the `cli` mode note), and the "nobody to wake" telling is not spoken, the owner having chosen this silence; `warn` — what an absent value means, unless the installation's `AIMOST_DEFAULT_RELAUNCH` (`on`, `warn` or `off`) names another; the entry's own value always wins over it — launches nothing and does not keep that silence quiet: the owner is told with the same start hint as the "nobody to wake" DM, on its own stated rhythm — one direct message per batch of new events, never repeated by a timer (the unlisted role's note, not a listed role's timer repeat: a role whose relaunch stands at `warn` inherits the telling, not the 15-minute floor) — so a closed role teaches its owner the knob instead of leaving them to an evening of nothing.
 The default is a cost decision: a resume spends the role's model on every stray message, and automation that costs is the owner's explicit promise, never a gift of the system.
 The dispatcher MUST NOT wake a session that waits for a person (a permission prompt), and MUST NOT wake one session more often than once in 2 minutes.
 The message of an idle wake by the bundled `claude` adapter SHALL be sent by the [courier](../../../../../docs/glossary.md#courier), not by a model (the requirement "The idle wake is sent through a local courier, not a model"); the model messenger remains the choice `AIMOST_WAKE_COURIER=model` and the fallback of a courier fault, and both are the `claude` adapter's, not the dispatcher's.
