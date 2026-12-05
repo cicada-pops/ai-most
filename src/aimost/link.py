@@ -909,8 +909,9 @@ def _mode(link: "Link", role: str, payload: dict, caller_role: str) -> str:
             return "mode is cli, chat or auto: `/agent mode <role> cli|chat|auto`."
         if value == "cli":
             from . import dispatch
-            if any(a.get("kind") == "background" for a in dispatch.live(dispatch.agents_list() or [], role)):
-                return f"refused: {role} is a background session — in cli mode nobody reads its terminal."
+            reason = dispatch.cli_refusal(role, dispatch.agents_list() or [])
+            if reason:
+                return reason
         inbox.set_mode(role, value)
     m, src = inbox.mode_of(role)
     if src.startswith("label"):

@@ -211,6 +211,26 @@ class SessionMode(IsolatedTest):
         inbox.set_mode("foo", "chat")
         self.assertTrue(self.aimost("inbox", "mode", "foo").stdout.startswith("chat (label"))
 
+    def test_cli_is_refused_for_a_live_background_session(self):
+        env = self.claude_listing([{"name": "ops", "kind": "background", "status": "idle"}])
+        r = self.aimost("inbox", "mode", "ops", "cli", env=env)
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+        self.assertIn("ops is a background session", r.stderr)
+        self.assertNotEqual(inbox.mode_of("ops", has_bot=lambda x: False)[1][:5], "label")
+
+    def test_cli_is_not_refused_for_a_closed_background_session(self):
+        env = self.claude_listing([{"name": "ops", "kind": "background"}])
+        r = self.aimost("inbox", "mode", "ops", "cli", env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        mode, src = inbox.mode_of("ops")
+        self.assertEqual((mode, src[:5]), ("cli", "label"))
+
+    def test_chat_and_auto_are_never_refused_at_the_command_line(self):
+        env = self.claude_listing([{"name": "ops", "kind": "background", "status": "idle"}])
+        for value in ("chat", "auto"):
+            self.assertEqual(self.aimost("inbox", "mode", "ops", value, env=env).returncode, 0)
+
     def test_put_into_cli_session_tells_sender(self):
         r = self.aimost("inbox", "put", "mp-harness", "--from", "hash", "hi")
         self.assertEqual(r.returncode, 0)

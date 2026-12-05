@@ -62,6 +62,12 @@ def main(argv: List[str]) -> int:
             print(n)
             return 0
         if a.cmd == "mode":
+            if a.value == "cli":
+                from . import dispatch
+                reason = dispatch.cli_refusal(a.role)
+                if reason:
+                    print(reason, file=sys.stderr)
+                    return 3
             if a.value:
                 inbox.set_mode(a.role, a.value, if_unset=a.if_unset)
             m, src = inbox.mode_of(a.role)

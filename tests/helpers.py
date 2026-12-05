@@ -49,6 +49,14 @@ class IsolatedTest(unittest.TestCase):
                 os.environ[k] = v
         self._tmp.cleanup()
 
+    def claude_listing(self, rows: list) -> dict:
+        """Env for a subprocess whose `claude agents --json` answers `rows` (a stand-in executable)."""
+        import json
+        fake = self.tmp / "fake-claude"
+        fake.write_text("#!/bin/sh\necho '" + json.dumps(rows) + "'\n")
+        fake.chmod(0o755)
+        return {"AIMOST_CLAUDE_BIN": str(fake)}
+
     def aimost(self, *args: str, env: dict = None) -> subprocess.CompletedProcess:
         e = dict(os.environ, PYTHONPATH=SRC, **(env or {}))
         return subprocess.run([sys.executable, "-m", "aimost", *args], capture_output=True, text=True, env=e)

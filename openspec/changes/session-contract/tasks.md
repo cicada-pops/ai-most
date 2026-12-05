@@ -16,8 +16,8 @@ Verify: `AIMOST_IT=0 python3 -m unittest discover -s tests -t tests -k test_adap
 
 ## 2. A background session is refused `cli` in one place (red first) — this repo
 
-- [ ] Write the failing tests first: `tests/test_commands.py` (Mode: `/agent mode <role> cli` and `aimost inbox mode <role> cli` both refuse a live background session with the same reason and leave the label alone; a closed session is not refused; `chat` and `auto` are never refused), `tests/test_inbox.py` (the CLI exit code 3 and the one-line reason).
-- [ ] One function that answers "is the role's live session background" from the list the bridge reads today; `link._mode` and `cli_inbox` call it.
+- [x] Write the failing tests first: `tests/test_commands.py` (Mode: `/agent mode <role> cli` and `aimost inbox mode <role> cli` both refuse a live background session with the same reason and leave the label alone; a closed session is not refused; `chat` and `auto` are never refused), `tests/test_inbox.py` (the CLI exit code 3 and the one-line reason).
+- [x] One function that answers "is the role's live session background" from the list the bridge reads today; `link._mode` and `cli_inbox` call it.
 
 Verify: `AIMOST_IT=0 python3 -m unittest discover -s tests -t tests -k test_commands -k test_inbox` — the check must catch: a `cli` label written for a live background session through the command line, a refusal that differs between the two doors, and a refusal of a closed session.
 

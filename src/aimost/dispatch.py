@@ -268,6 +268,17 @@ def live(agents: list, name: str) -> List[dict]:
     return [a for a in agents if isinstance(a, dict) and a.get("name") == name and a.get("status") is not None]
 
 
+def cli_refusal(role: str, agents: Optional[list] = None) -> Optional[str]:
+    """The one reason a role's live session may not be labelled ``cli``, or None. A background session has no terminal
+    anybody reads; a session that is not live is nobody's to judge, so the label stays the owner's. Both doors —
+    ``aimost inbox mode`` and ``/agent mode`` — ask here."""
+    if agents is None:
+        agents = agents_list() or []
+    if any(a.get("kind") == "background" for a in live(agents, role)):
+        return f"refused: {role} is a background session — in cli mode nobody reads its terminal."
+    return None
+
+
 def status(agents: list, name: str) -> str:
     st = [a.get("status") for a in live(agents, name)]
     if not st:

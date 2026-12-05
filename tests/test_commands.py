@@ -436,6 +436,31 @@ class Mode(IsolatedTest):
         self.assertIn("refused", out)
         self.assertNotEqual(inbox.mode_of("workbench")[1][:5], "label")
 
+    BG = [{"name": "workbench", "kind": "background", "status": "idle"}]
+
+    def test_a_refusal_leaves_the_label_alone(self):
+        from aimost import inbox
+        inbox.set_mode("workbench", "chat")
+        self.assertIn("refused", self.run_mode("cli", agents=self.BG))
+        self.assertEqual(inbox.mode_of("workbench")[0], "chat")
+
+    def test_a_closed_background_session_is_not_refused(self):
+        from aimost import inbox
+        out = self.run_mode("cli", agents=[{"name": "workbench", "kind": "background"}])
+        self.assertNotIn("refused", out)
+        mode, src = inbox.mode_of("workbench")
+        self.assertEqual((mode, src[:5]), ("cli", "label"))
+
+    def test_chat_and_auto_are_never_refused(self):
+        for value in ("chat", "auto"):
+            self.assertNotIn("refused", self.run_mode(value, agents=self.BG))
+
+    def test_both_doors_give_the_same_reason(self):
+        out = self.run_mode("cli", agents=self.BG)
+        r = self.aimost("inbox", "mode", "workbench", "cli", env=self.claude_listing(self.BG))
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertEqual(r.stderr.strip(), out)
+
 
 class Register(Base):
     """``aimost commands register --create`` hands the operator the one value the edge cannot derive: the server's
