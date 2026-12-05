@@ -1342,6 +1342,27 @@ class Requester(IsolatedTest):
         text = "".join(c.args[0] for c in out.write.call_args_list)
         self.assertIn("aimost bot rename ext-ai ai-delegate --local --apply", text)
 
+    def test_bot_drop_prefix_asks(self):
+        """`--drop-prefix --apply` with no admin token posts one `bot-rename` with `drop_prefix` and names the local half."""
+        from aimost import cli_bot, connections, dispatch, services
+        cfg = self.tmp / "config" / "connections"
+        cfg.mkdir(parents=True)
+        (cfg / "c.env").write_text("URL=u\nTEAM=t\nOWNER=ann\nSESSIONS=x\n")
+        conn = {"TEAM": "t", "OWNER": "ann"}
+        req = request.bot_request(conn, "ann-ai-most", "ann", "", (), False, rename="ai-most", drop_prefix=True)
+        self.assertEqual(request.normalize(req)["target"], req["target"], "the requester's form is the executor's")
+        sent = []
+        with mock.patch.object(request, "send", lambda conn, req, **kw: sent.append(req) or "admin: dry run ready, confirmation post x waits for a press."), \
+                mock.patch.object(dispatch, "agents_list", lambda: [{"name": "ai-most", "status": "busy"}]), \
+                mock.patch.object(services, "served", lambda: {}), \
+                mock.patch.object(connections, "bot", lambda c, n: None), \
+                mock.patch("sys.stdout") as out:
+            self.assertEqual(cli_bot.main(["rename", "ai-most", "--drop-prefix", "--apply", "--via", "c"]), 0)
+        self.assertEqual([(r["action"], r["origin"], r["target"]) for r in sent],
+                         [("bot-rename", "ann", {"username": "ann-ai-most", "new_username": "ai-most", "drop_prefix": True})])
+        text = "".join(c.args[0] for c in out.write.call_args_list)
+        self.assertIn("aimost bot rename ai-most --drop-prefix --local --apply", text)
+
     def test_bot_prefix_rename_asks(self):
         conn = {"TEAM": "t", "OWNER": "ann"}
         req = request.bot_request(conn, "", "ann", "", (), False, prefix_rename=("ep", "pn"))

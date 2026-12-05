@@ -15,7 +15,7 @@
 - Verify: `AIMOST_IT=0 python3 -m unittest tests.test_botadmin tests.test_admin -v`, then `python3 -m unittest tests.test_admin_it.BotRename -v` on the disposable Mattermost.
 
 ## 3. The command and the docs
-- [ ] `cli_bot._rename`: `--drop-prefix` takes one name, refuses `--shared`, `--all` and `--owner-id` (exit 2), goes through the admin token, the edge request or `--local` as the single rename does; the docstring and the exit-code list name it.
-- [ ] The plan's residue names the later `--shared` of `bot rm` and `bot rename` for this role, `aimost agents publish`, the edge settings that name the old login and the bot description.
+- [x] `cli_bot._rename`: `--drop-prefix` takes one name, refuses `--shared`, `--all` and `--owner-id` (exit 2), goes through the admin token, the edge request or `--local` as the single rename does; the docstring and the exit-code list name it.
+- [x] The plan's residue names the later `--shared` of `bot rm` and `bot rename` for this role, `aimost agents publish`, the edge settings that name the old login and the bot description.
 - [ ] `openspec archive` at close-out; the glossary needs no new term.
 - Verify: `AIMOST_IT=0 python3 -m unittest tests.test_botadmin tests.test_admin tests.test_openspec_shape tests.test_glossary tests.test_prose_lines -v` and the full suite `AIMOST_IT=0 python3 -m unittest discover -s tests -t tests`.

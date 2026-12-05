@@ -749,6 +749,51 @@ class DropPrefix(RenameBase):
             self.rename(apply=True)
         self.assertEqual((e.exception.code, self.tree(), self.units), (3, before, []))
 
+    def cli(self, *args, admin=True):
+        out, err = io.StringIO(), io.StringIO()
+        env = {"AIMOST_ADMIN_TOKEN": "adm"} if admin else {}
+        with mock.patch.object(cli_bot.mattermost, "api") as api, mock.patch.dict(os.environ, env), \
+                mock.patch.object(cli_bot.botadmin, "admin_token_file", lambda c: None), \
+                mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            api.side_effect = lambda conn, m, p, b=None, token=None: self.chat(m, p, b)
+            rc = cli_bot.main(["rename", *args, "--via", "probe"])
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_cli_plan_sends_nothing(self):
+        before = self.tree()
+        rc, out, _ = self.cli("ext-ai", "--drop-prefix")
+        self.assertEqual((rc, self.chat.writes, self.tree()), (0, [], before))
+        self.assertIn("@ann-ext-ai → @ext-ai", out)
+
+    def test_cli_with_an_admin_token(self):
+        rc, out, err = self.cli("ext-ai", "--drop-prefix", "--apply")
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("ext-ai", self.chat.users)
+        self.assertIn("BOT_SERVICE=ext-ai,ann-review", self.env_file.read_text())
+
+    def test_cli_usage_errors(self):
+        for args in (("ext-ai", "ai-delegate", "--drop-prefix"), ("ext-ai", "--drop-prefix", "--shared"),
+                     ("ext-ai", "--drop-prefix", "--all"), ("ext-ai", "--drop-prefix", "--owner-id", "x"),
+                     ("--drop-prefix",)):
+            before = self.tree()
+            rc, _, _ = self.cli(*args)
+            self.assertEqual((rc, self.chat.writes, self.tree()), (2, [], before), args)
+
+    def test_cli_exit_codes(self):
+        self.assertEqual(self.cli("ann-ext-ai", "--drop-prefix", "--apply")[0], 2)
+        self.chat.bots["b-1"]["owner_id"] = "u-eve"
+        self.assertEqual(self.cli("ext-ai", "--drop-prefix", "--apply")[0], 7)
+        self.chat.bots["b-1"]["owner_id"] = "u-ann"
+        self.chat.users["ext-ai"] = {"id": "u-p", "is_bot": False}
+        self.assertEqual(self.cli("ext-ai", "--drop-prefix", "--apply")[0], 9)
+        self.assertEqual(self.chat.writes, [])
+
+    def test_cli_local_without_a_token_file_names_the_owner_machine(self):
+        botadmin.token_path(self.conn, "ext-ai").unlink()
+        rc, out, _ = self.cli("ext-ai", "--drop-prefix", "--local", "--apply")
+        self.assertEqual(rc, 0)
+        self.assertIn("--drop-prefix --local --apply", out)
+
     def test_a_prefix_option_names_the_prefix(self):
         self.chat.users["ep-ext-ai"] = self.chat.users.pop("ann-ext-ai")
         self.assertIn("@ep-ext-ai → @ext-ai", self.rename(prefix="ep"))

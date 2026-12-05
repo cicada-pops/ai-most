@@ -441,6 +441,22 @@ class BotRename(RenameChain):
         self.assertEqual(self.answers(a)["username"], a["old"], "the token answers the old login again")
         self.assertEqual(self.as_owner("GET", f"/bots/{a['id']}")["display_name"], a["old"])
 
+    def test_drop_prefix_on_a_real_server(self):
+        """A bot with a live token and a channel membership drops its prefix through the edge: the same token answers the
+        bare login, the membership stays (admin spec, "a drop on a real server")."""
+        a = self.bot(f"owner-d{self.sfx}")
+        bare = f"d{self.sfx}"
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cli_bot.main(["rename", bare, "--drop-prefix", "--apply", "--via", "itworld"])
+        self.assertEqual(rc, 0, buf.getvalue())
+        self.assertIn("--drop-prefix --local --apply", buf.getvalue())
+        self.assertIn("✅ done 1 of 1", self.pressed(a["old"]))
+        me = self.answers(a)
+        self.assertEqual((me["id"], me["username"]), (a["id"], bare), "the same token answers the bare login")
+        self.whole(a, bare)
+        self.assertEqual(self.as_owner("GET", f"/users/username/{bare}")["id"], a["id"])
+
 
 class BotPrefixRename(RenameChain):
     def test_batch_on_a_real_server(self):
