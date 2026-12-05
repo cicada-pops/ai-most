@@ -166,7 +166,7 @@ class Story(World):
         self.rec("wake-verdict", 570, src="dispatch", role="alice", data={"result": "not-read", "seconds": 300, "kind": "message"})
         out = self.run_trace(POST)[1]
         last = out.strip().splitlines()[-1]
-        self.assertRegex(last, r"^=> woken at \d\d:\d\d, not read")
+        self.assertRegex(last, r"^=> woken at (\d\d\.\d\d )?\d\d:\d\d, not read")
         self.assertIn("wake-verdict", out)
 
     def test_woken_waiting_for_the_check(self):
@@ -176,7 +176,7 @@ class Story(World):
         self.rec("wake-sent", 50, src="dispatch", role="alice", lines=[1, 1], data={"kind": "resume", "adapter": "claude",
                                                                                       "result": "ok"})
         last = self.run_trace(POST)[1].strip().splitlines()[-1]
-        self.assertRegex(last, r"^=> woken at \d\d:\d\d, waiting for the check")
+        self.assertRegex(last, r"^=> woken at (\d\d\.\d\d )?\d\d:\d\d, waiting for the check")
 
     def test_a_fresh_event_waits_for_the_dispatcher(self):
         self.mode("alice", "chat")
