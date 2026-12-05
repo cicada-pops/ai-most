@@ -1,9 +1,9 @@
 # Tasks — a role's bot loses its owner prefix in place
 
 ## 1. Names and the target rule, red first
-- [ ] `botadmin.drop_names(conn, role, prefix)` returns `(<prefix>-<role>, <role>)`; Refused 2 for a role named with its prefix, for a bare login outside the server's username rule or a reserved one, and for `shared`.
-- [ ] The executor's parse and plan accept the field `drop_prefix` and require the new login to equal the old one without the owner's longest owned prefix; a plain `bot-rename` still refuses a change of prefix.
-- [ ] Tests first, red on the shipped code: the two functions above, and the refusal text of the dry run that `request.refusal` maps to exit codes.
+- [x] `botadmin.drop_names(conn, role, prefix)` returns `(<prefix>-<role>, <role>)`; Refused 2 for a role named with its prefix, for a bare login outside the server's username rule or a reserved one, and for `shared`.
+- [x] The executor's parse and plan accept the field `drop_prefix` and require the new login to equal the old one without the owner's longest owned prefix; a plain `bot-rename` still refuses a change of prefix.
+- [x] Tests first, red on the shipped code: the two functions above, and the refusal text of the dry run that `request.refusal` maps to exit codes.
 - Verify: `AIMOST_IT=0 python3 -m unittest tests.test_botadmin.DropNames tests.test_admin.BotRename -v`
 
 ## 2. The server half and the local half

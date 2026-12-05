@@ -66,6 +66,7 @@ NO_ANSWER = "no answer — see the request thread"
 # The edge's refusal text of a rename dry run → the exit code the local run of the same rename gives (status spec).
 _REFUSED = re.compile(re.escape(executor.REFUSED_AS) + r"(.*)", re.S)
 _CODES = ((9, re.compile(r"is taken|refused as a whole")),
+          (10, re.compile(r"has no prefix to drop")),
           (7, re.compile(r"someone else's|carries no prefix|must keep the prefix|is not @\S+'s|of @\S+ is not ")),
           (10, re.compile(r"owns no bot|is retired")),
           (4, re.compile(r"is not a bot")))

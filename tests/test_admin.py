@@ -389,6 +389,56 @@ class BotRename(World):
         self.refused(self.rename(old="helper", new="ann-helper")[1], "admin token")
         self.assertEqual(c.users[gone]["username"], "ann-gone")
 
+    def drop(self, old="ann-ai-most", new="ai-most", **kw):
+        return self.ask("bot-rename", {"username": old, "new_username": new, "drop_prefix": True}, **kw)
+
+    def test_drop_prefix(self):
+        """Status/admin spec: the prefix comes off, nothing else; the same account answers the bare login."""
+        self.c.users[self.bot_user]["username"] = "ann-ai-most"
+        self.c.bots[self.bot_user]["display_name"] = "ann-ai-most"
+        self.assertIn("dry run ready", self.drop()[1])
+        self.assertEqual(self.patches(), [], "a dry run writes nothing")
+        r = self.press()
+        self.assertIn("✅ done 1 of 1", r["update"]["message"])
+        self.assertEqual(self.c.users[self.bot_user]["username"], "ai-most")
+        with self.assertRaises(Exception):
+            self.c("GET", "/users/username/ann-ai-most")
+        self.assertTrue(self.c.tokens[self.tok]["is_active"])
+        self.assertEqual(self.journal()[-1]["result"], "done")
+
+    def test_drop_prefix_refusals(self):
+        """A drop takes the prefix off and nothing else; an edge without the field refuses the same target."""
+        c = self.c
+        c.users[self.bot_user]["username"] = "ann-ai-most"
+        c.user("helper", bot=True, owner=self.ann)
+        self.refused(self.drop(new="ann-ai-delegate")[1], "exactly")
+        self.refused(self.drop(new="ai-most-2")[1], "exactly")
+        self.refused(self.drop(old="helper", new="helper2")[1], "has no prefix to drop")
+        self.refused(self.drop(new="ai-most-x")[1], "exactly")
+        held = c.user("ai-most")
+        self.refused(self.drop()[1], "taken")
+        c.users[held]["username"] = "someone-else"
+        self.refused(self.rename(old="ann-ai-most", new="ai-most")[1], "must keep the prefix")
+
+    def test_the_longest_owned_prefix_comes_off(self):
+        """The owner's login `ann` and a held `ann-ep`: the drop of `ann-ep-x` is `x`, not `ep-x`."""
+        self.c.user("ann-ep-review", bot=True, owner=self.ann)
+        (self.tmp / "state").mkdir(exist_ok=True)
+        (self.tmp / "state" / "journal.jsonl").write_text(json.dumps(
+            {"at": 1, "action": "bot-prefix-claim", "origin": "ann", "token": "ann-ep", "result": "done"}) + "\n")
+        self.refused(self.drop(old="ann-ep-review", new="ep-review")[1], "exactly")
+        self.assertIn("dry run ready", self.drop(old="ann-ep-review", new="review")[1])
+
+    def test_a_refusal_has_its_exit_code(self):
+        """Drift guard: the drop's refusals through the CLI's reading of them (``request.refusal``)."""
+        said = lambda text: f"admin: request {'p' * 26} in ~log; edge: {text}"
+        self.c.users[self.bot_user]["username"] = "ann-ai-most"
+        self.c.user("helper", bot=True, owner=self.ann)
+        self.assertEqual(request.refusal(said(self.drop(old="helper", new="h")[1]))[0], 10, "no prefix to drop")
+        self.assertEqual(request.refusal(said(self.rename(old="ann-ai-most", new="ai-most")[1]))[0], 7,
+                         "an edge that does not know the field")
+        self.assertEqual(request.refusal(said(self.drop(new="ann-x")[1]))[0], 2)
+
     def test_server_name_rules(self):
         """The probe of group 0: the server also refuses a leading, trailing or doubled dot; lower-case only."""
         def form(new):

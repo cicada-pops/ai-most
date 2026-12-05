@@ -101,7 +101,7 @@ bot-create              target {"team", "username", "owner", "display_name"?, "d
 bot-prefix-claim        target {"token", "claimant", "claimant_id"} — reserve a short bot-name prefix for the claimant; bound in the journal, it changes no chat object
 bot-enable              target {"username"} — enable a disabled bot of the asker (or, for a person named in the list, of the edge owner); live tokens are revoked first
 bot-delete              target {"username"} — retire the asker's own bot (or, for a person named in the list, of the edge owner): live tokens are revoked first, then the bot is disabled — the server's delete; a rollback re-enables it without the tokens
-bot-rename              target {"username", "new_username"} — rename the asker's own enabled bot in place (or, for a person named in the list, of the edge owner), keeping the prefix of the old name; id, tokens, posts and channels stay; a rollback renames it back
+bot-rename              target {"username", "new_username"[, "drop_prefix": true]} — rename the asker's own enabled bot in place (or, for a person named in the list, of the edge owner), keeping the prefix of the old name, or with drop_prefix removing the owner's prefix and nothing else; id, tokens, posts and channels stay; a rollback renames it back
 bot-prefix-rename       target {"owner", "prefix", "new_prefix"} — move every bot of the owner (the asker, or for a person named in the list the edge owner), enabled or disabled, from `<prefix>-<rest>` to `<new_prefix>-<rest>` at once; the batch is read from the server, a disabled bot stays disabled; a rollback renames them all back
 user-invite             target {"team", "login", "email", "role": "member", "channels": [public…≤10]} — create a person with a one-time password, add them to the team and the channels; only from the edge's own `/user invite` request, the asker is named in the list (not `*`) and does not press their own card; no rollback"""
 
@@ -284,7 +284,10 @@ def validate(req, origins: Optional[Dict[str, Tuple[str, ...]]] = None):
         if new in RESERVED_LOGINS or new.endswith(".") or ".." in new:
             raise Refused(f"{code(new, 64)} is outside the username rule: 1 to 64 of a-z0-9._-, no dot at an end or doubled, "
                           f"not {', '.join(RESERVED_LOGINS)}")
-        return a, {"username": old, "new_username": new}
+        drop = t.get("drop_prefix")
+        if drop not in (None, True):
+            raise Refused("drop_prefix is true or absent")
+        return a, {"username": old, "new_username": new, **({"drop_prefix": True} if drop else {})}
     if a == "bot-prefix-rename":
         old, new = one("prefix"), one("new_prefix")
         if old == new:
@@ -978,9 +981,15 @@ class Admin:
             raise Refused(f"the bot @{old} is retired: enable it first")
         owner_login = self._uname(own, names)
         pre = self._owned_prefix(owner_login, old)
+        drop = bool(t.get("drop_prefix"))
+        if not pre and drop:
+            raise Refused(f"@{old} has no prefix to drop: no prefix of its owner @{owner_login} leads its name")
         if not pre:
             raise Refused(f"@{old} carries no prefix of its owner @{owner_login}: rename it with an admin token")
-        if not new.startswith(pre + "-"):
+        if drop and new != old[len(pre) + 1:]:
+            raise Refused(f"a drop takes the prefix `{pre}-` off and nothing else: the new name is exactly "
+                          f"`{old[len(pre) + 1:]}`")
+        if not drop and not new.startswith(pre + "-"):
             raise Refused(f"the new name must keep the prefix `{pre}-` of the old one: a bot never moves to another "
                           "prefix by itself")
         if not self.gone("GET", f"/users/username/{new}"):

@@ -300,10 +300,28 @@ def rename_names(conn: Connection, old: str, new: str, shared: bool = False, pre
     nl = bot_name(conn, new, shared, "", prefix)
     if old == new or ol == nl:
         raise Refused(2, f"the new name is the old one ({old}) — nothing to rename")
+    _check_login(nl)
+    return ol, nl
+
+
+def _check_login(nl: str) -> None:
     if (not _LOGIN_RULE.match(nl) or nl in RESERVED_LOGINS or nl.startswith(".") or nl.endswith(".") or ".." in nl):
         raise Refused(2, f"@{nl} is outside the chat's username rule: 1 to 64 of a-z0-9._-, no dot at an end or doubled, "
                          f"not {', '.join(RESERVED_LOGINS)}")
-    return ol, nl
+
+
+def drop_names(conn: Connection, role: str, prefix: str = "", shared: bool = False) -> Tuple[str, str]:
+    """The two logins of a prefix drop: ``(<prefix>-<role>, <role>)``. Refused(2) for ``shared``, a role named with its
+    prefix (its name changes with the prefix: the single rename with ``--shared`` does that), a bare login outside the
+    server's username rule or a reserved one."""
+    if shared:
+        raise Refused(2, "--shared and --drop-prefix do not go together: a shared bot has no prefix to drop")
+    ol = bot_name(conn, role, False, "", prefix)
+    if ol == role:
+        raise Refused(2, f"the role {role} is named with its prefix: it loses its name with the prefix — "
+                         f"`aimost bot rename {role} <bare name> --shared`, with its session ended")
+    _check_login(role)
+    return ol, role
 
 
 def _record_path(old: str) -> Path:

@@ -322,6 +322,33 @@ class Rm(IsolatedTest):
         self.assertEqual(p.read_text(), "SESSIONS=\n")
 
 
+class DropNames(IsolatedTest):
+    """``drop_names``: the two logins of a prefix drop (status spec, "The owner drops a role bot's prefix in place")."""
+
+    def setUp(self):
+        super().setUp()
+        self.conn = {"NAME": "probe", "OWNER": "ann", "TEAM": "t"}
+
+    def test_the_prefixed_login_and_the_bare_one(self):
+        self.assertEqual(botadmin.drop_names(self.conn, "ai-most", ""), ("ann-ai-most", "ai-most"))
+        self.assertEqual(botadmin.drop_names(self.conn, "review", "ep"), ("ep-review", "review"))
+
+    def test_refusals_are_exit_2(self):
+        for role, prefix, word in (("ann-ai-most", "", "rename ann-ai-most"), ("ep-review", "ep", "--shared"),
+                                   ("channel", "", "username rule"), ("system", "", "username rule"),
+                                   ("Bad_Role", "", "bad role name")):
+            with self.assertRaises(botadmin.Refused, msg=role) as e:
+                botadmin.drop_names(self.conn, role, prefix)
+            self.assertEqual(e.exception.code, 2, role)
+            self.assertIn(word, str(e.exception), role)
+        with self.assertRaises(botadmin.Refused) as e:
+            botadmin.drop_names(self.conn, "ai-most", "", shared=True)
+        self.assertEqual(e.exception.code, 2)
+        with self.assertRaises(botadmin.Refused) as e:
+            botadmin.drop_names({"NAME": "probe", "TEAM": "t"}, "ai-most", "")
+        self.assertEqual(e.exception.code, 2, "no OWNER and no --prefix: nothing to drop")
+
+
 class FakeChat:
     """Just what a rename reads and writes: users by login, bots by id, a log of the writes."""
 
