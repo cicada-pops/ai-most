@@ -160,10 +160,11 @@ The mapping role to bot is the bridge's and no other tool writes it (Q12).
 The plugin's `name` is the same string; the plugin's own "role" (the agent definition passed as `--agent`) is a different thing that the bridge never sees and never uses as a key.
 Where the plugin and the bridge must agree, they agree on the session's name.
 
-### D7. The lifecycle words are a setting
+### D7. The lifecycle words are the harness's, and the owner adds to them
 
 `turn_origin.LIFECYCLE` is the plugin's vocabulary written into the bridge.
-The list becomes a setting: `<config>/lifecycle`, one command name per line, with `AIMOST_LIFECYCLE` (space-separated names) over it, and today's three (`wake-up`, `compact`, `self-compact`) when neither is set (Q8).
+Lifecycle commands differ by harness (a check of four harnesses on 05.12: Claude Code and Codex type `/compact`, pi also `/new` and `/resume`, opencode compacts through its server and types nothing), so the bridge does not own the list: the bundled adapter of each harness names its commands in a module constant `LIFECYCLE`, read by the hook of that harness without calling the adapter (the hook rule of D5), and an adapter without one gets today's three (`wake-up`, `compact`, `self-compact`).
+The owner's setting adds commands — `<config>/lifecycle`, one command name per line, and `AIMOST_LIFECYCLE`, space-separated — and never replaces the harness's: a file that named only a plugin's new command and so dropped `/wake-up` would make a self-compacted session's `/wake-up` count as the owner typing, and its next question would wait in a terminal nobody reads (Q8).
 The plugin's release notes tell its users to list a command it adds; nothing changes in behaviour by default.
 
 ### D8. `cli` for a background session is refused in one place
@@ -232,7 +233,7 @@ Each default below was taken on 05.12 and awaits the owner's answer.
 - Q7. How long may an adapter keep one answer of the session list?
   Default taken 05.12: the bundled adapter keeps it `AIMOST_LIVE_TTL_S` (10 s); a third-party adapter is bounded per call and may cache as it likes.
 - Q8. Where does the list of lifecycle words live?
-  Default taken 05.12: `<config>/lifecycle` and `AIMOST_LIFECYCLE`, today's three as the default.
+  Answered 05.12 by the owner: the harness's adapter names its commands, `<config>/lifecycle` and `AIMOST_LIFECYCLE` add to them and never replace them (D7).
 - Q9. Does `claude --bg --resume <id>` without `--agent` keep the session's agent definition?
   Not checked.
   Default taken 05.12: the bundled `wake` stays as it is (no `--agent`); the plugin's adapter passes the agent its recipe records; the answer decides whether the bundled adapter needs a fix of its own, found by a run on a live session before group 6.
