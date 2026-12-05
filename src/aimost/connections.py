@@ -125,9 +125,9 @@ def _find_transcripts(needle: str) -> List[Path]:
     return hits
 
 
-def latest_title(p: Path) -> Optional[str]:
-    """The last custom title recorded in a transcript (a rename appends a new record): the tail first, the whole
-    file only when the tail holds none."""
+def latest_title(p: Path, tail_bytes: Optional[int] = None) -> Optional[str]:
+    """The last custom title recorded in a transcript (a rename appends a new record): the tail first; when the tail
+    holds none, a line search for the title records only (``grep``, else a streaming scan) — memory stays at one line."""
     def last(lines) -> Optional[str]:
         title = None
         for line in lines:
@@ -141,9 +141,16 @@ def latest_title(p: Path) -> Optional[str]:
                 title = rec["customTitle"]
         return title
     try:
-        t = last(tail_lines(p))
+        t = last(tail_lines(p, tail_bytes))
         if t:
             return t
+        try:
+            with subprocess.Popen(["grep", "-aF", '"custom-title"', str(p)], stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, text=True, errors="replace") as g:
+                t = last(g.stdout)
+            return t
+        except FileNotFoundError:
+            pass
         with open(p, encoding="utf-8", errors="replace") as f:
             return last(f)
     except OSError:

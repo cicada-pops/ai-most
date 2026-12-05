@@ -129,6 +129,24 @@ class SessionCwd(Conf):
         self.renamed("-old", "s1", ["r", "other"], "/old")
         self.assertIsNone(cn.session_cwd("r"))
 
+    def test_the_last_title_wins_beyond_the_tail_window(self):
+        d = self.claude / "projects" / "-far"
+        d.mkdir(parents=True)
+        recs = [{"type": "custom-title", "customTitle": "first"}, {"type": "custom-title", "customTitle": "r"}]
+        recs += [{"type": "assistant", "text": "x" * 200}] * 50
+        p = d / "s1.jsonl"
+        p.write_text("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in recs))
+        self.assertEqual(cn.latest_title(p, tail_bytes=1000), "r")
+        self.assertEqual(cn.latest_title(p), "r")
+
+    def test_an_empty_title_record_is_ignored(self):
+        d = self.claude / "projects" / "-e"
+        d.mkdir(parents=True)
+        recs = [{"type": "custom-title", "customTitle": "r"}, {"type": "custom-title", "customTitle": ""}]
+        p = d / "s1.jsonl"
+        p.write_text("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in recs))
+        self.assertEqual(cn.latest_title(p), "r")
+
     def test_cached_in_memory_and_on_disk(self):
         self.transcript("-a", "s1", "r", cwd="/a")
         self.assertEqual(cn.session_cwd("r"), "/a")
