@@ -58,7 +58,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
-from . import activity, adapters, connections, inbox, paths, trace, turn_origin
+from . import activity, adapters, claude_store, connections, inbox, paths, trace, turn_origin
 
 MODEL_RE = re.compile(r"^[a-z0-9][a-z0-9.-]*$")
 
@@ -245,20 +245,9 @@ def wake_entries() -> Dict[str, dict]:
 
 # ── sessions ───────────────────────────────────────────────────────────────────────────────────────────────────────────
 def agents_list(timeout: float = 20) -> Optional[list]:
-    """``claude agents --json``; [] without Claude Code (only command wakes then), None if it did not answer."""
-    try:
-        r = subprocess.run([claude_bin(), "agents", "--json"], capture_output=True, text=True, timeout=timeout)
-    except FileNotFoundError:
-        return []
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if r.returncode != 0:
-        return None
-    try:
-        a = json.loads(r.stdout or "[]")
-    except ValueError:
-        return None
-    return a if isinstance(a, list) else None
+    """``claude agents --json`` (read by ``claude_store``; this name stays for the many callers that ask the dispatcher);
+    [] without Claude Code (only command wakes then), None if it did not answer."""
+    return claude_store.agents_list(claude_bin(), timeout)
 
 
 def live(agents: list, name: str) -> List[dict]:
@@ -284,15 +273,6 @@ def status(agents: list, name: str) -> str:
     if "waiting" in st:
         return "waiting"
     return "idle" if "idle" in st else "busy"
-
-
-def _projects() -> Path:
-    return connections._claude_root() / "projects"
-
-
-def transcript_of(sid: str) -> Optional[Path]:
-    hits = sorted(_projects().glob(f"*/{sid}.jsonl")) if sid else []
-    return hits[0] if hits else None
 
 
 # ── running a wake ─────────────────────────────────────────────────────────────────────────────────────────────────────

@@ -36,7 +36,7 @@ import time
 from pathlib import Path
 from typing import Iterable, List, Optional
 
-from . import connections, heartbeat, hours, mattermost, paths
+from . import claude_store, connections, heartbeat, hours, mattermost, paths
 from .names import P
 
 SHOW = 6
@@ -390,12 +390,6 @@ def status_sync(agents: List[dict]) -> None:
 
 
 # ── a session waiting for a person ─────────────────────────────────────────────────────────────────────────────────────
-def _transcript(session_id: str) -> str:
-    for f in connections._claude_root().glob(f"projects/*/{session_id}.jsonl"):
-        return str(f)
-    return ""
-
-
 def _pending_confirmation(name: str, now: float) -> str:
     """The action of the role's newest confirmation the owner has not pressed (within its TTL), or ""."""
     from . import confirm, inbox   # both reach back into activity — imported on use
@@ -424,9 +418,9 @@ def waiting_reason(name: str, sid: str, waiting_for: str, now: Optional[float] =
     if act:
         return f"for your approval of `{act}`", "", "The buttons to press are in the chat."
     from . import turn_origin
-    tp = _transcript(sid)
+    tp = claude_store.transcript_of(sid)
     if tp:
-        recs = turn_origin.tail(tp)
+        recs = turn_origin.tail(str(tp))
         i = turn_origin.turn_start(recs)
         if i is not None and turn_origin.classify(recs[i]) in ("peer", "wake"):
             m = re.search(r'from-name="([^"]+)"', turn_origin._text(recs[i]))
@@ -439,11 +433,12 @@ def waiting_reason(name: str, sid: str, waiting_for: str, now: Optional[float] =
 
 def last_action(session_id: str) -> str:
     """What the session wants to do: the description (or start of the command) of the last tool call in its transcript."""
-    for f in connections._claude_root().glob(f"projects/*/{session_id}.jsonl"):
+    f = claude_store.transcript_of(session_id)
+    if f:
         try:
-            lines = connections.tail_lines(f)[-200:]    # the tail only: transcripts grow to hundreds of MB
+            lines = claude_store.tail_lines(f)[-200:]    # the tail only: transcripts grow to hundreds of MB
         except OSError:
-            continue
+            lines = []
         for ln in reversed(lines):
             try:
                 r = json.loads(ln)

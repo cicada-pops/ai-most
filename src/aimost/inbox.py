@@ -30,7 +30,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
-from . import connections, hours, paths, trace
+from . import claude_store, connections, hours, paths, trace
 
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
 THREAD_RE = re.compile(r"^[a-z0-9]{20,32}$")
@@ -509,57 +509,12 @@ def set_mode(role: str, value: str, if_unset: bool = False, directory: Optional[
 
 
 # ── session name ───────────────────────────────────────────────────────────────────────────────────────────────────────
-def transcript_of(session_id: str) -> Optional[str]:
-    """Path of the Claude Code session's transcript, None — not found."""
-    root = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.path.expanduser("~"), ".claude")
-    hits = sorted(glob.glob(os.path.join(root, "projects", "*", f"{session_id}.jsonl")))
-    return hits[0] if hits else None
-
-
-def title_since(path: str, off: int) -> Tuple[Optional[str], int]:
-    """The last custom title in the transcript after byte ``off`` → (title or None, offset after the last whole line)."""
-    title = None
-    with open(path, "rb") as f:
-        f.seek(off)
-        for line in f:
-            if not line.endswith(b"\n"):
-                break  # a line being written: read it next time
-            off += len(line)
-            if b'"custom-title"' not in line:
-                continue
-            try:
-                rec = json.loads(line)
-            except ValueError:
-                continue
-            if rec.get("type") == "custom-title" and rec.get("customTitle"):
-                title = rec["customTitle"]
-    return title, off
-
-
 def session_name(session_id: str = "") -> Optional[str]:
     """The role name: ``AIMOST_ROLE`` if set at launch (Codex has no /rename), else the last custom title of the
-    Claude Code session's transcript."""
+    Claude Code session's transcript (read by ``claude_store``, incrementally)."""
     if os.environ.get("AIMOST_ROLE"):
         return os.environ["AIMOST_ROLE"]
-    sid = session_id or os.environ.get("CLAUDE_CODE_SESSION_ID", "")
-    if not sid:
-        return None
-    root = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.path.expanduser("~"), ".claude")
-    hits = sorted(glob.glob(os.path.join(root, "projects", "*", f"{sid}.jsonl")))
-    if not hits:
-        return None
-    title = None
-    with open(hits[0], encoding="utf-8") as f:
-        for line in f:
-            if '"custom-title"' not in line:
-                continue
-            try:
-                rec = json.loads(line)
-            except ValueError:
-                continue
-            if rec.get("type") == "custom-title" and rec.get("customTitle"):
-                title = rec["customTitle"]
-    return title
+    return claude_store.title(session_id or os.environ.get("CLAUDE_CODE_SESSION_ID", ""))
 
 
 def _default_listeners() -> None:

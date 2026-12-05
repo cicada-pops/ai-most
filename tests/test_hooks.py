@@ -16,7 +16,7 @@ from unittest import mock
 from fakes import SessionTest
 from helpers import SRC
 
-from aimost import confirm, hooks, inbox, paths, trace
+from aimost import claude_store, confirm, hooks, inbox, paths, trace
 
 
 class HookTest(SessionTest):
@@ -96,8 +96,45 @@ class RoleName(HookTest):
         # never let an OSError reach the guard and block the tool call
         self.assertEqual(hooks.role_of(self.sid), self.ROLE)              # fills the cache
         self.append(self.sid, {"type": "user", "message": "x"})           # the next read will enter title_since
-        with mock.patch.object(hooks.inbox, "title_since", side_effect=OSError("rotated")):
+        with mock.patch.object(claude_store, "title_since", side_effect=OSError("rotated")):
             self.assertEqual(hooks.role_of(self.sid), self.ROLE)
+
+    def test_the_title_is_read_once_and_then_only_what_was_appended(self):
+        # group 7: a title read from the whole transcript on every tool call is what the cache exists to prevent
+        real = claude_store.title_since
+        with mock.patch.object(claude_store, "title_since", wraps=real) as read:
+            self.assertEqual(hooks.role_of(self.sid), self.ROLE)
+            self.assertEqual(hooks.role_of(self.sid), self.ROLE)
+            self.assertEqual(read.call_count, 1, "an unchanged transcript is not read again")
+            first_end = os.path.getsize(self.transcript(self.sid))
+            self.append(self.sid, {"type": "user", "message": "x"})
+            self.assertEqual(hooks.role_of(self.sid), self.ROLE)
+            self.assertEqual(read.call_args[0][1], first_end, "the read starts where the last one ended, not at 0")
+
+    def test_the_cache_survives_a_rename_and_the_next_call_reads_only_the_tail(self):
+        real = claude_store.title_since
+        self.assertEqual(hooks.role_of(self.sid), self.ROLE)
+        self.append(self.sid, {"type": "custom-title", "customTitle": "renamed", "sessionId": self.sid})
+        with mock.patch.object(claude_store, "title_since", wraps=real) as read:
+            self.assertEqual(hooks.role_of(self.sid), "renamed")
+            end = os.path.getsize(self.transcript(self.sid))
+            self.assertEqual(hooks.role_of(self.sid), "renamed")
+            self.assertEqual(read.call_count, 1, "the renamed title is cached: no second read")
+        cached = json.loads((paths.inbox_dir() / ".names" / self.sid).read_text())
+        self.assertEqual((cached["name"], cached["off"]), ("renamed", end))
+
+    def test_the_role_variable_wins_and_nothing_is_read(self):
+        os.environ["AIMOST_ROLE"] = "from-env"
+        self.addCleanup(os.environ.pop, "AIMOST_ROLE", None)
+        with mock.patch.object(claude_store, "transcript_of", side_effect=AssertionError("read")), \
+                mock.patch.object(claude_store, "title_since", side_effect=AssertionError("read")):
+            self.assertEqual(hooks.role_of(self.sid), "from-env")
+            self.assertEqual(inbox.session_name(self.sid), "from-env")
+
+    def test_the_session_name_of_the_cli_is_the_cached_title_too(self):
+        self.append(self.sid, {"type": "custom-title", "customTitle": "other-name", "sessionId": self.sid})
+        self.assertEqual(inbox.session_name(self.sid), "other-name")
+        self.assertEqual((paths.inbox_dir() / ".names" / self.sid).is_file(), True, "the same cache, one reader")
 
     def test_a_killed_hook_leaves_no_temp_files(self):
         cache = paths.inbox_dir() / ".names"
