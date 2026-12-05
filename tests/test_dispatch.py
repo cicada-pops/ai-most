@@ -480,12 +480,43 @@ class Wake(DispatchTest):
     def test_activity_gets_the_session_list(self):
         from unittest import mock
         from aimost import activity
-        agents = [{"name": "steward", "sessionId": "SID-1", "status": "waiting"}]
-        self.set_agents(agents)
+        self.set_agents([{"name": "steward", "sessionId": "SID-1", "status": "waiting", "waitingFor": "permission",
+                          "kind": "background", "cwd": "/w"}])
+        rows = [{"name": "steward", "status": "waiting", "waiting_for": "permission", "cwd": "/w", "background": True,
+                 "role_session": False, "session_id": "SID-1"}]
         with mock.patch.object(activity, "status_sync") as ss, mock.patch.object(activity, "waiting_notify") as wn:
             self.once()
-        ss.assert_called_once_with(agents)
-        wn.assert_called_once_with(agents)
+        ss.assert_called_once_with(rows)
+        wn.assert_called_once_with(rows)
+
+    def test_activity_gets_the_rows_of_the_adapter_not_the_raw_list(self):
+        from unittest import mock
+        from aimost import activity
+        self.set_agents([{"name": "steward", "sessionId": "SID-1", "status": "waiting"}])   # the raw list: not read
+        self.shadow_claude("def sessions():\n    return [{'name': 'steward', 'status': 'busy'}]\n")
+        with mock.patch.object(activity, "status_sync") as ss, mock.patch.object(activity, "waiting_notify") as wn:
+            self.once()
+        ss.assert_called_once_with([{"name": "steward", "status": "busy"}])
+        wn.assert_called_once_with([{"name": "steward", "status": "busy"}])
+
+    def test_an_adapter_without_sessions_has_no_status_and_no_reminder_and_no_error(self):
+        from unittest import mock
+        from aimost import activity
+        self.set_agents([{"name": "steward", "sessionId": "SID-1", "status": "waiting"}])
+        self.shadow_claude("def agents():\n    return [{'name': 'steward', 'status': 'waiting'}]\n")
+        with mock.patch.object(activity, "status_sync") as ss, mock.patch.object(activity, "waiting_notify") as wn:
+            self.once()
+        ss.assert_not_called()
+        wn.assert_not_called()
+        self.assertNotIn("sessions", self.dlog())   # the role is left to its own wake; the list is no error
+
+    def test_a_sessions_that_raises_leaves_the_pass_standing(self):
+        from unittest import mock
+        from aimost import activity
+        self.shadow_claude("def sessions():\n    raise RuntimeError('boom')\n")
+        with mock.patch.object(activity, "status_sync") as ss:
+            self.once()
+        ss.assert_not_called()
 
     def test_waiting_for_permission_not_woken(self):
         os.utime(self.transcript("SID-1"), (time.time() - 3600,) * 2)
@@ -1222,6 +1253,43 @@ class CliMode(DispatchTest):
             self.once()
         self.assertEqual(self.n("named 'idler'"), 1)
         self.assertEqual(inbox.mode_of("idler")[0], "chat")
+
+
+class CliModeRows(DispatchTest):
+    """delivery spec, "Session mode": the `chat` default of an unlabelled live session comes from the adapter's row
+    (`background`, `role_session`), not from the raw list or the transcript."""
+
+    def setUp(self):
+        super().setUp()
+        self.box.unread(ack=True)
+        self.ghost = inbox.Inbox("ghost")
+        self.ghost.put("job")
+
+    def rows(self, row):
+        self.shadow_claude(f"def sessions():\n    return [{row!r}]\n")
+
+    def test_a_background_row_without_a_label_becomes_chat(self):
+        self.rows({"name": "ghost", "status": "idle", "background": True, "role_session": False})
+        self.once()
+        self.assertEqual(inbox.mode_of("ghost")[0], "chat")
+
+    def test_a_role_session_row_without_a_label_becomes_chat(self):
+        self.rows({"name": "ghost", "status": "idle", "background": False, "role_session": True})
+        self.once()
+        self.assertEqual(inbox.mode_of("ghost")[0], "chat")
+
+    def test_a_plain_row_stays_cli_whatever_the_raw_list_says(self):
+        self.set_agents([{"name": "ghost", "sessionId": "x", "status": "idle", "kind": "background"}])
+        self.rows({"name": "ghost", "status": "idle", "background": False, "role_session": False})
+        self.once()
+        self.assertEqual(inbox.mode_of("ghost")[0], "cli")
+
+    def test_the_dispatcher_does_not_sniff_the_transcript(self):
+        g = self.session("ghost")
+        self.append(g, {"type": "agent-setting", "agentSetting": "devops", "sessionId": g})
+        self.shadow_claude("def sessions():\n    return [{'name': 'ghost', 'status': 'idle'}]\n")
+        self.once()
+        self.assertEqual(inbox.mode_of("ghost")[0], "cli")
 
 
 class CliPeerWake(DispatchTest):

@@ -909,7 +909,7 @@ def _mode(link: "Link", role: str, payload: dict, caller_role: str) -> str:
             return "mode is cli, chat or auto: `/agent mode <role> cli|chat|auto`."
         if value == "cli":
             from . import dispatch
-            reason = dispatch.cli_refusal(role, dispatch.agents_list() or [])
+            reason = dispatch.cli_refusal(role)
             if reason:
                 return reason
         inbox.set_mode(role, value)

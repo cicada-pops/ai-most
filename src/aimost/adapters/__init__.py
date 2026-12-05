@@ -105,6 +105,22 @@ def has_live(mod: ModuleType) -> bool:
     return callable(getattr(mod, "live", None))
 
 
+def sessions_of(mod: ModuleType, timeout: float) -> Optional[list]:
+    """The rows of the adapter's ``sessions()``, bounded: [] when it has none (a shape of its harness — no bot status,
+    no waiting reminder, no ``chat`` default); None when it did not answer (raised, hung, or not a list). A row that is
+    not a dict with a name is dropped; fields the bridge does not know ride along unread."""
+    fn = getattr(mod, "sessions", None)
+    if not callable(fn):
+        return []
+    try:
+        got = bounded(fn, timeout, "sessions()")
+    except (Exception, SystemExit):
+        return None
+    if not isinstance(got, list):
+        return None
+    return [r for r in got if isinstance(r, dict) and isinstance(r.get("name"), str) and r["name"]]
+
+
 def resolve(name: str) -> Optional[Dict[str, bool]]:
     """What the writer needs to know: ``{"live": bool}`` for an adapter that loads, else None."""
     try:

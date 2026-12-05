@@ -353,6 +353,42 @@ class ClaudeAdapter(AdapterTest):
         self.assertEqual(mod.live("a"), "idle")
         self.assertEqual(mod.live("b"), "none")
 
+    def test_sessions_are_neutral_rows_of_the_live_sessions(self):
+        self.fake_claude([
+            {"name": "a", "status": "waiting", "waitingFor": "permission", "sessionId": "x", "cwd": "/w",
+             "kind": "background", "extra": 1},
+            {"name": "b", "status": "idle", "sessionId": "y", "kind": "interactive"},
+            {"name": "old", "sessionId": "z"}])   # a finished background session stays listed without a status
+        rows = adapters.load("claude").sessions()
+        self.assertEqual(rows[0], {"name": "a", "status": "waiting", "waiting_for": "permission", "cwd": "/w",
+                                   "background": True, "role_session": False, "session_id": "x"})
+        self.assertEqual([r["name"] for r in rows], ["a", "b"])
+        self.assertEqual((rows[1]["background"], rows[1]["waiting_for"], rows[1]["cwd"]), (False, "", ""))
+
+    def test_sessions_know_a_role_session_by_its_transcript(self):
+        r = self.session("idler", sid="SID-R")
+        self.append(r, {"type": "agent-setting", "agentSetting": "devops", "sessionId": r})
+        p = self.session("plain", sid="SID-P")
+        self.fake_claude([{"name": "idler", "status": "idle", "sessionId": r},
+                          {"name": "plain", "status": "idle", "sessionId": p}])
+        rows = {x["name"]: x for x in adapters.load("claude").sessions()}
+        self.assertEqual((rows["idler"]["role_session"], rows["plain"]["role_session"]), (True, False))
+
+    def test_sessions_none_when_the_query_did_not_answer(self):
+        self.fake_claude()
+        (self.tmp / "claude" / "claude").write_text("#!/bin/sh\nexit 1\n")
+        self.assertIsNone(adapters.load("claude").sessions())
+
+    def test_sessions_come_from_the_one_snapshot_of_live(self):
+        exe = self.fake_claude([{"name": "a", "status": "idle", "sessionId": "x"}])
+        exe.write_text('#!/bin/sh\nd=$(dirname "$0")\nif [ "$1" = agents ]; then echo q >> "$d/agents-calls"; '
+                       'cat "$d/agents.json"; fi\n')
+        os.environ["AIMOST_LIVE_TTL_S"] = "60"
+        mod = adapters.load("claude")
+        mod.live("a")
+        mod.sessions()
+        self.assertEqual((self.tmp / "claude" / "agents-calls").read_text().count("q"), 1)
+
     def agents_calls(self):
         exe = self.tmp / "claude" / "claude"
         exe.write_text('#!/bin/sh\nd=$(dirname "$0")\nif [ "$1" = agents ]; then echo q >> "$d/agents-calls"; '

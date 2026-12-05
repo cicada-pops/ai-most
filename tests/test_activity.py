@@ -59,7 +59,7 @@ class Offline(IsolatedTest):
 
     def test_states_waiting_wins(self):
         state, why = activity._states([{"name": "a", "status": "busy"}, {"name": "a", "status": "waiting",
-                                                                         "waitingFor": "permission"},
+                                                                         "waiting_for": "permission"},
                                        {"name": "b", "status": None}, {"name": "c", "status": "idle"}])
         self.assertEqual(state, {"a": "waiting", "c": "idle"})
         self.assertEqual(activity.status_of("a", "waiting", why["a"]), ("raised_hand", "waiting for permission"))
@@ -124,6 +124,55 @@ class Offline(IsolatedTest):
         self.assertEqual(connections.tail_lines(d / "s2.jsonl", 4096)[-1], new, "the cut first line is dropped")
         self.assertTrue(connections.file_has(d / "s2.jsonl", '"name": "Old"'))
         self.assertFalse(connections.file_has(d / "s2.jsonl", "agentSetting"))
+
+
+class SessionRows(IsolatedTest):
+    """Group 6b: the bot status and the waiting reminder are computed from the neutral rows of the `claude` adapter's
+    `sessions()`, never from the raw `claude agents --json` list."""
+
+    RAW = """
+def agents():
+    return [{"name": "a", "status": "idle", "sessionId": "raw-1"}]
+"""
+
+    def test_the_list_is_the_rows_of_sessions_not_the_raw_agents(self):
+        from aimost import dispatch
+        self.shadow_claude(self.RAW + """
+def sessions():
+    return [{"name": "a", "status": "busy", "waiting_for": "", "cwd": "/w", "background": False,
+             "role_session": False, "future_field": 1}]
+""")
+        rows = dispatch._session_list()
+        self.assertEqual([r["status"] for r in rows], ["busy"])
+        self.assertEqual(activity._states(rows)[0], {"a": "busy"})
+
+    def test_an_adapter_without_sessions_gives_no_status_and_no_error(self):
+        from aimost import dispatch
+        self.shadow_claude(self.RAW)
+        self.assertEqual(dispatch._session_list(), [])
+        activity.status_sync([])
+        activity.waiting_notify([])
+
+    def test_a_sessions_that_raises_or_answers_wrongly_is_no_answer(self):
+        from aimost import dispatch
+        self.shadow_claude("def sessions():\n    raise RuntimeError('x')\n")
+        self.assertIsNone(dispatch._session_list())
+        self.shadow_claude("def sessions():\n    return 'not a list'\n")
+        self.assertIsNone(dispatch._session_list())
+
+    def test_rows_without_a_name_and_unknown_fields_are_ignored(self):
+        from aimost import dispatch
+        self.shadow_claude("def sessions():\n    return [{'status': 'busy'}, 5, {'name': 'b', 'status': 'idle', 'z': 1}]\n")
+        self.assertEqual([r["name"] for r in dispatch._session_list()], ["b"])
+
+    def test_waiting_for_is_the_rows_field(self):
+        state, why = activity._states([{"name": "a", "status": "waiting", "waiting_for": "permission"}])
+        self.assertEqual((state["a"], why["a"]), ("waiting", "permission"))
+
+    def test_a_row_with_no_known_status_is_off(self):
+        state, _ = activity._states([{"name": "a", "status": None}, {"name": "b", "status": "odd"}])
+        self.assertNotIn("a", state)
+        self.assertNotIn("b", state)
 
 
 @requires_mattermost
@@ -219,13 +268,13 @@ class Real(IsolatedTest):
         activity.status_sync([{"name": self.role, "status": "busy"}])
         cs = json.loads(self.owner("GET", f"/users/{self.bot_id}")["props"]["customStatus"])
         self.assertEqual((cs["emoji"], cs["text"]), ("hammer", "working: fix the build please"))
-        activity.status_sync([{"name": self.role, "status": "waiting", "waitingFor": "permission"}])
+        activity.status_sync([{"name": self.role, "status": "waiting", "waiting_for": "permission"}])
         cs = json.loads(self.owner("GET", f"/users/{self.bot_id}")["props"]["customStatus"])
         self.assertEqual(cs["text"], "waiting for permission")
         self.assertIn("raised_hand", self.reactions(p["id"]))
         # unchanged → no write: a status set by hand stays
         self.owner("PUT", f"/users/{self.bot_id}/status/custom", {"emoji": "x", "text": "by hand"})
-        activity.status_sync([{"name": self.role, "status": "waiting", "waitingFor": "permission"}])
+        activity.status_sync([{"name": self.role, "status": "waiting", "waiting_for": "permission"}])
         cs = json.loads(self.owner("GET", f"/users/{self.bot_id}")["props"]["customStatus"])
         self.assertEqual(cs["text"], "by hand")
         self.assertEqual(self.reactions(p["id"]).count("raised_hand"), 1)
@@ -265,7 +314,7 @@ class Real(IsolatedTest):
                          "crescent_moon", "a stale heartbeat forces the rewrite too")
 
     def test_waiting_notify_once(self):
-        agents = [{"sessionId": "s-" + self.role, "name": self.role, "status": "waiting", "waitingFor": "permission"}]
+        agents = [{"session_id": "s-" + self.role, "name": self.role, "status": "waiting", "waiting_for": "permission"}]
         t0 = time.time()
         activity.waiting_notify(agents, now=t0)
         activity.waiting_notify(agents, now=t0 + 60)
@@ -293,7 +342,7 @@ class Real(IsolatedTest):
 
     def test_waiting_notify_names_the_bridge_reason(self):
         sid = "s-" + self.role
-        agents = [{"sessionId": sid, "name": self.role, "status": "waiting", "waitingFor": "permission"}]
+        agents = [{"session_id": sid, "name": self.role, "status": "waiting", "waiting_for": "permission"}]
         now = time.time()
         self.transcript(sid, peer="review-bot")
         # a confirmation the owner has not pressed is the reason, not the transcript's last command

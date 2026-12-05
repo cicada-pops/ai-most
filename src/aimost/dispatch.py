@@ -268,13 +268,13 @@ def live(agents: list, name: str) -> List[dict]:
     return [a for a in agents if isinstance(a, dict) and a.get("name") == name and a.get("status") is not None]
 
 
-def cli_refusal(role: str, agents: Optional[list] = None) -> Optional[str]:
+def cli_refusal(role: str, rows: Optional[list] = None) -> Optional[str]:
     """The one reason a role's live session may not be labelled ``cli``, or None. A background session has no terminal
     anybody reads; a session that is not live is nobody's to judge, so the label stays the owner's. Both doors —
-    ``aimost inbox mode`` and ``/agent mode`` — ask here."""
-    if agents is None:
-        agents = agents_list() or []
-    if any(a.get("kind") == "background" for a in live(agents, role)):
+    ``aimost inbox mode`` and ``/agent mode`` — ask here, and read the ``background`` of the adapter's session rows."""
+    if rows is None:
+        rows = _session_list() or []
+    if any(r.get("name") == role and r.get("background") for r in rows):
         return f"refused: {role} is a background session — in cli mode nobody reads its terminal."
     return None
 
@@ -643,14 +643,14 @@ def _pass_once() -> None:
         return
     _reap()
     _alerted_in_pass.clear()
-    agents = _session_list()
+    rows = _session_list()
     from . import services
-    if agents is None:
+    if rows is None:
         pass   # the roles of that harness are left alone by their own `live` (None), the pass goes on for the rest
-    elif agents or services.served():
+    elif rows or services.served():
         for fn in ("status_sync", "waiting_notify"):
             try:
-                getattr(activity, fn)(agents)
+                getattr(activity, fn)(rows)
             except Exception:
                 pass
     wl, unknown, unreadable = _load_registry()
@@ -670,23 +670,18 @@ def _pass_once() -> None:
             _skip(box, "served" if name in served else "unknown-fields")
             continue
         try:
-            _one(box, n, agents, wl.get(name) or {"listed": False, "model": None, "cmd": None,
+            _one(box, n, rows, wl.get(name) or {"listed": False, "model": None, "cmd": None,
                                               "unreadable": unreadable})
         except Exception as e:   # one role's failure must not stop the pass for the others
             _role_bug(box, n, e)
 
 
 def _session_list() -> Optional[list]:
-    """The harness session list the bot status and the waiting reminder still read (until ``sessions()`` replaces it,
-    group 6b): the discovered ``claude`` adapter's snapshot of the pass — the same list its ``live`` answers from, so
-    a pass is one query. [] when that adapter has no list; None when it did not answer."""
+    """The rows of the discovered ``claude`` adapter's ``sessions()`` — what the bot status, the waiting reminder, the
+    ``chat`` default and the ``cli`` refusal read. [] when that adapter has no ``sessions`` (a shape: none of those);
+    None when it did not answer."""
     try:
-        mod = adapters.load("claude")
-        fn = getattr(mod, "agents", None)
-        if not callable(fn):
-            return []
-        got = adapters.bounded(fn, wake_timeout(), "agents()")
-        return got if isinstance(got, list) else None
+        return adapters.sessions_of(adapters.load("claude"), wake_timeout())
     except (Exception, SystemExit):
         return None
 
@@ -759,24 +754,16 @@ def _cli_peer_wake(box: inbox.Inbox, peers: List[int], ask, source: str = "") ->
     _wake_idle(box, len(peers), name, prev, len(box._lines()), now, box.dir / f"{name}.woke")
 
 
-def _one(box: inbox.Inbox, n: int, agents: Optional[list], entry: dict) -> None:
+def _one(box: inbox.Inbox, n: int, rows: Optional[list], entry: dict) -> None:
     name = box.name
-    agents = agents or []   # for the mode label below only (group 6b); liveness is the adapter's
-    # A live role (agentSetting in the transcript) or background session without a label is "chat": its hook labels
-    # it on the first event, but an idle one never runs the hook until woken.
+    # A live role or background session without a label is "chat": its hook labels it on the first event, but an idle
+    # one never runs the hook until woken. The adapter's rows say which sessions those are.
     mode, mode_source = inbox.mode_of(name)   # once per pass: each call reads the registry
     if mode == "cli" and not (box.dir / f"{name}.mode").exists():
-        lv = live(agents, name)
-        if lv:
-            tp = transcript_of(str(lv[0].get("sessionId") or ""))
-            role_session = False
-            if tp:
-                # transcripts grow to hundreds of MB: never read one whole (the service has a memory cap)
-                role_session = connections.file_has(tp, '"agentSetting":"')
-            if lv[0].get("kind") == "background" or role_session:
-                inbox.set_mode(name, "chat", if_unset=True)
-                log(f"{name}: live role or background session without a mode label — chat")
-                mode, mode_source = "chat", "label"
+        if any(r.get("name") == name and (r.get("background") or r.get("role_session")) for r in rows or []):
+            inbox.set_mode(name, "chat", if_unset=True)
+            log(f"{name}: live role or background session without a mode label — chat")
+            mode, mode_source = "chat", "label"
     if mode == "cli":
         peers = _peer_lines(box)
         if peers:
