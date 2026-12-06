@@ -44,6 +44,11 @@ Defined in: [`openspec/specs/edge/spec.md`](../openspec/specs/edge/spec.md).
 What a role inside a bot is: `/bot` is the Mattermost entity and its lifecycle, `/agent` is the fill — the role that answers behind the entity.
 Defined in: [`openspec/specs/commands/spec.md`](../openspec/specs/commands/spec.md).
 
+### harness daemon
+A background service of a harness that starts and hosts that harness's sessions itself, such as the one `claude --bg` hands a session to: the session's environment and memory bound are the daemon's, not those of the command that asked for it.
+Not the bridge's own services (`aimost link`, `aimost dispatch`), which run as the owner's units.
+Defined in: [`openspec/specs/delivery/spec.md`](../openspec/specs/delivery/spec.md).
+
 ### inbox cursor
 The position up to which a role's session has read its inbox; whether it moved is the one proof that a wake landed, whatever the adapter answered.
 Defined in: [`openspec/specs/delivery/spec.md`](../openspec/specs/delivery/spec.md).
