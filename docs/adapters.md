@@ -103,6 +103,18 @@ A `hint` that raises or does not return falls back to the default text, and an i
 Every launch of an adapter, closed or detached, starts in one environment built by one rule, which the owner chooses with `AIMOST_LAUNCH_ENV`.
 The reason it is a choice: a harness daemon that a launch starts passes its own environment on to every session it hosts later, the owner's own sessions included, so what a session needs differs between machines and cannot be listed in advance.
 
+```mermaid
+---
+title: Closed launch of the claude adapter
+---
+flowchart LR
+    D[aimost dispatch<br/>service] -->|"all (default): everything<br/>but provider variables<br/>listed: only a named list"| S["scope, no cap<br/>(HANDS_OFF adapter)"]
+    S --> C["claude --bg --resume id<br/>client, exits at once"]
+    C -->|starts it if absent| H[Claude daemon]
+    H --> R["role session<br/>provider from --settings only"]
+    D -->|the same rule| U["unit, MemoryMax=4G<br/>(adapter without liveness:<br/>the unit is the session)"]
+```
+
 | `AIMOST_LAUNCH_ENV` | What the launch gets |
 | ------------------- | -------------------- |
 | `all` (the default) | The dispatcher's whole environment, except the provider and credential variables of the adapters in use and the names or prefixes in `AIMOST_LAUNCH_ENV_DROP`. |
@@ -326,13 +338,45 @@ The path of an event from the inbox to the verdict "read", by the names in `src/
    - `none` (closed): the entry's `relaunch` decides.
      With `on`, `adapters.attempt` calls the adapter's `wake`, which gives the command and its directory.
      The launch is run by `wake_run` for a harness that reports its end, or by `wake_detached` for one that does not.
-     Both put it in a transient systemd unit with a memory cap (`AIMOST_WAKE_MEM`, 4G) when the user's systemd is available.
+     When the user's systemd is available, both run it in a systemd unit of its own: under the memory cap `AIMOST_WAKE_MEM` (4G) where the command is the session, and without a cap for a `HANDS_OFF` adapter, whose command only hands the session to the harness daemon and exits.
      With `warn` or `off` nothing is launched, and `orphan` tells the owner once, or the log says so, as described under `relaunch`.
    - `busy` or `waiting`: nothing is sent; the session's own hooks deliver on its next turn.
 5. **The verdict.** `armed` records the time, the inbox cursor and the way the wake went.
    On a later pass `verify` compares the cursor: if it moved, the log says `wake <role> — read within N s` and the streak of that role ends; if not within `AIMOST_WAKE_VERIFY_S` (300 s), it says `NOT read`.
    No adapter's `ok` is that verdict, only the cursor is.
+   A resume of an adapter with `live` is also judged once earlier, by `settle`: on the first pass `AIMOST_WAKE_SETTLE_S` (60 s) after it, `live` answering `none` with the cursor not moved means the session was stopped at once.
+   `_gone` then reports it without waiting for a streak: a reply in the thread of every unread chat post, from the role's own bot, and a DM to the owner with the start hint — once per batch of events.
    `wake_failed` counts the failures of one kind in a row; the fifth (`AIMOST_WAKE_ALERT_N`) sends one alert to the owner, and `wake_ok` clears the count.
+
+```mermaid
+---
+title: A role that cannot start is reported at once
+---
+sequenceDiagram
+    actor P as Colleague
+    participant MM as Mattermost
+    participant L as aimost link
+    participant I as ops inbox
+    participant D as aimost dispatch
+    participant A as claude adapter
+    participant S as role session
+    actor O as Owner
+    P->>MM: @ops please look
+    MM->>L: post
+    L->>I: the post as an event
+    D->>I: every pass: unread events?
+    I-->>D: 1 unread for ops
+    D->>A: ops has no live session: wake(ops)
+    A-->>D: the command: claude --bg --resume id
+    D->>S: runs it
+    S--xS: stopped by the harness within seconds
+    Note over D: 60 s later (AIMOST_WAKE_SETTLE_S)
+    D->>A: live(ops)
+    A-->>D: none, inbox not read
+    D->>MM: reply in the post's thread, from the ops bot:<br/>ops could not start, its owner is told
+    D->>O: direct message from the ops bot:<br/>role, the post, how to start it by hand
+    Note over D: retries every 15 min stay silent<br/>until a new event arrives
+```
 
 ## Fire-and-forget and liveness
 
