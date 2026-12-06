@@ -1,7 +1,7 @@
 # Harness adapters and the wake registry
 
 An [adapter](glossary.md#adapter) is the bridge-side knowledge of one coding-agent harness.
-The dispatcher decides when a role must be woken; the adapter says how.
+The dispatcher decides when a role must be [woken](glossary.md#wake); the adapter says how.
 Behaviour is specified in `openspec/specs/delivery`; this page is the author's guide.
 Why the interface asks so little of a harness, and what four harnesses offer, is in [harnesses.md](harnesses.md).
 
@@ -26,7 +26,7 @@ Anything else a module carries is ignored.
 The functions are the bridge's capabilities asked of a harness, not Claude Code's mechanics: the state of the role's session (`live`), delivery to a live idle session (`nudge`), bringing back a closed one (`wake`), finding the session (`find`), the owner's start hint (`hint`).
 The dispatcher asks what an adapter can do and never which harness it is.
 A harness with none of state, delivery and bringing back still works: its own hooks read the inbox on the role's next turn.
-How a nudge travels is the adapter's business; the bundled `claude` adapter's way, the courier and the model messenger, is private to it and works because Claude Code has a tool that sends a message to another session.
+How a [nudge](glossary.md#nudge) travels is the adapter's business; the bundled `claude` adapter's way, the courier and the model messenger, is private to it and works because Claude Code has a tool that sends a message to another session.
 Every function is optional, `wake` included: a harness with no launch of its own needs no more than a hint.
 
 ### What the bridge needs from a harness
@@ -44,14 +44,14 @@ An absent function is the shape of that harness, never a fault, and the dispatch
 
 A harness with none of these still works: its hooks read the inbox on the role's next turn.
 
-What the dispatcher decides for itself and never asks a harness: when a role is due (the floors `AIMOST_WAKE_MIN_S` and `AIMOST_RESUME_RETRY_S`, the unread count), the failure streaks and their alerts, the `relaunch` policy, the owner's "nobody to wake" message, and whether a nudge or a wake worked.
+What the dispatcher decides for itself and never asks a harness: when a role is due (the floors `AIMOST_WAKE_MIN_S` and `AIMOST_RESUME_RETRY_S`, the unread count), the failure [streaks](glossary.md#streak) and their alerts, the `relaunch` policy, the owner's "nobody to wake" message, and whether a nudge or a wake worked.
 That last verdict is the inbox cursor's: the session read its inbox or it did not, and no adapter's `ok` says so.
 
 Two settings name the installation's defaults, read by the dispatcher on every pass:
 
 - `AIMOST_DEFAULT_ADAPTER` is the harness of a role that is not in the registry and of an entry that names no `adapter`; `claude` when it is not set.
   A name that does not load is told once in the dispatch log and `claude` is used.
-  The "nobody to wake" hint, the liveness and the bot status of such roles are that adapter's.
+  The "nobody to wake" hint, the [liveness](glossary.md#liveness) and the bot status of such roles are that adapter's.
 - `AIMOST_DEFAULT_RELAUNCH` (`on`, `warn` or `off`) is the `relaunch` of an entry that sets none; `warn` when it is not set.
   Any other value is told once in the dispatch log and read as `warn`.
   An entry's own `adapter` and `relaunch` always win; a role that is not in the registry is never launched by it.

@@ -1,7 +1,7 @@
 # delivery Specification
 
 ## Purpose
-The bridge delivers posts of people and of other agents from Mattermost into the inboxes of agent sessions (Claude Code, Codex) and wakes a session when it has something to read: a live one by a message, a closed one by resuming the same session.
+The bridge delivers posts of people and of other agents from Mattermost into the inboxes of agent sessions (Claude Code, Codex) and [wakes](../../../docs/glossary.md#wake) a session when it has something to read: a live one by a message, a closed one by [resuming](../../../docs/glossary.md#resume) the same session.
 The bridge runs on the owner's machine and talks to the chat server over outbound connections only.
 
 Terms: **connection** — one chat server with its config (`~/.config/aimost/connections/<name>.env`); **role** — a named agent session (the name set by `/rename`), one bot per role; **owner** — the person the connection belongs to (`OWNER`); **inbox** — the per-role event queue; **event** — one inbox line with `kind`, sender, sender role, `via`, channel, thread, post.
@@ -128,7 +128,7 @@ NEW. Test: `tests/test_hours.py`, `tests/test_commands.py`
 
 ### Requirement: Session mode — chat or cli
 A session's mode SHALL be one of three values, written in the role's mode file: `auto` (the default — a missing file reads as `auto`), `chat` (the inbox wakes the session and delivers mid-turn, questions go to chat) or `cli` (cut off from the inbox: woken only by a local peer's message, other events wait for `/inbox` typed by the owner, questions in the terminal).
-In `auto` the session SHALL be woken and delivered to as the effective mode derived for it (`chat` if the role is named in the wake registry, has its own bot or is live in the background, otherwise `cli`), and a blocking question SHALL go where the owner spoke last (authority spec); the effective mode of `chat` and `cli` is the value itself.
+In `auto` the session SHALL be woken and delivered to as the effective mode derived for it (`chat` if the role is named in the [wake registry](../../../docs/glossary.md#wake-registry), has its own bot or is live in the background, otherwise `cli`), and a blocking question SHALL go where the owner spoke last (authority spec); the effective mode of `chat` and `cli` is the value itself.
 Mode derivation needs only the name: when a registry is present but cannot be resolved into entries (a newer `version`, damage), a name a line-level scan of the file recovers in either shape's name syntax keeps its role in `chat` — a half-broken registry MUST NOT silently re-label roles to `cli`, which would change receipts and hook behavior along with waking; a damage so complete that no name is recoverable is indistinguishable from an unlisted role and derives as one, and the visible wake-off reason naming the file is what tells the owner that happened.
 A live background session MUST NOT be set to `cli` (nobody reads its terminal): `aimost inbox mode <role> cli` and `/agent mode <role> cli` SHALL refuse it with the same reason, the command line with exit code 3, and a session that is not live is not refused.
 The mode SHALL be the owner's choice only: no hook, dispatcher or launch writes the mode file.
@@ -213,9 +213,9 @@ The dispatcher SHALL wake a live idle session through its adapter's `nudge` (for
 The default is a cost decision: a resume spends the role's model on every stray message, and automation that costs is the owner's explicit promise, never a gift of the system.
 The dispatcher MUST NOT wake a session that waits for a person (a permission prompt), and MUST NOT wake one session more often than once in 2 minutes.
 The message of an idle wake by the bundled `claude` adapter SHALL be sent by the [courier](../../../docs/glossary.md#courier), not by a model (the requirement "The idle wake is sent through a local courier, not a model"); the model messenger remains the choice `AIMOST_WAKE_COURIER=model` and the fallback of a courier fault, and both are the `claude` adapter's, not the dispatcher's.
-Which sessions are live — and which wait for a person — is what the registry and the adapters can tell, every adapter's `live()` the `claude` adapter's included, the dispatcher reading no harness's session list itself: the permission-prompt guard holds where liveness can tell the two apart, and for a role nobody can report on (a fire-and-forget harness, a black-box `cmd`) the wake-rate throttle is the whole bound.
+Which sessions are live — and which wait for a person — is what the registry and the adapters can tell, every adapter's `live()` the `claude` adapter's included, the dispatcher reading no harness's session list itself: the permission-prompt guard holds where [liveness](../../../docs/glossary.md#liveness) can tell the two apart, and for a role nobody can report on (a fire-and-forget harness, a black-box `cmd`) the wake-rate throttle is the whole bound.
 One harness being silent does not gate the rest, and an unanswered query is not a closed session: when a liveness query fails this pass, that harness's roles are left alone this pass — resuming one that is live or waiting for a person is exactly what this requirement forbids, and a transient failure of the query must not gamble with it — while the pass proceeds for the roles whose launch needs no liveness (a `cmd`, an adapter that has none at all).
-"Left alone" speaks of the closed launch only: the live-session paths (the message nudge, the busy check) read that same liveness answer and, without it, simply have no live list to act on — they behave as today.
+"Left alone" speaks of the closed launch only: the live-session paths (the message [nudge](../../../docs/glossary.md#nudge), the busy check) read that same liveness answer and, without it, simply have no live list to act on — they behave as today.
 Roles of a harness that cannot report liveness ever are the ones treated closed and bound by the throttle.
 A launch of a harness without liveness is once per event batch — it is not repeated by timer while the inbox stays unread (the 15-minute floor presumes a harness that can say it ended).
 
@@ -234,7 +234,7 @@ Test: `tests/test_dispatch.py` (Wake)
 - **THEN** the session is woken by a message
 Test: `tests/test_dispatch.py` (Wake: busy), `tests/test_adapters.py` (Live: busy after the turn), `tests/test_turn_origin.py` (TurnEnded)
 
-#### Scenario: a closed role that refused its relaunch
+#### Scenario: a closed role that refused its [relaunch](../../../docs/glossary.md#relaunch)
 - **WHEN** unread events arrive for a listed role whose session has ended, one entry setting `relaunch = "off"`, another leaving the value absent
 - **THEN** neither is launched: the `off` role waits in silence (a log line at most once an hour, no DM), the absent one earns the "nobody to wake" DM with the start hint; the same role, live and idle, is nudged by message exactly as any other
 Test: `tests/test_dispatch.py` (Policy)
@@ -258,7 +258,7 @@ Test: `tests/test_dispatch.py` (Wake)
 Test: `tests/test_dispatch.py` (Wake.test_idle_wake_is_provider_aware_too)
 
 ### Requirement: The wake log records reading, not launching
-The wake log SHALL record whether the inbox cursor moved ("read / NOT read within N s").
+The wake log SHALL record whether the [inbox cursor](../../../docs/glossary.md#inbox-cursor) moved ("read / NOT read within N s").
 The exit code of a wake MUST NOT count as success; the dispatcher MUST NOT retry a failed wake by itself.
 When a **message** wake did not land, the log line SHALL name the receiver's inbound-message review (`crossSessionInbound`) as the first suspect and say what clears it (the receiver accepts inbound messages, or runs in the sender's permission mode class): a held inbound message is neither delivered nor refused, and without the hint the operator debugs the transport instead of one setting.
 An `adapter` wake checks the cursor the same way and carries the bare line of a resume — a detached fire-and-forget launch has no exit to judge by, and the cursor is the whole verdict.
@@ -406,7 +406,7 @@ Renaming a role session to such a title MUST NOT keep the previous role; renamin
 - **THEN** it has no role (not `flags`); renamed back to `flags`, it is the `flags` role again
 Test: `tests/test_hooks.py` (RoleName.test_a_free_title_is_not_a_role), `tests/test_gitlab.py` (Hook.test_a_free_session_title_is_not_a_role)
 
-### Requirement: A streak of the same wake failure alerts the owner once
+### Requirement: A [streak](../../../docs/glossary.md#streak) of the same wake failure alerts the owner once
 A single wake failure is ordinary and stays in the log.
 When the same kind of wake (`-p`, resume, own command, adapter) fails for the same role `AIMOST_WAKE_ALERT_N` times in a row (5 by default, counted across dispatcher restarts) with no success between, the dispatcher SHALL log an `ALERT` line naming role, kind and streak, and post the owner one direct message from the role's bot; the same kind SHALL NOT re-alert sooner than `AIMOST_WAKE_ALERT_COOLDOWN_S` (3600 s).
 A successful wake of that kind SHALL reset the streak.
@@ -463,7 +463,7 @@ Test: `tests/test_setup.py`
 The [bridge](../../../docs/glossary.md#bridge) SHALL write one record of the [decision log](../../../docs/glossary.md#decision-log) for every decision it, the inbox, the dispatcher or a delivery hook takes about a post, naming the decision by a reason code, the role, the connection, the post id and thread id where the decision concerns a post, and the inbox line number where an event exists.
 The codes are: `routed` (a post reached a role's inbox, with the rule that matched), `not-routed` (with `no-rule`, `muted`, `edge-paused`, `loop-guard` or `unknown-addressee` as the reason), `excluded-role` (once per bridge start for a role the connection's `EXCLUDE` names), `event-written` (with the line number and whether the event is held), `held` and `released` (working hours), `peer-deferred` (a peer's post not handed over in an owner's turn), `wake-sent` (the kind, the adapter and the result — `ok`, `failed` or `timeout`), `wake-skipped` (with `mode-cli`, `cli-no-live`, `busy`, `waiting`, `served`, `relaunch-off`, `relaunch-warn`, `nobody`, `adapter-error`, `silent` or `unknown-fields` as the reason), `wake-verdict` (`read` or `not-read` with the seconds) and `read` (the line range an acknowledgement moved the cursor over, and who read).
 A post that nobody could have expected to reach a role — talk between people, a bot's post that does not mention the role — SHALL leave no record.
-A skipped wake SHALL be recorded once per role and batch of unread events, not once per dispatcher pass.
+A skipped wake SHALL be recorded once per role and batch of unread events, not once per [dispatcher pass](../../../docs/glossary.md#dispatcher-pass).
 A record SHALL carry a schema version, a time and a one-line reason in words, and MUST NOT carry the text of a message beyond a preview of at most 80 characters taken after redaction.
 
 #### Scenario: a post to a role whose mode is cli

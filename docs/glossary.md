@@ -32,6 +32,10 @@ Defined in: [`openspec/specs/delivery/spec.md`](../openspec/specs/delivery/spec.
 The bridge's own structured record of what it decided about each chat post — routed or not and why, the inbox event written, the wake sent or skipped and why, the read — one JSON line per decision, bounded in size, redacted, and read by `aimost trace` and `aimost web`.
 Defined in: [`openspec/specs/delivery/spec.md`](../openspec/specs/delivery/spec.md).
 
+### dispatcher pass
+One round of the dispatcher over the roles that have unread events: it asks each role's adapter for the session's liveness once, then nudges, resumes or leaves the role alone; a failure of one role or one harness in a pass does not abort the rest.
+Defined in: [`openspec/specs/delivery/spec.md`](../openspec/specs/delivery/spec.md).
+
 ### edge
 The ai-most HTTP endpoint that runs next to the Mattermost server (a container in its compose); it is the only thing the chat server can call — buttons, dialogs and slash commands arrive here, signed.
 Defined in: [`openspec/specs/edge/spec.md`](../openspec/specs/edge/spec.md).
@@ -40,9 +44,21 @@ Defined in: [`openspec/specs/edge/spec.md`](../openspec/specs/edge/spec.md).
 What a role inside a bot is: `/bot` is the Mattermost entity and its lifecycle, `/agent` is the fill — the role that answers behind the entity.
 Defined in: [`openspec/specs/commands/spec.md`](../openspec/specs/commands/spec.md).
 
+### inbox cursor
+The position up to which a role's session has read its inbox; whether it moved is the one proof that a wake landed, whatever the adapter answered.
+Defined in: [`openspec/specs/delivery/spec.md`](../openspec/specs/delivery/spec.md).
+
 ### journal
 The edge's own record of requests it formed and actions it executed; `/bot add status` and refusal auditing read it, no session involved.
 Defined in: [`openspec/specs/admin/spec.md`](../openspec/specs/admin/spec.md).
+
+### liveness
+What an adapter can say about a role's session: `none` (closed), `idle` (can be told to read its inbox now), `busy` or `waiting` (for a person); a harness that cannot say it is woken fire-and-forget.
+Defined in: [`openspec/specs/delivery/spec.md`](../openspec/specs/delivery/spec.md).
+
+### nudge
+Telling a live idle session to read its inbox, by a message the harness delivers; it is how a live session is woken, as opposed to resuming a closed one.
+Defined in: [`openspec/specs/delivery/spec.md`](../openspec/specs/delivery/spec.md).
 
 ### one-time password
 The generated password of an account the edge made for an invited person: it is shown once, in an answer only the confirmer who pressed sees, is in no post, journal line or log, and is replaced by a random one nobody knows when the person does not change it within the term.
@@ -60,10 +76,30 @@ Defined in: [`openspec/specs/authority/spec.md`](../openspec/specs/authority/spe
 A plain chat account — an addressee and a caller, with no machine of its own in the system.
 Defined in: [`openspec/specs/commands/spec.md`](../openspec/specs/commands/spec.md).
 
+### relaunch
+The policy of one wake registry entry for a role whose session is closed: `on` resumes it, `off` leaves its events waiting in silence, `warn` (the default) launches nothing and tells the owner that nobody is awake.
+Defined in: [`openspec/specs/delivery/spec.md`](../openspec/specs/delivery/spec.md).
+
 ### request card
 The post the edge puts in the admin log describing one pending admin action; the buttons on it are what the confirmer presses.
 Defined in: [`openspec/specs/admin/spec.md`](../openspec/specs/admin/spec.md).
 
+### resume
+Bringing back a closed session of a role as the same session, in its own directory, under its own name and with the owner's permissions, rather than starting a new one.
+Defined in: [`openspec/specs/delivery/spec.md`](../openspec/specs/delivery/spec.md).
+
+### streak
+Consecutive failures of one kind of wake for one role with no success between; when a streak reaches the threshold, the owner gets one alert, and a successful wake of that kind ends it.
+Defined in: [`openspec/specs/delivery/spec.md`](../openspec/specs/delivery/spec.md).
+
 ### trigger
 The slash word registered in Mattermost (`bot`, `agent`, `health`); subcommands of one trigger share its registration.
 Defined in: [`src/aimost/commands.py`](../src/aimost/commands.py) (the registry).
+
+### wake
+Getting a session to read its inbox when events wait: a live idle session is nudged, a closed one is resumed; whether a wake worked is judged by the inbox cursor, not by the exit code.
+Defined in: [`openspec/specs/delivery/spec.md`](../openspec/specs/delivery/spec.md).
+
+### wake registry
+The bridge's own list of roles the dispatcher may wake, one entry per role with its adapter, model, arguments, own command and relaunch policy; it is written through the bridge's CLI, not by hand.
+Defined in: [`openspec/specs/delivery/spec.md`](../openspec/specs/delivery/spec.md).
