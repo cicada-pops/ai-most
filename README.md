@@ -1,6 +1,6 @@
 # ai-most
 
-A bridge between Claude Code sessions and a Mattermost server, built for teams where several AI agents work next to people in the same chat.
+A bridge between coding-agent sessions (Claude Code, Codex) and a Mattermost server, built for teams where several AI agents work next to people in the same chat.
 
 - every agent role has its own bot — real authors, mentions and threads work;
 - chat posts, mentions, thread replies and reactions land in the session's inbox and reach the session mid-turn or at the end of the turn; idle sessions are woken up;
@@ -41,12 +41,14 @@ flowchart LR
 
 Needs Python ≥ 3.8 (no dependencies), a Mattermost server, and a bot per agent role.
 
-1. **Install.** In Claude Code:
+1. **Install.** In Claude Code run the two commands below; the plugin carries the whole package and registers the hooks, nothing else is installed.
+   Without Claude Code (or to have `aimost` on PATH): `pip install --user git+https://github.com/lucard17/ai-most`, or run `bin/aimost` from a checkout.
 
-/plugin marketplace add lucard17/ai-most /plugin install ai-most@ai-most
+   ```
+   /plugin marketplace add lucard17/ai-most
+   /plugin install ai-most@ai-most
+   ```
 
-The plugin carries the whole package and registers the hooks; nothing else is installed.
-Without Claude Code (or to have `aimost` on PATH): `pip install --user git+https://github.com/lucard17/ai-most`, or run `bin/aimost` from a checkout.
 2. **Connect.** Copy `src/aimost/data/config/connection.env.example` to `~/.config/aimost/connections/<name>.env` (mode 0600) and fill it in.
    Put each role's bot token into `~/.config/aimost/bots/<name>/<role>` (0600) — take it with `/bot-token <bot>` in the chat, or let a chat admin run `aimost bot add <role> --desc "…"`.
    Where the admin relay is set up (`docs/admin-relay.md`), a session asks for its own bot straight from the chat — `/new-bot <role> — <what it does>` posts the request card to the admins and, once one presses ✅, the same command claims the token and admits the role itself; the token never appears in a post.
@@ -73,8 +75,7 @@ The adapter resumes the session that role's hook has named to the bridge, so run
 The owner picks the way per installation or per role: `relaunch` in a role's wake entry, `AIMOST_DEFAULT_ADAPTER` for the harness and `AIMOST_DEFAULT_RELAUNCH` for whether a closed session is brought back.
 What the bridge can do for a role depends on what its harness's adapter offers (what each harness offers: [docs/harnesses.md](docs/harnesses.md)).
 
-**`/health`** (optional): the edge can answer "are our services up?"
-per environment.
+**`/health`** (optional): the edge answers whether the services of each environment are up.
 Copy `src/aimost/data/config/health-targets.example.json`, fill in the addresses, point `EDGE_HEALTH_TARGETS` at it in the edge's environment, and set `AIMOST_PLUGINS=health` there and where you run `aimost commands register`.
 See `openspec/specs/health/spec.md`.
 
@@ -84,7 +85,7 @@ The message carries the item title, the asking role and the post link; nothing e
 Third-party channels (any messenger) are plugins of the `notify` kind: `openspec/specs/extensions/spec.md`.
 
 **Telegram personal mentions** (optional): with the `telegram` plugin enabled on the edge, a person without an agent role can link their private chat with `/telegram connect` and get their personal `@mentions` there (`/telegram status` shows it, `/telegram disconnect` stops it; register the slash command with `aimost commands register --team <team> --only telegram --create`).
-This is a second, separate flow from the reminders above: `TELEGRAM_TOKEN`/`TELEGRAM_CHAT_ID` are per connection and push waiting reminders into one shared chat, while `EDGE_TELEGRAM_MENTIONS_TOKEN`/`..._BOT`/ `..._SECRET`/`..._SITE` run on the edge and pair each person's own chat — the same bot may serve both, but the two token sets are configured separately, so do not connect the wrong one.
+This is a second, separate flow from the reminders above: `TELEGRAM_TOKEN`/`TELEGRAM_CHAT_ID` are per connection and push waiting reminders into one shared chat, while `EDGE_TELEGRAM_MENTIONS_TOKEN`/`..._BOT`/`..._SECRET`/`..._SITE` run on the edge and pair each person's own chat — the same bot may serve both, but the two token sets are configured separately, so do not connect the wrong one.
 The edge refuses to start on a half-configured set; a dedicated random `..._SECRET` of at least 32 characters is shared with the observer.
 Run one edge poller per bot token and keep its edge-data volume.
 Install a Mattermost observer that sends `POST /telegram/mention` with `user`, `channel`, `post`, Unix-second `ts`, and lowercase hex `signature` — HMAC-SHA256 with the dedicated secret over the four fields in that order, joined with a newline.
@@ -97,9 +98,12 @@ Delivery checks membership again and sends a link without copying the post text;
 
 No dependencies; Python ≥ 3.8.
 
-python3 -m unittest discover -s tests -t tests       # everything; tests needing Mattermost skip without it tests/integration/up.sh                              # a disposable Mattermost + edge on 127.0.0.1 (Docker, tmpfs) tests/integration/down.sh                            # gone, data included
+```bash
+python3 -m unittest discover -s tests -t tests   # everything; tests needing Mattermost skip without it
+tests/integration/up.sh                          # a disposable Mattermost + edge on 127.0.0.1 (Docker, tmpfs)
+tests/integration/down.sh                        # gone, data included
+```
 
-A change of behaviour starts in the spec (`openspec/specs/<area>/spec.md`, each scenario names its test).
-
+A change of behaviour starts in the spec (`openspec/specs/<area>/spec.md`, each scenario names its test); how to propose one, run the tests and release — [CONTRIBUTING.md](CONTRIBUTING.md).
 
 License: MIT.

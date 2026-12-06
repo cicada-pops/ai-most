@@ -6,8 +6,7 @@ The maintainer reviews every change personally; a behavior change goes through t
 ## Small fixes
 
 A fix that does not change specified behavior (a crash, a wrong error message, a missing test) needs only the fix and a test that would have caught it.
-Commit subjects follow Conventional Commits — `<type>(<scope>): <imperative English subject>`, types `feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert`, `!`
-suffix (or a `BREAKING CHANGE:` footer) for breaking changes.
+Commit subjects follow Conventional Commits — `<type>(<scope>): <imperative English subject>`, types `feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert`; a breaking change marks its type (`feat!:`) or carries a `BREAKING CHANGE:` footer.
 
 ## Behavior changes: propose first
 
@@ -21,7 +20,7 @@ A change to behavior is a folder under `openspec/changes/<name>/`, opened as a P
 `tests/test_openspec_shape.py` checks this shape; `docs/glossary.md` owns the terminology (backticks are for things that exist in code).
 The maintainer merges specs and code with separate decisions; do not expect a proposal PR to be merged with code in it.
 
-`docs/` and `openspec/` prose is one sentence per line - a line that breaks mid-clause is a stale wrap, a reader's formatting stored as the author's data; `bin/reformat-prose <file>` re-reflows, `tests/test_prose_lines.py` keeps the whole tree honest.
+`docs/` and `openspec/` prose is one sentence per line — a line that breaks mid-clause is a stale wrap, a reader's formatting stored as the author's data; `bin/reformat-prose <file>` re-reflows, `tests/test_prose_lines.py` keeps the whole tree honest.
 
 ## Running the tests
 
@@ -29,7 +28,8 @@ The maintainer merges specs and code with separate decisions; do not expect a pr
 python3 -m unittest discover -s tests -t tests
 ```
 
-Unit tests need nothing but Python ≥ 3.8. Integration tests run against a disposable Mattermost in CI; set `AIMOST_IT=0` to skip them locally.
+Unit tests need nothing but Python, version 3.8 or later.
+Integration tests run against a disposable Mattermost in CI; set `AIMOST_IT=0` to skip them locally.
 
 Run the commands from the repository root, on an up-to-date `main` (a stale checkout finds no new tests).
 `python3 -m unittest` starts Python's built-in test runner; `discover -s tests -t tests` says that the tests live in `tests/` and that `tests/` is also the root for imports, which the tests rely on (`python3 -m unittest tests.test_questions` fails with an import error).
