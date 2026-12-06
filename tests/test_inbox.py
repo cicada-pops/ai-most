@@ -518,5 +518,144 @@ class Trace(IsolatedTest):
         self.assertFalse(paths.trace_dir().exists())
 
 
+class InboxKnown(IsolatedTest):
+    """Spec delivery, "A tool can ask whether the bridge knows a role and would wake it"."""
+
+    def adapter(self, body: str = 'return {"ops": "sid-1", "dev": "sid-2"}.get(name)') -> dict:
+        """A shadow `claude` adapter: `find` runs ``body``; `wake`/`live`/`nudge` leave a marker file if ever called."""
+        marker = self.tmp / "touched"
+        return self.shadow_claude(f'''
+            import pathlib
+            def find(name):
+                {body}
+            def hint(name):
+                return "start " + name + " once"
+            def wake(name, **kw):
+                pathlib.Path({str(marker)!r}).write_text("wake")
+            def live(name):
+                pathlib.Path({str(marker)!r}).write_text("live")
+            def nudge(name, *a, **kw):
+                pathlib.Path({str(marker)!r}).write_text("nudge")
+        ''')
+
+    def registry(self, *tables: str) -> None:
+        paths.config_dir().mkdir(parents=True, exist_ok=True)
+        paths.wake_list().write_text("version = 1\n" + "".join("\n[[entry]]\n" + t + "\n" for t in tables))
+
+    def known(self, *roles: str, env: dict = None, json_out: bool = True):
+        args = ["inbox", "known", *roles] + (["--json"] if json_out else [])
+        r = self.aimost(*args, env=env)
+        return r, (json.loads(r.stdout) if json_out and r.stdout.strip() else None)
+
+    def test_ready_role(self):
+        env = self.adapter()
+        inbox.Inbox("ops").put("hi")
+        self.registry('name = "ops"\nrelaunch = "on"')
+        r, rows = self.known("ops", env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(rows, [{"role": "ops", "inbox": True, "in_registry": True, "relaunch": "on", "adapter": "claude",
+                                 "has_resume_session": True, "wakes_closed": True}])
+
+    def test_warn_role_is_not_woken_and_owner_command_named(self):
+        env = self.adapter()
+        self.registry('name = "ops"\nrelaunch = "warn"')
+        r, rows = self.known("ops", env=env)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual((rows[0]["relaunch"], rows[0]["wakes_closed"], rows[0]["has_resume_session"]), ("warn", False, True))
+        text = self.known("ops", env=env, json_out=False)[0].stdout
+        self.assertIn("aimost wake add ops --relaunch on", text)
+        self.assertIn("not resumed", text)
+
+    def test_absent_relaunch_reads_as_warn_and_default_applies(self):
+        env = self.adapter()
+        self.registry('name = "ops"')
+        self.assertEqual(self.known("ops", env=env)[1][0]["relaunch"], "warn")
+        env["AIMOST_DEFAULT_RELAUNCH"] = "on"
+        r, rows = self.known("ops", env=env)
+        self.assertEqual((r.returncode, rows[0]["relaunch"], rows[0]["wakes_closed"]), (0, "on", True))
+
+    def test_registered_role_without_a_session_is_not_woken(self):
+        env = self.adapter()
+        self.registry('name = "other"\nrelaunch = "on"')
+        r, rows = self.known("other", env=env)
+        self.assertEqual((r.returncode, rows[0]["in_registry"], rows[0]["has_resume_session"], rows[0]["wakes_closed"]),
+                         (1, True, False, False))
+        self.assertIn("start other once", self.known("other", env=env, json_out=False)[0].stdout)
+
+    def test_unknown_role(self):
+        env = self.adapter()
+        r, rows = self.known("nobody", env=env)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual((rows[0]["inbox"], rows[0]["in_registry"], rows[0]["relaunch"], rows[0]["wakes_closed"]),
+                         (False, False, None, False))
+        text = self.known("nobody", env=env, json_out=False)[0].stdout
+        self.assertIn("never been started", text)
+        self.assertIn("start nobody once", text)
+
+    def test_several_roles_keep_order_and_one_failure_gives_1(self):
+        env = self.adapter()
+        self.registry('name = "ops"\nrelaunch = "on"', 'name = "dev"\nrelaunch = "off"')
+        r, rows = self.known("ops", "dev", "ghost", env=env)
+        self.assertEqual([x["role"] for x in rows], ["ops", "dev", "ghost"])
+        self.assertEqual([x["wakes_closed"] for x in rows], [True, False, False])
+        self.assertEqual(r.returncode, 1)
+        r, rows = self.known("ops", env=env)
+        self.assertEqual(r.returncode, 0)
+
+    def test_adapter_whose_find_raises_or_hangs_answers_none(self):
+        self.registry('name = "ops"\nrelaunch = "on"')
+        for body in ('raise RuntimeError("boom")', "import time; time.sleep(30)"):
+            env = self.adapter(body)
+            env["AIMOST_WAKE_TIMEOUT_S"] = "0.5"
+            r, rows = self.known("ops", env=env)
+            self.assertEqual(r.returncode, 1, body)
+            self.assertEqual((rows[0]["has_resume_session"], rows[0]["wakes_closed"]), (None, False), body)
+
+    def test_adapter_without_find_answers_none(self):
+        env = self.shadow_claude("def live(name):\n    return None\n")
+        self.registry('name = "ops"\nrelaunch = "on"')
+        r, rows = self.known("ops", env=env)
+        self.assertEqual((r.returncode, rows[0]["has_resume_session"], rows[0]["wakes_closed"]), (1, None, False))
+
+    def test_entry_adapter_and_default_adapter(self):
+        env = self.adapter()
+        self.registry('name = "ops"\nadapter = "codex"\nrelaunch = "on"', 'name = "dev"\nrelaunch = "on"')
+        rows = self.known("ops", "dev", "free", env=env)[1]
+        self.assertEqual([x["adapter"] for x in rows], ["codex", "claude", "claude"])
+        env["AIMOST_DEFAULT_ADAPTER"] = "codex"
+        rows = self.known("dev", "free", env=env)[1]
+        self.assertEqual([x["adapter"] for x in rows], ["codex", "codex"])
+
+    def test_usage_error_is_2(self):
+        self.assertEqual(self.aimost("inbox", "known").returncode, 2)
+        self.assertEqual(self.aimost("inbox", "known", "bad/name").returncode, 2)
+
+    def test_it_changes_nothing_and_launches_nothing(self):
+        env = self.adapter()
+        inbox.Inbox("ops").put("hi")
+        self.registry('name = "ops"\nrelaunch = "on"', 'name = "dev"')
+        env["AIMOST_DEFAULT_ADAPTER"] = "no-such-adapter"   # a default that does not load must not be logged
+
+        def snap():
+            return {str(p.relative_to(self.tmp)): (p.stat().st_mtime_ns, p.read_bytes() if p.is_file() else None)
+                    for p in sorted(self.tmp.rglob("*")) if p.name != "touched" and "shadow" not in p.parts}
+        before = snap()
+        for args in (("ops", "dev", "ghost"), ("ghost",)):
+            for as_json in (True, False):
+                self.known(*args, env=env, json_out=as_json)
+        self.assertEqual(snap(), before)
+        self.assertFalse((self.tmp / "touched").exists(), "no wake, live or nudge of the adapter was called")
+
+    def test_unreadable_registry_writes_nothing(self):
+        env = self.adapter()
+        paths.config_dir().mkdir(parents=True)
+        paths.wake_list().write_text("this is [not valid\n")
+        snap = lambda: sorted(str(p) for p in self.tmp.rglob("*") if "shadow" not in p.parts)
+        before = snap()
+        r, rows = self.known("ops", env=env)
+        self.assertEqual((r.returncode, rows[0]["in_registry"]), (1, False))
+        self.assertEqual(snap(), before)
+
+
 if __name__ == "__main__":
     unittest.main()

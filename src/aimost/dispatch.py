@@ -833,7 +833,7 @@ def _told_once(key: str, msg: str) -> None:
         log(msg)
 
 
-def _default_adapter() -> str:
+def _default_adapter(say: bool = True) -> str:
     """The adapter of an unlisted role and of an entry that names none: ``AIMOST_DEFAULT_ADAPTER``, ``claude`` when it
     is not set — or when it names an adapter that does not load (said in the log once)."""
     name = (os.environ.get("AIMOST_DEFAULT_ADAPTER") or "").strip()
@@ -842,21 +842,51 @@ def _default_adapter() -> str:
     try:
         adapters.load(name)
     except adapters.AdapterError as e:
-        _told_once(f"adapter:{name}", f"AIMOST_DEFAULT_ADAPTER={name!r} does not load ({e}) — using claude")
+        if say:
+            _told_once(f"adapter:{name}", f"AIMOST_DEFAULT_ADAPTER={name!r} does not load ({e}) — using claude")
         return "claude"
     return name
 
 
-def _default_relaunch() -> str:
+def _default_relaunch(say: bool = True) -> str:
     """The ``relaunch`` of an entry that sets none: ``AIMOST_DEFAULT_RELAUNCH`` (``on``, ``warn``, ``off``); ``warn``
     when it is not set or is anything else (said in the log once). Never applied to an unlisted role."""
     v = (os.environ.get("AIMOST_DEFAULT_RELAUNCH") or "").strip()
     if not v:
         return "warn"
     if v not in ("on", "warn", "off"):
-        _told_once(f"relaunch:{v}", f"AIMOST_DEFAULT_RELAUNCH={v!r} is not on, warn or off — read as warn")
+        if say:
+            _told_once(f"relaunch:{v}", f"AIMOST_DEFAULT_RELAUNCH={v!r} is not on, warn or off — read as warn")
         return "warn"
     return v
+
+
+def known(role: str) -> dict:
+    """What the bridge knows of ``role`` and whether a closed session of it would be resumed — reading only: no file is
+    written (nothing is logged, no owner is told), nothing is launched. Keys: ``role``, ``inbox``, ``in_registry``,
+    ``relaunch`` (the entry's, default applied; None when not in the registry), ``adapter``, ``has_resume_session``
+    (the adapter's ``find``, bounded; None when it has none, raised or did not answer), ``wakes_closed``, and ``hint``
+    (the adapter's start hint, for the text form)."""
+    from . import wake_registry
+    inbox.valid_name(role)
+    aname, rel = _default_adapter(False), _default_relaunch(False)
+    r = wake_registry.load(paths.wake_list(), {"adapter": aname, "relaunch": rel})
+    entry = None if r.error else r.entries.get(role)
+    adapter = str((entry or {}).get("adapter") or aname)
+    relaunch = str((entry or {}).get("relaunch") or "warn") if entry is not None else None
+    resume: Optional[bool] = None
+    hint = ""
+    try:
+        mod = adapters.load(adapter)
+        hint = adapters.hint_of(mod, role)
+        fn = getattr(mod, "find", None)
+        if callable(fn):
+            resume = bool(adapters.bounded(fn, wake_timeout(), "find()", role))
+    except (Exception, SystemExit):
+        resume = None
+    return {"role": role, "inbox": (paths.inbox_dir() / f"{role}.jsonl").is_file(), "in_registry": entry is not None,
+            "relaunch": relaunch, "adapter": adapter, "has_resume_session": resume,
+            "wakes_closed": entry is not None and relaunch == "on" and resume is True, "hint": hint}
 
 
 def _role_bug(box: inbox.Inbox, n: int, e: Exception) -> None:
