@@ -12,6 +12,7 @@ A bridge between Claude Code sessions and a Mattermost server, built for teams w
 Behaviour is specified in [openspec/specs](openspec/specs); why it is built this way — [docs/decisions.md](docs/decisions.md).
 Wiring a chat server end to end (edge, admin relay, bot lifecycle) is nine ordered steps with copy-paste commands — [docs/admin-relay.md](docs/admin-relay.md).
 Waking a closed session of any harness — the adapter interface, the wake registry and a worked tmux example — [docs/adapters.md](docs/adapters.md).
+What the contract asks of a harness, and why — [docs/harnesses.md](docs/harnesses.md).
 
 ## How it fits together
 
@@ -70,7 +71,7 @@ The adapter resumes the session that role's hook has named to the bridge, so run
 
 **Where sessions run is the owner's choice.** The bridge treats every way of running sessions alike: terminal tabs (zellij or tmux), background sessions, a server, or chat only with no terminal at all.
 The owner picks the way per installation or per role: `relaunch` in a role's wake entry, `AIMOST_DEFAULT_ADAPTER` for the harness and `AIMOST_DEFAULT_RELAUNCH` for whether a closed session is brought back.
-What the bridge can do for a role depends on what its harness's adapter offers.
+What the bridge can do for a role depends on what its harness's adapter offers (what each harness offers: [docs/harnesses.md](docs/harnesses.md)).
 
 **`/health`** (optional): the edge can answer "are our services up?"
 per environment.

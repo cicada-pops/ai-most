@@ -3,6 +3,7 @@
 An [adapter](glossary.md#adapter) is the bridge-side knowledge of one coding-agent harness.
 The dispatcher decides when a role must be woken; the adapter says how.
 Behaviour is specified in `openspec/specs/delivery`; this page is the author's guide.
+Why the interface asks so little of a harness, and what four harnesses offer, is in [harnesses.md](harnesses.md).
 
 ## The interface
 

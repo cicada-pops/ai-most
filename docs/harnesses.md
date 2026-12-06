@@ -1,0 +1,139 @@
+# What the contract asks of a harness, and why
+
+The [bridge](glossary.md#bridge) talks to a coding-agent harness only through its [adapter](glossary.md#adapter) (`docs/adapters.md` is the author's guide to the interface).
+This page says why that interface asks so little.
+It rests on a check of four harnesses made on 5 December 2026, and every cell below carries the kind of evidence behind it.
+
+- **run**: tried on this machine.
+- **local**: read from the installed program's help or type definitions.
+- **docs**: read from the harness's published documentation, not run.
+- **unknown**: not found, so the bridge claims nothing.
+
+Versions: Claude Code at the version current on the day, Codex 0.142.2, opencode 1.14.31, pi from its documentation only.
+
+## What each harness offers
+
+| What the bridge could use | Claude Code | Codex | opencode | pi |
+| ------------------------- | ----------- | ----- | -------- | -- |
+| Name at launch | `claude -n <role>` (run) | none (local) | `opencode run --title` (local) | `pi --name <role>` (docs) |
+| Rename later | `/rename` (run) | `/rename` (run) | `PATCH /session/{id}` on its API (local) | `/name`, or over RPC (docs) |
+| Resume by name | no, by id; the bridge looks the id up by name (run) | yes, `codex exec resume <name>` (run) | no, by id (local) | no, by id or path (docs) |
+| State of a session | `claude agents --json` (run) | unknown; its `app-server` may have it | only through the `opencode serve` service (local) | only in `--mode rpc` (docs) |
+| Waiting for a person | reported (run) | unknown | from the event stream (local) | no permission prompts at all (unknown) |
+| Nudge a live idle session | a message to the session (run) | none; `app-server` may offer one (unknown) | `prompt_async` on its API (local) | RPC `prompt` (docs) |
+| Hook at the start of a turn | yes (run) | yes (run) | a plugin on `chat.message` (local) | an extension on `before_agent_start` (docs) |
+| Deny a tool call | yes (run) | yes (run) | `permission.ask` (local) | `tool_call` returning a block (docs) |
+| Hold the stop of a turn | yes (run) | yes, `decision: block` (run) | no (local) | no (docs) |
+| Lifecycle commands typed into the pane | `/compact`, `/wake-up` (run) | `/compact` (run) | compaction goes through its API, nothing is typed (local) | `/compact`, `/new`, `/resume` (docs) |
+| A service of its own | none; files and `agents` | `app-server` | `opencode serve` | `--mode rpc`, or its SDK |
+
+A model is not a harness.
+DeepSeek, Qwen and other models run through these programs: through Claude Code by pointing its base URL at a compatible endpoint, through opencode by its provider setting.
+It is then still that program, so the adapter is the program's: one adapter per harness program, whichever model sits behind it.
+A model vendor's own harness is one more program, and gets its own adapter when someone writes one.
+Only `claude` and `codex` are bundled; opencode and pi have no adapter yet, and the table above is what one could offer.
+
+## The decisions
+
+Each decision is stated as the rule, why the table forces it, and what breaks without it.
+
+### One adapter per harness program
+
+The rule: the bridge's knowledge of how sessions live is one adapter per program, never per model.
+
+Why: how a session lives (files, flags, a service) is a property of the program.
+The model behind it changes nothing the bridge asks.
+
+Otherwise: either every model gets a copy of the same code, or the core of the bridge grows a branch per harness.
+
+### Every capability of an adapter is optional, and the floor is the turn-start hook
+
+The rule: no function of the interface is required.
+The one thing the bridge relies on from every harness is a hook at the start of a turn, so a session reads its inbox by itself on its next turn.
+
+Why: the table has no capability that all four share except that hook.
+pi's plain terminal mode has no outside channel, and Codex has no nudge.
+A required function would drop a harness entirely.
+
+Otherwise: only Claude Code could be connected, and the contract would again be built around it.
+
+### The bridge reaches a harness only through its adapter, and the adapter chooses the way
+
+The rule: the dispatcher asks what an adapter can do, never which harness it is; how the adapter reaches its harness is its own business.
+
+Why: the ways differ in kind.
+Claude Code is reached through files, opencode through `serve`, Codex through `app-server`, pi through an RPC process.
+The bridge need not know which.
+
+Otherwise: the core carries a branch per harness, the asymmetry the contract was written to remove (the dispatcher once special-cased `claude` when it listed sessions).
+
+### A role is a session's name, given when the owner likes, and the adapter turns it into an id
+
+The rule: the role is the harness session's name.
+The name is optional at launch and may be given later.
+Turning a name into the harness's own id is the adapter's `find`.
+
+Why: all four harnesses have names, set in different ways, and only Codex resumes by name.
+One word for the person, one adapter function for the how.
+
+Otherwise (a role taken from an environment variable alone): the variable leaks into child processes and does not survive a resume.
+
+### Resuming is always by id; the name only finds the id
+
+The rule: `find(name)` gives an id, and `wake` resumes that id.
+
+Why: an id is unique and names are not (two sessions may both be called `ops`; in opencode titles are not unique at all).
+Only Codex can resume by name, and what it picks when two match is unknown.
+
+Otherwise: the same role name could resume a different session on each harness, or on the same one on another day.
+
+### The installation names its default harness
+
+The rule: `AIMOST_DEFAULT_ADAPTER` names the harness of every role the registry does not name, and `claude` when it is not set.
+
+Why: an installation usually has one subscription and one harness, so the owner writes it once.
+
+Otherwise: every role would need its own registry line before it could be woken.
+
+### Bringing back a closed session defaults to a warning
+
+The rule: `relaunch` is `warn` unless the owner says otherwise, and `AIMOST_DEFAULT_RELAUNCH` sets the installation's default.
+
+Why: a launch spends the model, and spending is the owner's explicit decision.
+A server with background agents sets `on` in one line.
+
+Otherwise: the bridge would start paid sessions nobody asked for.
+
+### The harness names its lifecycle commands, and the owner's file only adds
+
+The rule: the commands a tool prints into a pane (`/compact` and the like) are named by the harness's adapter in its `LIFECYCLE` constant; the owner's `lifecycle` file and `AIMOST_LIFECYCLE` add to them and never replace them.
+
+Why: they differ by harness (`/compact` everywhere, `/new` and `/resume` in pi, nothing typed at all in opencode), and the bridge does not know them, the adapter does.
+The owner adds the commands of their own plugins.
+
+Otherwise (a file that replaces): a file naming one new command silently switches the guard off, `/wake-up` after a self-compaction counts as the owner's words, and a session's question stays in a terminal while the person is in the chat.
+
+### "Waiting for a person" is used where the adapter can say it
+
+The rule: the bridge does not wake a session that is waiting for a person, where its adapter can tell; where it cannot, only the rate limit of wakes protects the session.
+
+Why: Claude Code says it directly, opencode through its events, pi has no permission prompts to wait on, and for Codex it is unknown.
+
+Otherwise (required everywhere): opencode without its service and pi would stay outside the contract.
+
+### Holding the stop of a turn is optional
+
+The rule: delivery at the end of a turn, by blocking the stop, is used where the harness has it.
+
+Why: Claude Code and Codex can hold a stop, opencode and pi cannot.
+
+Otherwise: an event that arrives mid-turn waits for the next turn or for a nudge.
+
+### Live control of opencode and pi exists only for sessions started through their service
+
+The rule: state and nudge for these two harnesses are available when the session was started through `opencode serve` or pi's RPC mode, and not for a plain terminal session.
+
+Why: from outside, a plain terminal session of those programs cannot be seen.
+
+Otherwise: the contract would promise a state and a nudge it cannot deliver.
+This is the owner's choice of how to run sessions, and the product's principle is that every way works while what the bridge can do depends on the one chosen: terminal tabs, background sessions, a server, or chat only.
