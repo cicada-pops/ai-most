@@ -358,6 +358,34 @@ class Hours(IsolatedTest):
         self.assertTrue(any("HOURS" in line for line in lines), lines)
 
 
+class SetupModeFiles(IsolatedTest):
+    """design D3: `aimost setup --check` lists the chat mode files and changes nothing."""
+
+    def test_lists_every_chat_file_with_its_time_and_the_way_back(self):
+        from aimost import cli_setup
+        inbox.set_mode("alpha", "chat")
+        inbox.set_mode("beta", "cli")
+        inbox.set_mode("gamma", "auto")
+        inbox.set_mode("delta", "chat")
+        before = {p.name: p.read_text() for p in paths.inbox_dir().glob("*.mode")}
+        lines = []
+        cli_setup.check_mode_files(lines.append)
+        text = "\n".join(lines)
+        for role in ("alpha", "delta"):
+            self.assertRegex(text, rf"{role}: chat since \d\d\.\d\d \d\d:\d\d \u2014 `aimost inbox mode {role} auto`")
+        for role in ("beta", "gamma"):
+            self.assertNotIn(role, text)
+        self.assertEqual({p.name: p.read_text() for p in paths.inbox_dir().glob("*.mode")}, before, "nothing is changed")
+
+    def test_silent_without_chat_files_or_inbox(self):
+        from aimost import cli_setup
+        lines = []
+        cli_setup.check_mode_files(lines.append)
+        inbox.set_mode("beta", "cli")
+        cli_setup.check_mode_files(lines.append)
+        self.assertEqual(lines, [])
+
+
 class Trace(IsolatedTest):
     """delivery spec, the decision log: the inbox writes ``event-written``, ``released`` and ``read``."""
 

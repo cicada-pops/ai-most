@@ -127,24 +127,25 @@ NEW. Test: `tests/test_hooks.py`
 NEW. Test: `tests/test_hours.py`, `tests/test_commands.py`
 
 ### Requirement: Session mode — chat or cli
-A session's mode SHALL be `chat` (the inbox wakes it and delivers mid-turn, questions go to chat), `cli` (cut off from the inbox: woken only by a local peer's message, other events wait for `/inbox` typed by the owner, questions in the terminal), or `auto` — no label.
-In `auto` delivery SHALL follow the derived mode (`chat` if the role is named in the wake registry or has its own bot, otherwise `cli`), and a blocking question SHALL go where the owner spoke last (authority spec).
+A session's mode SHALL be one of three values, written in the role's mode file: `auto` (the default — a missing file reads as `auto`), `chat` (the inbox wakes the session and delivers mid-turn, questions go to chat) or `cli` (cut off from the inbox: woken only by a local peer's message, other events wait for `/inbox` typed by the owner, questions in the terminal).
+In `auto` the session SHALL be woken and delivered to as the effective mode derived for it (`chat` if the role is named in the wake registry, has its own bot or is live in the background, otherwise `cli`), and a blocking question SHALL go where the owner spoke last (authority spec); the effective mode of `chat` and `cli` is the value itself.
 Mode derivation needs only the name: when a registry is present but cannot be resolved into entries (a newer `version`, damage), a name a line-level scan of the file recovers in either shape's name syntax keeps its role in `chat` — a half-broken registry MUST NOT silently re-label roles to `cli`, which would change receipts and hook behavior along with waking; a damage so complete that no name is recoverable is indistinguishable from an unlisted role and derives as one, and the visible wake-off reason naming the file is what tells the owner that happened.
-A live background session MUST NOT be labelled `cli` (nobody reads its terminal): `aimost inbox mode <role> cli` and `/agent mode <role> cli` SHALL refuse it with the same reason, the command line with exit code 3, and a session that is not live is not refused.
-An unlabelled live session that its adapter's `sessions()` reports as `background` or `role_session` SHALL be labelled `chat`.
-An explicit label (`aimost inbox mode <role> chat|cli`) SHALL win; `aimost inbox mode <role> auto` SHALL remove it.
-A role, background or Codex session SHALL label itself `chat` on its first event if unlabelled (`--if-unset`); a launch MUST NOT override an explicit label.
+A live background session MUST NOT be set to `cli` (nobody reads its terminal): `aimost inbox mode <role> cli` and `/agent mode <role> cli` SHALL refuse it with the same reason, the command line with exit code 3, and a session that is not live is not refused.
+The mode SHALL be the owner's choice only: no hook, dispatcher or launch writes the mode file.
+A session in `auto` that is live in the background (its adapter's `sessions()` reports it `background` or `role_session`, or the session's own hook runs with `CLAUDE_CODE_SESSION_ATTENDED=0`, as a role started with `--agent`, or under Codex) SHALL have the effective mode `chat` while it is so, with the source `background`; the derivation is recomputed on every read and leaves nothing behind, so the same session attached to a terminal and typed into is not held in `chat` by its past.
+An effective mode MUST NOT decide where a question goes: a session in `auto` asks where the owner spoke last (authority spec), whatever its effective mode.
+`aimost inbox mode <role> auto|chat|cli` SHALL write the value; `aimost inbox mode <role>` SHALL print the value first and, for `auto`, the effective mode with its source after an arrow — callers that need the effective mode read it from `inbox.mode_of`, not from the printed line.
 In `cli` mode the dispatcher MUST NOT wake the session except for an unread local peer event (kind `message` or none, no `via`, not held), and then only a live idle session — it MUST NOT launch, resume or report as an orphan a closed one; the delivery hook MUST NOT deliver on PostToolUse nor block Stop and SHALL show the owner "📬 N new in inbox — /inbox"; `aimost inbox put` SHALL store the event and tell the sender the session answers on `/inbox`; the bridge SHALL react ⌨️ instead of 📬.
 The peer guard MUST act in `cli` as in `chat`.
 
 #### Scenario: a session started by hand
 - **WHEN** the owner starts `claude`, names the session `foo`, it has no bot and is not named in the wake registry
-- **THEN** `aimost inbox mode foo` prints `cli (auto: default)`; chat events do not wake it
+- **THEN** `aimost inbox mode foo` prints `auto → cli (default)`; chat events do not wake it
 Test: `tests/test_inbox.py` (SessionMode)
 
-#### Scenario: an unlabelled role with a bot
-- **WHEN** `foo` has its own bot and no label
-- **THEN** `aimost inbox mode foo` prints `chat (auto: own bot; questions where the owner spoke last …)` — the first word stays the delivery mode, callers read it
+#### Scenario: a role with a bot in auto
+- **WHEN** `foo` has its own bot and its mode is `auto`
+- **THEN** `aimost inbox mode foo` prints `auto → chat (own bot; questions where the owner spoke last …)`
 Test: `tests/test_inbox.py` (SessionMode)
 
 #### Scenario: another session writes to a cli session
@@ -174,13 +175,38 @@ Test: `tests/test_dispatch.py` (CliPeerWake)
 
 #### Scenario: a background session is refused cli at the command line
 - **WHEN** `aimost inbox mode ops cli` is run while a live background session named `ops` exists
-- **THEN** exit code 3 with the reason, and no label is written; for a closed `ops` the label is written
+- **THEN** exit code 3 with the reason, and the mode file is not changed; for a closed `ops` the value is written
 Test: `tests/test_commands.py` (Mode), `tests/test_inbox.py` (SessionMode)
 
-#### Scenario: an unlabelled role session
-- **WHEN** a live session named `ops` is reported with `role_session` by its adapter and has no label
-- **THEN** `ops` is labelled `chat` by the dispatcher
-Test: `tests/test_dispatch.py` (Wake)
+#### Scenario: a role session in auto
+- **WHEN** a live session named `ops` is reported with `role_session` by its adapter and its mode is `auto`
+- **THEN** its effective mode is `chat` with the source `background`, and the mode file is not written
+Test: `tests/test_dispatch.py` (CliModeRows.test_a_role_session_row_in_auto_writes_no_label)
+
+#### Scenario: a background session the owner attaches to and types into
+- **WHEN** a session `ops` in `auto` runs in the background with its own bot, the owner attaches a terminal to it and types a message, and the session asks a blocking question in that turn
+- **THEN** the question is asked in the terminal, the mode file of `ops` is unchanged, and `aimost inbox mode ops` prints `auto → chat (background; questions where the owner spoke last …)`
+Test: `tests/test_hooks.py` (AskGuardAuto.test_background_session_in_auto_asks_in_the_terminal_when_the_owner_typed), `tests/test_inbox.py` (SessionMode.test_background_fact_resolves_auto_to_chat_and_writes_nothing, SessionMode.test_printed_line_starts_with_the_value)
+
+### Requirement: `/session-mode` answers in the terminal without a model turn
+The plugin SHALL ship the command `/session-mode [cli|chat|auto]` for a Claude Code session, handled entirely by the bridge's prompt hook: the hook resolves the role as `/inbox` does (`AIMOST_ROLE`, else the session's name), applies the argument exactly as `aimost inbox mode <role> <arg>` does — the same refusal of `cli` for a live background session, the same mode file — and refuses the prompt with one line for the owner, so the model never sees the prompt and takes no turn.
+Without an argument the line SHALL show the mode as `aimost inbox mode <role>` prints it; with an argument it SHALL show the mode before and after (`ops: chat → auto → chat (own bot)`); a session without a role name SHALL get "this session has no name — /rename <role> first" and nothing is written.
+Where the bridge is not set up the hook SHALL stay silent and the command file SHALL tell the model to say only that the bridge is not set up here.
+
+#### Scenario: the owner returns a session to auto
+- **WHEN** a session named `ops` has the mode `chat` and the owner types `/session-mode auto` in its terminal
+- **THEN** the mode file holds `auto`, the terminal shows `ops: chat → auto → chat (own bot; …)`, and the transcript holds no model turn for that prompt
+Test: `tests/test_hooks.py` (SessionMode)
+
+#### Scenario: an unknown word
+- **WHEN** the owner types `/session-mode on`
+- **THEN** the line says the mode is cli, chat or auto, nothing is written, and the model takes no turn
+Test: `tests/test_hooks.py` (SessionMode)
+
+#### Scenario: a session without a name
+- **WHEN** an unnamed session without `AIMOST_ROLE` gets `/session-mode chat`
+- **THEN** the line asks for `/rename` first and no mode file is written for any role
+Test: `tests/test_hooks.py` (SessionMode)
 
 ### Requirement: Waking an idle or closed session
 The dispatcher SHALL wake a live idle session through its adapter's `nudge` (for the bundled `claude` adapter, an inter-session message "N in inbox — /inbox"); leave a busy one alone — a session its adapter reports busy, and for Claude Code that means its turn has not ended and its transcript changed recently, the adapter reporting `idle` for one whose turn ended or whose transcript has been silent for `AIMOST_BUSY_QUIET_S` (120 s); resume a closed role listed in the wake registry with the launch its entry resolves to — the named adapter's command, the installation's default adapter when the entry names none (`AIMOST_DEFAULT_ADAPTER`, `claude` when it is not set; an unlisted role is asked of the same adapter), or the entry's own `cmd` when it carries one — and a closed role is launched only as its entry's `relaunch` allows: `on` resumes as just said; `off` never launches — the unread events wait in the inbox, a live session of the role is still nudged, the log names the leave-alone once an hour (today's rhythm of the `cli` mode note), and the "nobody to wake" telling is not spoken, the owner having chosen this silence; `warn` — what an absent value means, unless the installation's `AIMOST_DEFAULT_RELAUNCH` (`on`, `warn` or `off`) names another; the entry's own value always wins over it — launches nothing and does not keep that silence quiet: the owner is told with the same start hint as the "nobody to wake" DM, on its own stated rhythm — one direct message per batch of new events, never repeated by a timer (the unlisted role's note, not a listed role's timer repeat: a role whose relaunch stands at `warn` inherits the telling, not the 15-minute floor) — so a closed role teaches its owner the knob instead of leaving them to an evening of nothing.
