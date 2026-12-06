@@ -7,6 +7,8 @@ closed launch, the liveness and the nudge are a harness adapter's (``adapters``:
 session, ``live``: ``none`` | ``idle`` | ``busy`` | ``waiting`` | None, ``nudge``); what stays here is the policy around
 them. The dispatcher reads no session list and no transcript, and runs no harness's program to deliver a message:
 
+    two or more live sessions named after the role (the adapter's ``sessions()``) → nothing is woken, the owner gets one
+        message from the role's bot per batch of new events telling the sessions apart (decision log ``ambiguous``);
     live and idle (the adapter's word) → the adapter's ``nudge`` with "N new in inbox — /inbox" — for every harness
         alike; an adapter without ``nudge`` leaves its live session to its own hooks. ``target`` (the session is not
         there) is the wake's failure of kind ``-p``; ``fault`` (the adapter's way is broken) is a failure of kind
@@ -32,11 +34,14 @@ except a closed session of a harness that reports its end, with unread events, t
 meanwhile): it is resumed, a repeated resume at most every AIMOST_RESUME_RETRY_S (900 s); a fire-and-forget role is
 re-fired only per batch of new events. A session in CLI mode is woken only for an unread local peer message and only when it is live and idle (never launched). A wake that failed to launch is retried on
 the next pass; a launched wake is never retried by itself — the log says whether the inbox cursor moved within
-AIMOST_WAKE_VERIFY_S (300 s). The same kind failing AIMOST_WAKE_ALERT_N (5) times in a row per role is a defect, not bad
+AIMOST_WAKE_VERIFY_S (300 s); a resume of a liveness adapter is also asked once, on the first pass AIMOST_WAKE_SETTLE_S
+(60 s) after it: ``none`` with the cursor not moved is a role that could not start, reported at once (``_gone``). The same kind failing AIMOST_WAKE_ALERT_N (5) times in a row per role is a defect, not bad
 luck: one ``ALERT`` log line and one DM to the owner per streak (re-alert at earliest every AIMOST_WAKE_ALERT_COOLDOWN_S,
-3600 s; the streak survives restarts in ``wake-failures.json``). Wakes run in their own systemd scope (a detached launch:
-a transient unit with the same memory cap) where a user systemd exists, not inside the dispatcher's service cgroup (its
-memory cap would kill the woken session).
+3600 s; the streak survives restarts in ``wake-failures.json``). Wakes run in their own systemd scope where a user
+systemd exists, not inside the dispatcher's service cgroup (its memory cap would kill the woken session): under
+AIMOST_WAKE_MEM where the command is the session (a detached launch is a transient unit with the same cap), without a cap
+for an adapter that declares ``HANDS_OFF`` (its command only hands the session to the harness's daemon and exits). Every
+adapter launch gets one environment, ``launch_env``.
 
 State next to the inboxes: ``<role>.woke`` "<lines> <time> [mode]", ``<role>.verify`` "<time> <cursor> <mode>",
 ``<role>.cli-log``, ``<role>.relaunch-log``; log — ``dispatch.log``.
@@ -299,12 +304,15 @@ def _scope_available() -> bool:
 
 
 def wake_run(name: str, argv: List[str], cwd: str, timeout: Optional[float] = None,
-             env: Optional[dict] = None) -> int:
-    """Run a wake command in its own scope (memory cap AIMOST_WAKE_MEM, 4G); returns the exit code (124 on timeout)."""
+             env: Optional[dict] = None, capped: bool = True) -> int:
+    """Run a wake command in its own scope, out of the dispatcher's service cgroup, under the memory cap AIMOST_WAKE_MEM
+    (4G) — except ``capped=False``, the launch of a hands-off adapter (``HANDS_OFF``): its command only hands the
+    session to a harness daemon, so a cap on the scope would bound the client and nothing else. Returns the exit code
+    (124 on timeout)."""
     if _scope_available():
         unit = f"aimost-wake-{re.sub(r'[^A-Za-z0-9_-]', '_', name)}-{time.time_ns()}"
-        argv = ["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--unit={unit}",
-                "-p", f"MemoryMax={os.environ.get('AIMOST_WAKE_MEM', '4G')}", "-p", "MemorySwapMax=0", "--"] + argv
+        cap = ["-p", f"MemoryMax={os.environ.get('AIMOST_WAKE_MEM', '4G')}", "-p", "MemorySwapMax=0"] if capped else []
+        argv = ["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--unit={unit}"] + cap + ["--"] + argv
     try:
         with open(paths.inbox_dir() / "dispatch.log", "a") as logf:
             return subprocess.run(argv, cwd=cwd, timeout=timeout, env=env, stdin=subprocess.DEVNULL,
@@ -322,12 +330,56 @@ def _reap() -> None:
     _children[:] = [c for c in _children if c.poll() is None]
 
 
-def _detached_env(name: str) -> Dict[str, str]:
-    """What a detached launch gets, the same on both paths (a transient unit and the plain child): the dispatcher's
-    PATH and PYTHONPATH, its bridge settings (``AIMOST_*``), HOME and the XDG dirs — not the rest of its environment —
-    and ``AIMOST_ROLE``, by which the resumed session's hook names its role."""
-    keep = {k: v for k, v in os.environ.items()
-            if k in ("PATH", "PYTHONPATH", "HOME", "LANG") or k.startswith(("AIMOST_", "XDG_"))}
+_LISTED_NAMES = ("PATH", "PYTHONPATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TZ", "TMPDIR", "SSH_AUTH_SOCK",
+                 "DBUS_SESSION_BUS_ADDRESS", "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "HTTP_PROXY", "HTTPS_PROXY",
+                 "NO_PROXY")
+_LISTED_PREFIXES = ("AIMOST_", "LC_", "XDG_")
+
+
+def _names(value: str) -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
+    """An owner's name list (commas or spaces; a trailing ``*`` is a prefix) → (exact names, prefixes)."""
+    items = [x for x in re.split(r"[,\s]+", value or "") if x]
+    return (tuple(x for x in items if not x.endswith("*")), tuple(x[:-1] for x in items if x.endswith("*") and x[:-1]))
+
+
+def _hit(key: str, names: Tuple[str, ...], prefixes: Tuple[str, ...]) -> bool:
+    return key in names or (bool(prefixes) and key.startswith(prefixes))
+
+
+def _provider_env(known: Optional[Dict[str, object]] = None) -> Tuple[str, ...]:
+    """The names and prefixes of the provider and credential variables of the adapters in use (the default one and those
+    the registry names): what each adapter's ``PROVIDER_ENV`` says. ``known`` maps names to modules the caller already
+    loaded (not loaded again). The dispatcher knows no harness's names itself."""
+    try:
+        used = {_default_adapter()} | {str(e.get("adapter")) for e in wake_entries().values() if e.get("adapter")}
+    except Exception:
+        used = {"claude"}
+    out: List[str] = []
+    for a in sorted(used):
+        try:
+            m = (known or {}).get(a) or adapters.load(a)
+            out += [x for x in (getattr(m, "PROVIDER_ENV", ()) or ()) if isinstance(x, str) and x]
+        except adapters.AdapterError:
+            continue
+    return tuple(out)
+
+
+def launch_env(name: str, known: Optional[Dict[str, object]] = None) -> Dict[str, str]:
+    """What every launch of an adapter gets, closed or detached, on every path (a scope, a transient unit, the plain
+    child), by the owner's rule ``AIMOST_LAUNCH_ENV``: ``all`` (default) — the dispatcher's whole environment; ``listed`` —
+    the bridge's own variables, the owner's session environment and ``AIMOST_LAUNCH_ENV_KEEP``. ``AIMOST_LAUNCH_ENV_DROP``
+    removes names in ``all``. In both, the provider and credential variables of the adapters in use are never passed (the
+    provider of a session is the role's settings), and ``AIMOST_ROLE`` names the role, by which the resumed session's hook
+    names its role. ``known``: adapter modules the caller has loaded, by name."""
+    provider = _provider_env(known)
+    if (os.environ.get("AIMOST_LAUNCH_ENV") or "all").strip() == "listed":
+        kn, kp = _names(os.environ.get("AIMOST_LAUNCH_ENV_KEEP", ""))
+        keep = {k: v for k, v in os.environ.items()
+                if k in _LISTED_NAMES or k.upper() in _LISTED_NAMES or k.startswith(_LISTED_PREFIXES) or _hit(k, kn, kp)}
+    else:
+        dn, dp = _names(os.environ.get("AIMOST_LAUNCH_ENV_DROP", ""))
+        keep = {k: v for k, v in os.environ.items() if not _hit(k, dn, dp)}
+    keep = {k: v for k, v in keep.items() if not (provider and k.startswith(provider))}
     keep["AIMOST_ROLE"] = name
     return keep
 
@@ -338,7 +390,7 @@ def wake_detached(name: str, argv: List[str], cwd: str) -> int:
     ``systemd-run --scope``, which stays attached to the dispatcher); the return code is only that of the hand-off —
     0 enqueued/started, 124 the hand-off did not answer (the unit may be queued: the caller does not launch again),
     127 not startable."""
-    env = _detached_env(name)
+    env = launch_env(name)
     if _scope_available():
         unit = f"aimost-wake-{re.sub(r'[^A-Za-z0-9_-]', '_', name)}-{time.time_ns()}"
         argv = ["systemd-run", "--user", "--quiet", "--collect", f"--unit={unit}", f"--working-directory={cwd}"] + \
@@ -469,6 +521,94 @@ def verify(box: inbox.Inbox, final: bool = False) -> None:
         vf.unlink(missing_ok=True)
         if fed:
             _feed_streak(box, mode[len("adapter:"):], False)
+
+
+def settle(box: inbox.Inbox) -> None:
+    """A resume of a liveness adapter, judged once a settle time later (``AIMOST_WAKE_SETTLE_S``, 60 s) on the first pass
+    after it: the adapter's ``live`` says ``none`` and the cursor has not moved — the session was stopped at once, a
+    resume failure reported now (``_gone``). A live session (idle, busy, waiting), a cursor that moved, or a query that
+    does not answer is no verdict of death: the check window (``verify``) judges as before."""
+    sf = box.dir / f"{box.name}.settle"
+    v = _read(sf)
+    if len(v) < 3:
+        if v:
+            sf.unlink(missing_ok=True)
+        return
+    try:
+        t0, cur0, aname = int(v[0]), int(v[1]), v[2]
+    except ValueError:
+        sf.unlink(missing_ok=True)
+        return
+    if box.cursor() > cur0:
+        sf.unlink(missing_ok=True)
+        wake_ok(box.name, "resume")
+        return
+    if time.time() - t0 < _env_f("AIMOST_WAKE_SETTLE_S", 60):
+        return
+    sf.unlink(missing_ok=True)
+    try:
+        mod = adapters.load(aname)
+        if not adapters.has_live(mod):
+            return
+        st = adapters.bounded(mod.live, wake_timeout(), "live()", box.name)
+    except (Exception, SystemExit):
+        return   # no answer: no verdict
+    if st in ("idle", "busy", "waiting"):
+        wake_ok(box.name, "resume")
+    elif st == "none":
+        _gone(box, mod, aname, int(time.time()) - t0)
+
+
+def _gone(box: inbox.Inbox, mod, aname: str, seconds: int) -> None:
+    """A role that could not start: the resume is a failure of the streak and is reported at once — in the thread of
+    every unread chat post, from the role's own bot, and in a DM to the owner with the adapter's start hint; a role
+    without a bot of its own tells the owner through the relay. Said once per batch of events (a mark with the line count),
+    so the retries every ``AIMOST_RESUME_RETRY_S`` stay silent until something new arrives."""
+    name = box.name
+    n, total = box.count(), len(box._lines())
+    log(f"wake {name} — resume ({aname}) did not start: no live session {seconds} s later and the inbox is unread")
+    try:
+        trace.record("wake-verdict", src="dispatch", role=name, data={"result": "gone", "seconds": seconds, "kind": "launch"})
+    except Exception:
+        pass
+    (box.dir / f"{name}.verify").unlink(missing_ok=True)   # this verdict stands for the window's
+    wake_failed(name, "resume", box, n)
+    mark = box.dir / f"{name}.gone"
+    done = _read(mark)
+    if done and total <= int(done[0] if done[0].isdigit() else 0):
+        return
+    unread = [e for _, e in box._visible()]
+    chat = [e for e in unread if e.get("via") and (e.get("thread") or e.get("post"))]
+    first = (chat or unread or [{}])[0]
+    who = str(first.get("from") or first.get("role") or "someone")
+    said = " ".join(str(first.get("text") or "").split())
+    said = said[:120] + ("…" if len(said) > 120 else "")
+    hint = os.environ.get("AIMOST_WAKE_HINT") or adapters.hint_of(mod, name)
+    text = (f"✋ {name} could not start: its session was stopped right after the dispatcher resumed it, "
+            f"{n} unread in the inbox. The post it could not answer — {who}: “{said}”. "
+            f"Start it by hand: {hint.replace('{role}', name)}.")
+    if connections.has_bot(name):
+        roots: Dict[str, str] = {}
+        for e in chat:
+            roots.setdefault(str(e.get("thread") or e.get("post")), str(e["via"]))
+        for root, via in roots.items():
+            try:
+                r = subprocess.run(post_argv() + ["--via", via, "--thread", root, "--plain",
+                                                  f"{name} could not start — its owner is told"],
+                                   capture_output=True, timeout=30, env=dict(os.environ, AIMOST_ROLE=name))
+                if r.returncode != 0:
+                    log(f"wake {name}: the reply in thread {root[:8]} did not go out")
+            except (OSError, subprocess.TimeoutExpired):
+                log(f"wake {name}: the reply in thread {root[:8]} did not go out")
+        _alert_owner(name, box, text)
+    else:
+        try:
+            sent = _dm_owner(text)
+        except Exception:
+            sent = False
+        if not sent:
+            log(f"wake {name}: the DM to the owner did not go out (no relay bot answered)")
+    _write(mark, total)
 
 
 def _feed_streak(box: inbox.Inbox, aname: str, read: bool) -> None:
@@ -659,6 +799,7 @@ def _pass_once() -> None:
         except inbox.InboxError:
             continue
         verify(box)
+        settle(box)
         n = box.count()
         if n <= 0:
             _wake_memo.pop(name, None)
@@ -814,6 +955,8 @@ def _one(box: inbox.Inbox, n: int, rows: Optional[list], entry: dict) -> None:
             mod = None   # `adapters.attempt` names it in the log and feeds the streak
     # a role of an adapter without liveness is treated closed
     has_live = mod is not None and adapters.has_live(mod)
+    if cmd is None and has_live and _ambiguous(box, mod, aname, total):
+        return   # two live sessions carry the name: none is woken, the owner was told which is which
     if cmd is not None or not has_live:
         st = "none"
     else:
@@ -884,10 +1027,13 @@ def _one(box: inbox.Inbox, n: int, rows: Optional[list], entry: dict) -> None:
         _write(woke, total, now, "orphan")
         return
     if plan.live:
-        rc = wake_run(name, plan.argv, cwd=plan.cwd, timeout=wake_timeout())
+        hands_off = getattr(plan.module, "HANDS_OFF", False) is True
+        rc = wake_run(name, plan.argv, cwd=plan.cwd, timeout=wake_timeout(), env=launch_env(name, {aname: mod}), capped=not hands_off)
         if rc == 0:
             log(f"wake {name} ({n}) — resume ({aname})")
-            wake_ok(name, "resume")
+            # the client's exit code proves nothing for a session the harness may stop at once: the settle check
+            # (`settle`) is the verdict, and it ends or grows the streak
+            _write(box.dir / f"{name}.settle", int(time.time()), box.cursor(), aname)
         elif rc == 124:   # a launch that never returns (no `--bg`): the adapter's defect, not the harness's
             log(f"wake {name} — resume ({aname}) timed out after {wake_timeout():g} s, the command did not return")
             wake_failed(name, adapters.KIND, box, n)
@@ -909,6 +1055,58 @@ def _one(box: inbox.Inbox, n: int, rows: Optional[list], entry: dict) -> None:
         log(f"wake {name} — {aname} launch failed to start, retry on the next pass")
         wake_failed(name, adapters.KIND, box, n)
         _write(woke, prev, now)
+
+
+def _when(v: object) -> str:
+    try:
+        return datetime.fromtimestamp(float(v)).strftime("%Y-%m-%d %H:%M")   # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError, OSError):
+        return str(v)
+
+
+def ambiguous_text(name: str, mine: List[dict], n: int) -> str:
+    """The owner's message about a name that two live sessions carry: one line per session — its id, background or terminal,
+    directory, start and last activity, as far as the adapter's rows give them — and which one to keep."""
+    def active(r: dict) -> float:
+        v = r.get("last_active_at")
+        return float(v) if isinstance(v, (int, float)) else -1.0
+    ordered = sorted(mine, key=active, reverse=True)
+    lines = []
+    for r in ordered:
+        bits = [str(r.get("session_id") or "no id"), "background" if r.get("background") else "terminal"]
+        if r.get("cwd"):
+            bits.append(str(r["cwd"]))
+        if r.get("started_at") is not None:
+            bits.append(f"started {_when(r['started_at'])}")
+        if r.get("last_active_at") is not None:
+            bits.append(f"last active {_when(r['last_active_at'])}")
+        lines.append("- " + " · ".join(bits))
+    newest = ordered[0] if active(ordered[0]) >= 0 else None
+    advice = (f"Keep {newest.get('session_id') or 'the first'} (active last) and stop the others." if newest
+              else "Keep the one you work in and stop the others.")
+    return (f"✋ {name}: {len(mine)} live sessions carry this name, so nothing is woken — a message could reach the wrong "
+            f"one. {n} unread wait in the inbox; a live session reads them on its next turn.\n" + "\n".join(lines)
+            + "\n" + advice)
+
+
+def _ambiguous(box: inbox.Inbox, mod, aname: str, total: int) -> bool:
+    """More than one live session of the adapter named after the role: True — nothing is nudged or resumed, the decision
+    log says ``ambiguous``, and the owner gets one message from the role's bot per batch of new events. An adapter
+    without ``sessions()`` cannot tell (False); neither can one that does not answer."""
+    name = box.name
+    rows = adapters.sessions_of(mod, wake_timeout())
+    mine = [r for r in rows or [] if r.get("name") == name]
+    if len(mine) < 2:
+        return False
+    _skip(box, "ambiguous")
+    mark = box.dir / f"{name}.ambiguous"
+    done = _read(mark)
+    if done and done[0].isdigit() and total <= int(done[0]):
+        return True
+    log(f"wake {name} — {len(mine)} live sessions carry the name, none is woken ({aname}); the owner is told")
+    _alert_owner(name, box, ambiguous_text(name, mine, box.count()))
+    _write(mark, total)
+    return True
 
 
 def _role_settings(name: str) -> str:
@@ -1052,7 +1250,22 @@ def _default_hint(name: str) -> Optional[str]:
         return None
 
 
+def note_provider_env() -> None:
+    """One log line at the dispatcher's start: the provider and credential variables (an adapter's ``PROVIDER_ENV``, names
+    and prefixes) that the dispatcher's own environment carries, for the adapters in use — names, never values. Silent
+    when there are none. Launches of adapters do not pass them on (``launch_env``)."""
+    try:
+        spec = _provider_env()
+        names = sorted(k for k in os.environ if spec and k.startswith(spec))
+        if names:
+            log(f"the dispatcher's environment carries provider variables: {', '.join(names)} — launches do not pass "
+                "them on; a role's provider is its settings")
+    except Exception:
+        pass
+
+
 def serve() -> None:
+    note_provider_env()
     every = _env_f("AIMOST_DISPATCH_EVERY_S", 5)
     while True:
         try:

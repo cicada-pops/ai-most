@@ -35,6 +35,15 @@ def transcript_of(sid: str) -> Optional[Path]:
     return hits[0] if hits else None
 
 
+def last_active(sid: str) -> Optional[int]:
+    """When the session's transcript was last written (epoch seconds), None without a transcript."""
+    tp = transcript_of(sid)
+    try:
+        return int(tp.stat().st_mtime) if tp else None
+    except OSError:
+        return None
+
+
 # ── the titles ─────────────────────────────────────────────────────────────────────────────────────────────────────────
 def find_transcripts(needle: str) -> List[Path]:
     """Transcripts containing the needle. Never loads one into memory: ``grep -lF`` keeps memory flat; without grep — a

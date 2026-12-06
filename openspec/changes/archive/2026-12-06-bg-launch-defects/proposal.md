@@ -2,7 +2,7 @@
 
 ## Why
 
-Some harnesses run a background session in a [harness daemon](../../../docs/glossary.md#harness-daemon): Claude Code's `claude --bg` is a client that hands the session to a daemon and exits at once.
+Some harnesses run a background session in a [harness daemon](../../../../docs/glossary.md#harness-daemon): Claude Code's `claude --bg` is a client that hands the session to a daemon and exits at once.
 The daemon is started on demand by whichever client comes first, outlives it, spawns every session itself, and builds the session's environment from its own process and the settings files — not from the client that asked.
 The dispatcher's closed launch of the `claude` adapter is such a client, and the code treats it as if it were the session.
 

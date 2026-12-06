@@ -492,7 +492,7 @@ class Wake(DispatchTest):
         self.set_agents([{"name": "steward", "sessionId": "SID-1", "status": "waiting", "waitingFor": "permission",
                           "kind": "background", "cwd": "/w"}])
         rows = [{"name": "steward", "status": "waiting", "waiting_for": "permission", "cwd": "/w", "background": True,
-                 "role_session": False, "session_id": "SID-1"}]
+                 "role_session": False, "session_id": "SID-1", "last_active_at": mock.ANY}]
         with mock.patch.object(activity, "status_sync") as ss, mock.patch.object(activity, "waiting_notify") as wn:
             self.once()
         ss.assert_called_once_with(rows)
@@ -1132,7 +1132,8 @@ class Policy(DispatchTest):
 
     # ── the detached hand-off
     def test_a_detached_unit_and_the_fallback_get_the_same_environment(self):
-        with mock.patch.dict(os.environ, {"PYTHONPATH": "/opt/aimost/src", "AIMOST_STATE": "/s", "SECRET_KEY": "k"}):
+        with mock.patch.dict(os.environ, {"PYTHONPATH": "/opt/aimost/src", "AIMOST_STATE": "/s", "SECRET_KEY": "k",
+                                          "AIMOST_LAUNCH_ENV": "listed"}):
             with mock.patch.object(dispatch, "_scope_available", return_value=True), \
                     mock.patch.object(dispatch.subprocess, "run") as run:
                 run.return_value.returncode = 0
@@ -1584,6 +1585,58 @@ class CliPeerWake(DispatchTest):
 
 
 class Scope(DispatchTest):
+    """The scope of a launch: capped where the command is the session, uncapped where it only hands the session to a
+    daemon (delivery: "The memory cap applies to what it bounds")."""
+
+    def registry(self, *tables):
+        paths.wake_list().write_text("version = 1\n" + "".join("\n[[entry]]\n" + t + "\n" for t in tables))
+
+    def scoped_argv(self, role_table, role="steward"):
+        self.registry(role_table)
+        got = []
+
+        def run(argv, **kw):
+            got.append(list(argv))
+            r = mock.Mock()
+            r.returncode, r.stdout = 0, ""
+            return r
+        real = subprocess.run
+        with mock.patch.object(dispatch, "_scope_available", return_value=True), \
+                mock.patch.object(dispatch.subprocess, "run", lambda argv, **kw: run(argv, **kw)
+                                  if argv and argv[0] == "systemd-run" else real(argv, **kw)):
+            self.once()
+        return [a for a in got if a[0] == "systemd-run"]
+
+    def test_a_hands_off_launch_has_no_cap(self):
+        argv, = self.scoped_argv('name = "steward"\nrelaunch = "on"')
+        self.assertIn("--scope", argv)
+        self.assertNotIn("MemoryMax", " ".join(argv))
+        self.assertNotIn("MemorySwapMax", " ".join(argv))
+        self.assertEqual(argv[argv.index("--") + 1:][:2], [os.environ["AIMOST_CLAUDE_BIN"], "--bg"])
+
+    def test_a_session_that_is_the_process_keeps_its_cap(self):
+        with mock.patch.object(dispatch, "_scope_available", return_value=True), \
+                mock.patch.object(dispatch.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            dispatch.wake_run("r1", ["sh", "-c", "true"], "/", env={})   # a cmd entry, the messenger, the courier
+            dispatch.wake_detached("r1", ["codex"], "/srv/x")              # the detached unit of a fire-and-forget adapter
+        for call in run.call_args_list:
+            argv = call[0][0]
+            self.assertIn("MemoryMax=4G", argv)
+            self.assertIn("MemorySwapMax=0", argv)
+
+    def test_the_cap_follows_AIMOST_WAKE_MEM_for_a_capped_scope(self):
+        with mock.patch.dict(os.environ, {"AIMOST_WAKE_MEM": "1G"}), \
+                mock.patch.object(dispatch, "_scope_available", return_value=True), \
+                mock.patch.object(dispatch.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            dispatch.wake_run("r1", ["true"], "/", capped=True)
+        self.assertIn("MemoryMax=1G", run.call_args[0][0])
+
+    def test_only_an_adapter_that_says_so_is_hands_off(self):
+        self.assertIs(claude_adapter.HANDS_OFF, True)
+        self.assertFalse(getattr(codex_adapter, "HANDS_OFF", False))
+
     @unittest.skipUnless(shutil.which("systemd-run") and subprocess.run(
         ["systemctl", "--user", "show-environment"], capture_output=True).returncode == 0, "no user systemd")
     def test_wakes_run_in_their_own_scope(self):
@@ -1827,3 +1880,314 @@ class Cli(DispatchTest):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LaunchEnv(DispatchTest):
+    """One environment for every launch of an adapter (delivery: "A launch of an adapter starts in an environment the
+    dispatcher chose")."""
+
+    def registry(self, *tables):
+        paths.wake_list().write_text("version = 1\n" + "".join("\n[[entry]]\n" + t + "\n" for t in tables))
+
+    def bg_env(self):
+        out = {}
+        for line in (self.tmp / "claude" / "bgenv").read_text().splitlines():
+            k, _, v = line.partition("=")
+            out[k] = v
+        return out
+
+    def closed_env(self, extra, **owner):
+        """The environment of the process a closed launch of ``steward`` starts, the dispatcher's carrying ``extra``."""
+        self.registry('name = "steward"\nrelaunch = "on"')
+        with mock.patch.dict(os.environ, dict(extra, **owner)):
+            self.once()
+        self.assertEqual(self.n("--resume SID-1"), 1)
+        return self.bg_env()
+
+    def test_a_closed_launch_drops_the_provider_variables_and_keeps_the_rest(self):
+        gateway = {"ANTHROPIC_BASE_URL": "http://gw.example", "ANTHROPIC_API_KEY": "sk-secret",
+                   "CLAUDE_CODE_USE_BEDROCK": "1", "CLAUDE_CODE_OAUTH_TOKEN": "tok"}
+        env = self.closed_env(dict(gateway, UNIT_ONLY_VAR="x", SSH_AUTH_SOCK="/run/agent.sock"))
+        for k in gateway:
+            self.assertNotIn(k, env)
+        self.assertEqual(env["AIMOST_ROLE"], "steward")
+        self.assertEqual(env["SSH_AUTH_SOCK"], "/run/agent.sock")
+        self.assertEqual(env["UNIT_ONLY_VAR"], "x")
+        self.assertEqual(env["PATH"], os.environ["PATH"])
+
+    def test_the_owner_drops_a_variable(self):
+        env = self.closed_env({"DISPLAY": ":0", "GTK_MODULES": "gail", "UNIT_ONLY_VAR": "x"},
+                              AIMOST_LAUNCH_ENV_DROP="DISPLAY, GTK_*")
+        self.assertNotIn("DISPLAY", env)
+        self.assertNotIn("GTK_MODULES", env)
+        self.assertEqual(env["UNIT_ONLY_VAR"], "x")
+
+    def test_the_drop_list_takes_commas_or_spaces(self):
+        env = self.closed_env({"A_ONE": "1", "B_TWO": "2", "C_THREE": "3"}, AIMOST_LAUNCH_ENV_DROP="A_ONE,B_*  ")
+        self.assertEqual([k in env for k in ("A_ONE", "B_TWO", "C_THREE")], [False, False, True])
+
+    def test_only_the_listed_variables(self):
+        env = self.closed_env({"NODE_EXTRA_CA_CERTS": "/ca.pem", "ANTHROPIC_BASE_URL": "http://gw.example",
+                               "SSH_AUTH_SOCK": "/run/agent.sock", "UNIT_ONLY_VAR": "x", "https_proxy": "http://p:1"},
+                              AIMOST_LAUNCH_ENV="listed", AIMOST_LAUNCH_ENV_KEEP="NODE_EXTRA_CA_CERTS, ANTHROPIC_BASE_URL")
+        self.assertEqual(env["NODE_EXTRA_CA_CERTS"], "/ca.pem")
+        self.assertEqual(env["SSH_AUTH_SOCK"], "/run/agent.sock")
+        self.assertEqual(env["https_proxy"], "http://p:1", "a proxy variable in either case")
+        self.assertEqual(env["AIMOST_ROLE"], "steward")
+        self.assertNotIn("UNIT_ONLY_VAR", env)
+        self.assertNotIn("ANTHROPIC_BASE_URL", env, "a provider variable is never passed, even when kept")
+
+    def test_closed_and_detached_launches_share_one_environment(self):
+        self.registry('name = "steward"\nrelaunch = "on"')
+        seen = {}
+
+        def run(name, argv, cwd, timeout=None, env=None, **kw):
+            seen["closed"] = env
+            return 0
+        with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "k", "UNIT_ONLY_VAR": "x", "AIMOST_LAUNCH_ENV": "listed"}):
+            with mock.patch.object(dispatch, "wake_run", run):
+                self.once()
+            with mock.patch.object(dispatch.subprocess, "Popen") as po:
+                dispatch.wake_detached("coder", ["codex"], str(self.tmp))
+        seen["detached"] = po.call_args[1]["env"]
+        self.assertIsNotNone(seen["closed"], "an adapter launch passes the environment it chose")
+        a, b = dict(seen["closed"]), dict(seen["detached"])
+        self.assertEqual((a.pop("AIMOST_ROLE"), b.pop("AIMOST_ROLE")), ("steward", "coder"))
+        self.assertEqual(a, b)
+        self.assertNotIn("UNIT_ONLY_VAR", a)
+
+    def test_an_own_command_keeps_the_dispatcher_environment(self):
+        out = self.tmp / "cmd.env"
+        self.registry(f'name = "steward"\ncmd = ["sh", "-c", "env > {out}"]')
+        with mock.patch.dict(os.environ, {"UNIT_ONLY_VAR": "kept", "AIMOST_LAUNCH_ENV": "listed"}):
+            self.once()
+        text = out.read_text()
+        self.assertIn("UNIT_ONLY_VAR=kept", text)
+        self.assertIn("AIMOST_WAKE_ROLE=steward", text)
+
+    def test_the_start_up_line_names_provider_variables_never_values(self):
+        with mock.patch.dict(os.environ, {"ANTHROPIC_BASE_URL": "http://gw.example", "ANTHROPIC_API_KEY": "sk-secret",
+                                          "UNIT_ONLY_VAR": "x"}):
+            dispatch.note_provider_env()
+        log = self.dlog()
+        self.assertIn("ANTHROPIC_BASE_URL", log)
+        self.assertIn("ANTHROPIC_API_KEY", log)
+        self.assertNotIn("UNIT_ONLY_VAR", log)
+        self.assertNotIn("sk-secret", log)
+        self.assertNotIn("gw.example", log)
+
+    def test_the_start_up_line_is_silent_without_provider_variables(self):
+        with mock.patch.dict(os.environ, {"UNIT_ONLY_VAR": "x"}):
+            for k in list(os.environ):
+                if k.startswith(("ANTHROPIC_", "CLAUDE_CODE_USE_", "AWS_BEARER_")) or k == "CLAUDE_CODE_OAUTH_TOKEN":
+                    del os.environ[k]
+            dispatch.note_provider_env()
+        self.assertFalse((paths.inbox_dir() / "dispatch.log").exists())
+
+    def test_the_dispatcher_holds_no_harness_variable_name(self):
+        src = Path(dispatch.__file__).read_text()
+        self.assertNotIn("ANTHROPIC", src)
+        self.assertEqual(wakecourier.PROVIDER_ENV, claude_adapter.PROVIDER_ENV, "one constant, not two lists")
+
+
+class DeadResume(DispatchTest):
+    """A role that cannot start is reported at once, by its own bot (delivery: "A role that cannot start is reported at
+    once, by its own bot")."""
+
+    def setUp(self):
+        super().setUp()
+        paths.wake_list().write_text('version = 1\n\n[[entry]]\nname = "steward"\nrelaunch = "on"\n')
+        self.box.put("please look", sender="colleague", via="chan9", thread="root1", post="post1", channel="town")
+        patcher = mock.patch.object(dispatch.connections, "has_bot", return_value=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def resume(self):
+        self.once()
+        self.assertEqual(self.n("--resume SID-1"), 1, "the resume went out")
+
+    def settle(self, **env):
+        self.once(AIMOST_WAKE_SETTLE_S="0", **env)
+
+    def test_a_resume_that_died_is_reported_in_the_thread_and_to_the_owner(self):
+        self.resume()
+        self.assertEqual(self.posted(), "", "nothing is said before the settle time")
+        self.once()   # the default settle time (60 s) has not passed
+        self.assertEqual(self.posted(), "")
+        self.settle()
+        lines = self.posted().splitlines()
+        reply = [x for x in lines if "--thread root1" in x]
+        self.assertEqual(len(reply), 1, lines)
+        self.assertTrue(reply[0].startswith("steward --via chan9 "), "from the role's own bot")
+        self.assertIn("steward could not start — its owner is told", reply[0])
+        dm = [x for x in lines if "--channel dm" in x]
+        self.assertEqual(len(dm), 1, lines)
+        self.assertTrue(dm[0].startswith("steward --via chan9 "))
+        self.assertIn("please look", dm[0], "the post it could not answer")
+        self.assertIn("claude -n steward", dm[0], "the adapter's start hint")
+        self.assertEqual([r["data"]["result"] for r in trace.read_all() if r["code"] == "wake-verdict"], ["gone"])
+
+    def test_every_waiting_post_gets_a_reply_in_its_own_thread(self):
+        self.box.put("second ask", sender="other", via="chan9", thread="root2", post="post2", channel="town")
+        self.resume()
+        self.settle()
+        threads = sorted(x.split("--thread ")[1].split()[0] for x in self.posted().splitlines() if "--thread" in x)
+        self.assertEqual(threads, ["root1", "root2"])
+
+    def test_the_failure_is_a_resume_failure_of_the_streak(self):
+        self.resume()
+        self.settle()
+        self.assertEqual(self.streak("resume"), 1)
+
+    def test_a_second_failure_without_new_events_reports_nothing(self):
+        self.resume()
+        self.settle()
+        before = self.posted()
+        self.once(AIMOST_RESUME_RETRY_S="0")   # the retry resumes again
+        self.assertEqual(self.n("--resume SID-1"), 2)
+        self.settle()
+        self.assertEqual(self.posted(), before)
+        self.assertEqual(self.streak("resume"), 2, "still counted")
+
+    def test_new_events_are_reported_again(self):
+        self.resume()
+        self.settle()
+        self.box.put("again", sender="colleague", via="chan9", thread="root3", post="post3", channel="town")
+        self.once(AIMOST_RESUME_RETRY_S="0")
+        self.settle()
+        self.assertIn("--thread root3", self.posted())
+
+    def test_a_live_session_is_not_reported(self):
+        for status in ("idle", "busy", "waiting"):
+            with self.subTest(status):
+                dispatch._wake_memo.clear()
+                self.set_agents([])
+                paths.inbox_dir().joinpath("steward.settle").unlink(missing_ok=True)
+                self.once(AIMOST_RESUME_RETRY_S="0")
+                self.set_agents([{"name": "steward", "sessionId": "SID-1", "status": status}])
+                self.settle()
+                self.assertEqual(self.posted(), "")
+
+    def test_no_answer_is_not_a_verdict(self):
+        self.resume()
+        self.claude_silent()
+        self.settle()
+        self.assertEqual(self.posted(), "")
+        self.assertEqual(self.streak("resume"), 0)
+
+    def test_a_read_inbox_is_not_reported(self):
+        self.resume()
+        self.box.unread(ack=True)
+        self.settle()
+        self.assertEqual(self.posted(), "")
+        self.assertEqual(self.streak("resume"), 0)
+
+    def test_a_role_without_its_own_bot_goes_through_the_relay_dm_only(self):
+        told = []
+        with mock.patch.object(dispatch.connections, "has_bot", return_value=False), \
+                mock.patch.object(dispatch, "_dm_owner", lambda text: told.append(text) or True):
+            self.resume()
+            self.settle()
+        self.assertEqual(self.posted(), "")
+        self.assertEqual(len(told), 1)
+        self.assertIn("steward", told[0])
+        self.assertIn("claude -n steward", told[0])
+
+    def claude_silent(self):
+        exe = self.tmp / "claude" / "claude"
+        exe.write_text('#!/bin/sh\nd=$(dirname "$0")\nif [ "$1" = agents ]; then exit 1; fi\necho "$* @$PWD" >> "$d/calls"\n')
+
+    def streak(self, kind):
+        try:
+            st = json.loads((paths.inbox_dir() / "wake-failures.json").read_text())
+        except OSError:
+            return 0
+        return (st.get("steward" + SEP + kind) or {}).get("streak", 0)
+
+
+class Ambiguous(DispatchTest):
+    """Two live sessions under one name are woken by none, and the owner is told which is which (delivery: "A role with
+    two live sessions is not woken, and its owner is told at once which is which")."""
+
+    def setUp(self):
+        super().setUp()
+        paths.wake_list().write_text('version = 1\n\n[[entry]]\nname = "steward"\nrelaunch = "on"\n')
+        self.box.put("please look", sender="colleague", via="chan9", thread="root1", post="post1", channel="town")
+        self.old = self.session("steward", sid="SID-OLD")
+        os.utime(self.transcript("SID-OLD"), (time.time() - 7200,) * 2)
+        os.utime(self.transcript("SID-1"), (time.time() - 60,) * 2)
+        self.two()
+
+    def two(self):
+        self.set_agents([
+            {"name": "steward", "sessionId": "SID-1", "status": "idle", "kind": "interactive", "cwd": "/w/term",
+             "startedAt": 1796312274967},
+            {"name": "steward", "sessionId": "SID-OLD", "status": "idle", "kind": "background", "cwd": "/w/bg",
+             "startedAt": 1796300000000}])
+
+    def dms(self):
+        return [x for x in self.posted().splitlines() if "--channel dm" in x]
+
+    def skips(self):
+        return [r["data"]["reason"] for r in trace.read_all() if r["code"] == "wake-skipped"]
+
+    def test_two_sessions_are_neither_nudged_nor_resumed_and_the_owner_is_told(self):
+        self.once()
+        self.assertEqual(self.calls(), "", "no nudge, no resume")
+        self.assertEqual(len(self.dms()), 1)
+        dm = self.posted()   # the message is several lines
+        self.assertTrue(dm.startswith("steward --via chan9 "), "from the role's own bot")
+        for must in ("SID-1", "SID-OLD", "terminal", "background", "/w/term", "/w/bg", "started", "last active"):
+            self.assertIn(must, dm)
+        self.assertRegex(dm, r"Keep SID-1 \(active last\)", "the one active last")
+        self.assertIn("ambiguous", self.skips())
+
+    def test_no_new_events_no_second_message(self):
+        self.once()
+        self.once()
+        self.once()
+        self.assertEqual(len(self.dms()), 1)
+        self.assertEqual(self.calls(), "")
+
+    def test_new_events_tell_again_while_there_are_still_two(self):
+        self.once()
+        self.box.put("more", sender="colleague", via="chan9", thread="root2", post="post2", channel="town")
+        self.once()
+        self.assertEqual(len(self.dms()), 2)
+        self.assertEqual(self.calls(), "")
+
+    def test_one_session_again_is_woken_as_before(self):
+        self.once()
+        self.set_agents([{"name": "steward", "sessionId": "SID-1", "status": "idle", "kind": "interactive"}])
+        self.box.put("again", sender="colleague", via="chan9", thread="root2", post="post2", channel="town")
+        self.once()
+        self.assertEqual(self.n("-p --model haiku"), 1, "nudged")
+        self.assertEqual(len(self.dms()), 1)
+
+    def test_a_role_with_one_live_session_is_never_told_about_two(self):
+        self.set_agents([{"name": "steward", "sessionId": "SID-1", "status": "idle"},
+                         {"name": "other", "sessionId": "SID-9", "status": "idle"}])
+        self.once()
+        self.assertEqual(self.dms(), [])
+        self.assertEqual(self.n("-p --model haiku"), 1)
+
+    def test_a_finished_background_row_is_not_a_second_session(self):
+        self.set_agents([{"name": "steward", "sessionId": "SID-1", "status": "idle"},
+                         {"name": "steward", "sessionId": "SID-OLD", "kind": "background"}])   # no status: finished
+        self.once()
+        self.assertEqual(self.dms(), [])
+        self.assertEqual(self.n("-p --model haiku"), 1)
+
+    def test_an_adapter_without_sessions_is_woken_as_before(self):
+        self.shadow_claude("def live(name):\n    return 'idle'\n"
+                           "def nudge(name, text, *, fallback=False):\n"
+                           f"    open({str(self.tmp / 'nudged')!r}, 'a').write(name)\n    return 'ok'\n")
+        self.once()
+        self.assertTrue((self.tmp / "nudged").exists())
+        self.assertEqual(self.dms(), [])
+
+    def test_the_claude_rows_carry_the_start_and_the_last_activity(self):
+        rows = {r["session_id"]: r for r in claude_adapter.sessions()}
+        self.assertEqual(rows["SID-1"]["started_at"], 1796312274)
+        self.assertAlmostEqual(rows["SID-1"]["last_active_at"], time.time() - 60, delta=5)
+        self.assertAlmostEqual(rows["SID-OLD"]["last_active_at"], time.time() - 7200, delta=5)

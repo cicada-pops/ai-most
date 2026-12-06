@@ -14,6 +14,11 @@ from typing import List, Optional, Tuple
 
 NAME = "claude"
 MODEL_FLAG = "--model"
+# The harness's provider and credential variables (names and prefixes): the dispatcher does not pass them on to a launch,
+# the courier's launch strips them, and the start-up line names those the dispatcher's own environment carries.
+PROVIDER_ENV = ("ANTHROPIC_", "CLAUDE_CODE_USE_", "AWS_BEARER_", "CLAUDE_CODE_OAUTH_TOKEN")
+# ``claude --bg`` only hands the session to the harness's daemon and exits: no memory cap on its scope bounds the session.
+HANDS_OFF = True
 # Session commands the harness's tools print into the pane: they are not the owner typing (see ``turn_origin``).
 LIFECYCLE = ("wake-up", "compact", "self-compact")
 # What a nudge that was not read may mean here: Claude Code holds an inbound inter-session message for review when the
@@ -77,8 +82,10 @@ def _is_role_session(sid: str) -> bool:
 def sessions() -> Optional[list]:
     """The live sessions as neutral rows — ``name``, ``status`` (idle | busy | waiting), ``waiting_for``, ``cwd``,
     ``background`` (nobody reads its terminal), ``role_session`` (started as an agent role) — from the same snapshot as
-    ``live``; ``session_id`` rides along for the waiting reminder. A finished background session (no status) is not
+    ``live``; ``session_id`` rides along for the waiting reminder, ``started_at`` (the harness's ``startedAt``) and
+    ``last_active_at`` (the transcript's modification time), epoch seconds, when known. A finished background session (no status) is not
     live and is not listed. None when the query did not answer."""
+    from .. import claude_store
     lst = agents()
     if lst is None:
         return None
@@ -88,9 +95,16 @@ def sessions() -> Optional[list]:
             continue
         bg = a.get("kind") == "background"
         sid = str(a.get("sessionId") or a.get("id") or "")
-        rows.append({"name": a["name"], "status": a["status"], "waiting_for": str(a.get("waitingFor") or ""),
-                     "cwd": str(a.get("cwd") or ""), "background": bg,
-                     "role_session": bool(sid) and not bg and _is_role_session(sid), "session_id": sid})
+        row = {"name": a["name"], "status": a["status"], "waiting_for": str(a.get("waitingFor") or ""),
+               "cwd": str(a.get("cwd") or ""), "background": bg,
+               "role_session": bool(sid) and not bg and _is_role_session(sid), "session_id": sid}
+        st = a.get("startedAt")
+        if isinstance(st, (int, float)) and not isinstance(st, bool) and st > 0:
+            row["started_at"] = int(st / 1000) if st > 1e11 else int(st)   # the harness counts milliseconds
+        la = claude_store.last_active(sid) if sid else None
+        if la is not None:
+            row["last_active_at"] = la
+        rows.append(row)
     return rows
 
 

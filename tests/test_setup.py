@@ -89,6 +89,34 @@ class FirstRun(IsolatedTest):
         bad, out = self.lines()
         self.assertTrue(any("/plugin update" in line for line in out), out)
 
+    def clean_machine(self):
+        for u in install.CORE_UNITS:
+            (self.units / u).write_text(install.render(
+                (install.DATA / "systemd" / u).read_text(),
+                dict(install.values(), PYTHONPATH=str(self.cached / "src"))))
+        (self.tmp / "wake.list").write_text("review\n")
+
+    def test_Ambiguous_role_with_two_live_sessions_is_a_failure_naming_them(self):
+        self.clean_machine()
+        self.shadow_claude("def sessions():\n    return [\n"
+                           "        {'name': 'review', 'status': 'idle', 'session_id': 'SID-A', 'background': False},\n"
+                           "        {'name': 'review', 'status': 'idle', 'session_id': 'SID-B', 'background': True},\n"
+                           "        {'name': 'other', 'status': 'idle', 'session_id': 'SID-C'}]\n")
+        bad, out = self.lines()
+        self.assertEqual(bad, 1, out)
+        line, = [x for x in out if "✗" in x]
+        self.assertIn("review", line)
+        self.assertIn("SID-A", line)
+        self.assertIn("SID-B", line)
+        self.assertNotIn("SID-C", line)
+
+    def test_Ambiguous_check_is_quiet_with_one_session_or_no_sessions_list(self):
+        self.clean_machine()
+        self.shadow_claude("def sessions():\n    return [{'name': 'review', 'status': 'idle', 'session_id': 'SID-A'}]\n")
+        self.assertEqual(self.lines()[0], 0)
+        self.shadow_claude("def live(name):\n    return 'none'\n")
+        self.assertEqual(self.lines()[0], 0)
+
     def test_inbound_gate_is_named_never_written(self):
         self.settings.write_text(json.dumps({"enabledPlugins": {PLUGIN: True}}))
         before = self.settings.read_bytes()

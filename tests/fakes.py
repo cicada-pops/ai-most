@@ -17,7 +17,7 @@ EXTRA_ENV = ("AIMOST_CLAUDE_BIN", "AIMOST_WAKE_MIN_S", "AIMOST_WAKE_VERIFY_S", "
              "AIMOST_PEER_TMP", "AIMOST_PEER_WRITABLE", "AIMOST_CONFIRM_EVERY_S", "AIMOST_WAKE_HINT",
              "AIMOST_WAKE_ALERT_N", "AIMOST_WAKE_ALERT_COOLDOWN_S", "AIMOST_ADAPTERS_DIR", "AIMOST_CODEX_BIN",
              "AIMOST_WAKE_COURIER", "AIMOST_WAKE_TIMEOUT_S", "AIMOST_WAKE_MODEL", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN",
-             "CLAUDE_CODE_AGENT", "CLAUDE_CODE_SESSION_ATTENDED", "AIMOST_LIVE_TTL_S")
+             "CLAUDE_CODE_AGENT", "CLAUDE_CODE_SESSION_ATTENDED", "AIMOST_LIVE_TTL_S", "AIMOST_WAKE_SETTLE_S", "AIMOST_LAUNCH_ENV", "AIMOST_LAUNCH_ENV_DROP", "AIMOST_LAUNCH_ENV_KEEP", "AIMOST_WAKE_MEM")
 
 
 def iso(offset_s: float = 0) -> str:
@@ -75,7 +75,7 @@ class SessionTest(IsolatedTest):
         d.mkdir(exist_ok=True)
         exe = d / "claude"
         exe.write_text('#!/bin/sh\nd=$(dirname "$0")\nif [ "$1" = agents ]; then cat "$d/agents.json"; '
-                       'else echo "$* @$PWD" >> "$d/calls"; fi\n')
+                       'else case "$*" in *--bg*) env > "$d/bgenv";; esac; echo "$* @$PWD" >> "$d/calls"; fi\n')
         exe.chmod(0o755)
         self.set_agents(list(agents))
         os.environ["AIMOST_CLAUDE_BIN"] = str(exe)

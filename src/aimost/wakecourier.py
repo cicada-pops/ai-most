@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Dict, List, Mapping, Optional, Tuple
 
 from . import paths, turn_origin
+from .adapters.claude import PROVIDER_ENV   # the one list: the dispatcher's start-up line and the launches read it too
 from .inbox import NAME_RE
 
 HOST = "127.0.0.1"
@@ -41,8 +42,7 @@ STUB_MODEL = "wake-courier"
 LINE_TAG = "AIMOST_WAKE "
 
 # credentials and provider switches the courier's launch must not be offered (the courier never talks to a provider)
-_STRIP_PREFIXES = ("ANTHROPIC_", "CLAUDE_CODE_USE_", "AWS_BEARER_")
-_STRIP_NAMES = ("CLAUDE_CODE_OAUTH_TOKEN", "AIMOST_ROLE")
+_STRIP_NAMES = ("AIMOST_ROLE",)
 
 
 @dataclass
@@ -503,4 +503,4 @@ def launch_argv(claude: str, wake_id: str, to: str, text: str) -> List[str]:
 def launch_env(base: Mapping[str, str]) -> Dict[str, str]:
     """The environment of the courier's ``claude -p``: the dispatcher's own, without any credential or provider switch
     (the settings file carries the only key) and without the role of the dispatcher."""
-    return {k: v for k, v in base.items() if k not in _STRIP_NAMES and not k.startswith(_STRIP_PREFIXES)}
+    return {k: v for k, v in base.items() if k not in _STRIP_NAMES and not k.startswith(PROVIDER_ENV)}
