@@ -268,23 +268,49 @@ def ask_guard(inp: dict) -> Result:
 
 # ── confirm guard ──────────────────────────────────────────────────────────────────────────────────────────────────────
 CONFIRM_HOW = ("first `aimost confirm --via <via> --thread <thread> --spec <action.json>` (fields do, why, steps, keeps, "
-               "rollback, merges — `aimost confirm --help`), then repeat the command with the prefix `AIMOST_CONFIRM=<id> `")
+               "rollback, merges, commands — `aimost confirm --help`), then repeat the command with the prefix `AIMOST_CONFIRM=<id> `")
 
 
 def merge_refused(name: str, cid: str, cmd: str, inp: dict) -> Optional[str]:
     """A merge under a confirmation is covered only when the confirmation names that merge request in ``merges`` — else a
     "yes" to, say, closing a review with the merge request in its card would cover its merge too. None — not a merge, or
     covered."""
-    if not confirm.MERGE_CMD.search(cmd):
-        return None
+    if not confirm.sole_merge(cmd, cid):
+        return None                      # not a merge, or a chain: the command path compares it with `commands`
     rec = confirm.peek(name, cid)
-    if rec is None or "merges" not in rec:
-        return None                      # missing — spend() says so; a record of the first form — as before
+    if not rec or not rec.get("merges"):
+        return None                      # missing — spend() says so; no merges named — the command path refuses it
     ref = confirm.merge_ref(cmd, str(inp.get("cwd") or ""))
     if ref and ref in (rec.get("merges") or []):
         return None
     return (f"confirmation {cid} does not name {ref or 'this merge request'} in merges — it is not about its merge. A "
             f"confirmation with merges: [\"{ref or '<repo>!<N>'}\"] is needed")
+
+
+def spend_confirmation(name: str, cid: str, cmd: str, m: "re.Match") -> Tuple[Optional[str], str]:
+    """Spend confirmation ``cid`` for the command ``cmd`` whose prefix is the match ``m``: a merge is covered by
+    ``merges`` and spent by its first use, any other command only when the text after the prefix is one of the record's
+    ``commands`` as a whole (and nothing stands before the prefix). (None, "") — spent, the command may run; otherwise
+    (why, the reason in words for the owner of the session) — the confirmation stays as it was unless it is used up."""
+    if confirm.sole_merge(cmd, cid) and (confirm.peek(name, cid) or {}).get("merges"):
+        why = confirm.spend(name, cid)
+    elif cmd[:m.start()].strip():
+        why = "not covered"
+    else:
+        why = confirm.spend(name, cid, command=cmd[m.end():])
+    if why in (None, "missing"):
+        return why, ""
+    if why in ("not covered", "already run"):
+        rec = confirm.peek(name, cid) or {}
+        listed = [str(c) for c in rec.get("commands") or []]
+        if not listed:
+            return why, (f"confirmation {cid} lists no commands, so it covers no command but a merge it names — name the "
+                         "command in `commands` of the spec")
+        if why == "already run":
+            return why, f"the command already ran under confirmation {cid}, each listed command goes through once"
+        return why, (f"the command is not one of its commands as a whole — a prefix or a chain does not match. Confirmation "
+                     f"{cid} covers: " + " | ".join(f"`{c}`" for c in listed))
+    return why, f"confirmation {cid} is already used or older than 15 minutes"
 
 
 def confirm_guard(inp: dict) -> Result:
@@ -321,12 +347,13 @@ def confirm_guard(inp: dict) -> Result:
     refused = merge_refused(name, m.group(1), cmd, inp)
     if refused:
         return deny(inp, f"🛡 aimost confirm-guard: {refused}: {CONFIRM_HOW}.")
-    why = confirm.spend(name, m.group(1))
+    why, text = spend_confirmation(name, m.group(1), cmd, m)
     if why == "missing":
         return deny(inp, f"🛡 aimost confirm-guard: session {name} has no confirmation {m.group(1)} — {CONFIRM_HOW}.")
+    if why in ("not covered", "already run"):
+        return deny(inp, f"🛡 aimost confirm-guard: {text}. {CONFIRM_HOW}.")
     if why:
-        return deny(inp, f"🛡 aimost confirm-guard: confirmation {m.group(1)} is already used or older than 15 minutes — "
-                         f"a new one is needed: {CONFIRM_HOW}.")
+        return deny(inp, f"🛡 aimost confirm-guard: {text} — a new one is needed: {CONFIRM_HOW}.")
     return PASS
 
 
@@ -802,7 +829,9 @@ def peer_guard(inp: dict) -> Result:
         refused = merge_refused(name, m.group(1), cmd, inp)
         if refused:
             return deny(inp, f"{pre}; {refused}. {how}")
-        why = confirm.spend(name, m.group(1))
+        why, text = spend_confirmation(name, m.group(1), cmd, m)
+        if why in ("not covered", "already run"):
+            return deny(inp, f"{pre}; {text}. {how}")
         if why:
             return deny(inp, f"{pre}; confirmation {m.group(1)} is missing, used or older than 15 minutes. {how}")
         return PASS

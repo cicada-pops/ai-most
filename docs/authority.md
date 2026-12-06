@@ -66,9 +66,15 @@ The spec says what the action is, why and at whose request, the steps, what stay
 The bot posts a card with ✅ and ❌ and waits.
 The [edge](glossary.md#edge) records the press in the post, and the bridge writes a record with a fresh id.
 The session repeats the command with `AIMOST_CONFIRM=<id>` in front.
-The guard spends the id on its first use, so a second use, or one after 15 minutes, is refused.
+The card shows the `commands` of the spec in a code block, so the owner sees what will run.
+A dangerous command that is not a merge passes only when the text after the prefix is one of those commands as a whole, runs of spaces collapsed.
+A prefix or a chain does not match: `deploy.sh prod && rm -rf data` is not `deploy.sh prod`.
+A command that does not match is refused and the confirmation stays unspent, so the session can correct itself within the 15 minutes; a confirmation without `commands` covers no such command.
+Each listed command goes through once, in any order, and the confirmation is spent when the last one has run: an action of four steps is one "yes".
+A second run of a listed command, or any use after 15 minutes, is refused.
 
-A merge is stricter: `glab mr merge` and `gh pr merge` pass only when the confirmation names that merge request in its `merges` field.
+A merge is stricter: `glab mr merge` and `gh pr merge` pass on `merges` only when the command is exactly one merge (optionally after `cd <dir> &&`) and the confirmation names that merge request in its `merges` field.
+A merge string inside a chain or a comment does not count, and a confirmation with no `merges` covers no merge; such a command is compared with `commands` like any other.
 A "yes" to closing a review whose card shows a merge request does not cover merging it.
 
 Who may press: the owner, the role's co-owners and the confirmers of that role.
@@ -114,8 +120,8 @@ The repository has no `SECURITY.md` yet, so this list comes from reading the cod
 - Read-only is judged by command names, arguments and a list of write patterns for interpreters.
   A name the owner adds to `peer-readonly` is trusted as it stands.
 - Scratch directories are writable, `/tmp` included, so a peer turn can leave files there.
-- A confirmation is bound to the role, the id and the time, and for merges to the named merge request; for other commands the `commands` field is kept but not compared with the command that runs.
-  The command line after a leading `AIMOST_CONFIRM=<id>` passes as a whole, chained commands included.
+- A confirmation is bound to the role, the id and the time, to the named merge request for a merge, and to the listed `commands` for anything else.
+  It holds an honest session to the action the owner saw; it does not stop a session that forges the owner's press with its bot's token.
 - A message of another session on the same machine does not set the peer mark.
 - The guards fail open: with no marks directory, a missing mark or an unreadable one, the call passes.
 - The Codex gaps of section 6.

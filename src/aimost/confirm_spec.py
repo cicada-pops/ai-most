@@ -2,7 +2,7 @@
 
 Why. A confirmation made of raw commands ("glab mr merge 467; ssh … restart") tells the owner nothing about what will
 happen: what changes, what does not, how to undo it. So the meaning is in required fields, the commands go into a field
-of their own that is not posted, and a bare command in a meaning field is refused before anything is posted.
+of their own, shown in a code block and compared with the command that runs, and a bare command in a meaning field is refused before anything is posted.
 
     {"do": "what I do — one sentence",            required, up to 160 characters
      "why": "why, and at whose request",            required, up to 300
@@ -12,7 +12,7 @@ of their own that is not posted, and a bare command in a meaning field is refuse
      "mrs": ["repo!N", …],                          merge requests the action is about (a card each in the post)
      "merges": ["repo!N", …],                       merge requests the action MERGES (also in mrs): only their merge is
                                                     covered by the "yes"
-     "commands": ["…", …]}                          kept with the confirmation, not posted
+     "commands": ["…", …]}                          the commands the "yes" covers: shown on the card, each runs once
 """
 
 from __future__ import annotations

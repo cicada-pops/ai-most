@@ -154,7 +154,7 @@ class RealServer(IsolatedTest):
         self.assertIn("id", out, out)
         self.assertIn("🛡 **Confirm: deploy api v1.2**", post["message"])
         self.assertIn("- **MR:** api!12 — not checked", post["message"], "no card plugin answered")
-        self.assertNotIn("ansible-playbook", post["message"], "commands are not posted")
+        self.assertIn("**Commands:**\n```\nansible-playbook deploy.yml\n```", post["message"], "the owner sees what will run")
         rec = confirm.peek("deployer", out["id"])
         self.assertEqual((rec["action"], rec["merges"], rec["commands"]),
                          ("deploy api v1.2", ["api!12"], ["ansible-playbook deploy.yml"]))

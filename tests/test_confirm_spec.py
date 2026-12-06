@@ -69,7 +69,7 @@ class Template(unittest.TestCase):
         return confirm.render_confirm_spec("c1", out, list(cards), "deployer", "http://edge:8767/action",
                                            {"secret": "s"}, to=["owner"])
 
-    def test_fields_in_order_commands_not_posted(self):
+    def test_fields_in_order_commands_in_a_code_block(self):
         msg, atts = self.post(cards=[{"ref": "api!12", "url": "https://git.example/api/-/merge_requests/12",
                                       "title": "Retry the upload", "state": "open", "sha": "abcd1234", "ci": "success"},
                                      {"ref": "api!13", "title": None}])
@@ -85,13 +85,30 @@ class Template(unittest.TestCase):
             "1. the new image starts on web-1 and web-2",
             "2. the old one stops after the health check",
             "",
+            "**Commands:**",
+            "```",
+            "ansible-playbook deploy.yml -l web",
+            "```",
+            "",
             "**Stays the same:** the database and its schema",
             "**Rollback:** redeploy v1.1, five minutes",
             "_Merge of api!13 — once each; anything else — one “yes”, one action; 15 minutes._"])
-        self.assertNotIn("ansible-playbook", msg)
         ctx = atts[0]["actions"][0]["integration"]["context"]
         self.assertEqual((ctx["kind"], ctx["v"], ctx["id"], ctx["answer"], ctx["to"]), ("confirm", 2, "c1", "yes", ["owner"]))
         self.assertNotIn("action", ctx, "the text is in the post, not in the button")
+
+    def test_a_card_without_commands_has_no_block(self):
+        msg, _ = self.post(dict(GOOD, commands=[]))
+        self.assertNotIn("**Commands:**", msg)
+
+    def test_every_command_is_shown_and_a_fence_in_one_cannot_close_the_block(self):
+        msg, _ = self.post(dict(GOOD, commands=["backup.sh", "echo ```x``` | tee f"]))
+        self.assertIn("**Commands:**\n````\nbackup.sh\necho ```x``` | tee f\n````\n", msg)
+
+    def test_the_press_keeps_the_commands(self):
+        msg, _ = self.post()
+        done = confirm.confirm_done(msg, {"answer": "yes", "by": "bob"})
+        self.assertIn("```\nansible-playbook deploy.yml -l web\n```", done)
 
     def test_without_merges_the_plain_rule(self):
         msg, _ = self.post(dict(GOOD, mrs=[], merges=[]))

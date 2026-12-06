@@ -7,8 +7,9 @@ The action is described by fields (``aimost.confirm_spec``):
      "mrs": ["repo!N", …], "merges": ["repo!N", …], "commands": ["command", …]}
 
 do, why, steps, keeps, rollback are required; ``merges`` — the merge requests the action merges (only their merge is
-covered by the "yes"); ``mrs`` — the ones it is about (a card each in the post); ``commands`` — kept with the
-confirmation, not posted. A bare command in a meaning field, a missing field, an already merged or closed merge request
+covered by the "yes"); ``mrs`` — the ones it is about (a card each in the post); ``commands`` — the commands
+the "yes" covers, shown on the card in a code block: a dangerous command that is not a merge goes through only when it
+equals one of them as a whole, each once. A bare command in a meaning field, a missing field, an already merged or closed merge request
 in ``merges`` — code 4, nothing is posted. ``--spec -`` reads the description from stdin.
 
 The first form, two free strings ``"<what I do>" "<scope>"``, is refused (code 2): such posts did not tell the owner what
