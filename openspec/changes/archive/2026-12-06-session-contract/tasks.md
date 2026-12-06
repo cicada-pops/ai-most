@@ -31,6 +31,7 @@ Verify: `AIMOST_IT=0 python3 -m unittest discover -s tests -t tests -k test_comm
 Verify: `AIMOST_IT=0 python3 -m unittest discover -s tests -t tests -k test_turn_origin` — the check must catch: a listed command that counts as the owner typing, an empty or broken file that empties the list, a file that replaces the harness's list instead of adding to it, and a default that changed.
 
 ## 4. Plugin: one verb resumes and one says who is live — hand-off
+Moved to the session plugin's repo at the archive of 2026-12-06; not part of this repo's close-out.
 
 - [ ] `aia session resume <name>`: stop if needed, start with the recipe's agent and the working directory the recipe records, wait for the new id, move the work home's pin to it; `aia session live <name> --json` and `aia session sessions --json`, tri-state (no answer is not "nobody").
 - [ ] The plugin's `claude.agents` stops conflating "silent" with "none".
@@ -39,6 +40,7 @@ Verify: `AIMOST_IT=0 python3 -m unittest discover -s tests -t tests -k test_turn
 Verify: the plugin's own test run; the check must catch a resume that leaves the pin on the old id, a hung `claude agents` read as "nobody is alive", and a second title reader.
 
 ## 5. Plugin: the `claude` adapter file — hand-off
+Moved to the session plugin's repo at the archive of 2026-12-06; not part of this repo's close-out.
 
 - [ ] A file the plugin's setup installs into the adapters directory, answering `wake`, `live`, `sessions`, `hint`, `find` and (after group 6c) `nudge` through group 4's verbs, as a subprocess with JSON; a missing optional function is a shape.
 - [ ] A check that the bridge is not older than the interface it needs, told in one line; never a failure of the role.
@@ -97,6 +99,7 @@ Verify: `AIMOST_IT=0 python3 -m unittest discover -s tests -t tests -k test_adap
 Verify: `AIMOST_IT=0 python3 -m unittest discover -s tests -t tests -k test_adapters -k test_hooks -k test_activity -k test_connections` — the check must catch: a second reader of the transcript path, a title read from the whole file on every tool call, and a `CLAUDE_CONFIG_DIR` ignored by one of the readers.
 
 ## 8. Plugin: the two guards and the leaking role variable — hand-off
+Moved to the session plugin's repo at the archive of 2026-12-06; not part of this repo's close-out.
 
 - [ ] The plugin's Stop guard steps aside for a session that `aimost inbox mode <name>` reports in chat with a bot, and counts an `aimost post --ask` call of the turn as asking.
 - [ ] The plugin drops `AIMOST_ROLE` from the environment of a session it starts when the variable names another session.
@@ -105,7 +108,7 @@ Verify: the plugin's own test run; the check must catch a chat-mode turn blocked
 
 ## 9. Close out — this repo
 
-- [ ] `bin/reformat-prose` over the touched docs; `tests.test_openspec_shape`, `tests.test_glossary`, `tests.test_prose_lines`.
-- [ ] Archive the change after group 7 and the owner's acceptance of the plugin's groups; the plugin's three groups are tracked in its own repo.
+- [x] `bin/reformat-prose` over the touched docs; `tests.test_openspec_shape`, `tests.test_glossary`, `tests.test_prose_lines`.
+- [x] Archive the change after group 7 and the owner's acceptance of the plugin's groups; the plugin's three groups are tracked in its own repo.
 
 Verify: `AIMOST_IT=0 python3 -m unittest discover -s tests -t tests` — the whole suite is green, twice for the two known flaky tests.
