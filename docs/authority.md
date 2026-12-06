@@ -125,25 +125,34 @@ The repository has no `SECURITY.md` yet, so this list comes from reading the cod
 ```mermaid
 sequenceDiagram
     participant C as Colleague
+    participant M as Mattermost and the edge
     participant L as aimost link
     participant I as inbox and marks
     participant S as Session
     participant H as PreToolUse hooks
     participant O as Owner
 
-    C->>L: post mentioning the role's bot
+    C->>M: post mentioning the role's bot
+    M->>L: the post
     L->>I: event with label person, and the peer mark
     I->>S: hook hands the event, a read-only turn starts
     S->>H: Bash ansible-playbook site.yml
     H->>H: peer guard, no scratch path, not read-only
     H-->>S: deny, with a hint to aimost confirm
-    S->>L: aimost confirm --spec action.json
-    L->>O: card with the button
-    O->>L: presses the button
-    L->>I: record with a fresh id
-    S->>H: AIMOST_CONFIRM=id ansible-playbook site.yml
-    H->>I: spend the id
-    H-->>S: pass, once
+    S->>M: aimost confirm posts a card with buttons, then waits
+    O->>M: presses a button
+    M->>M: the edge marks the answer in the post
+    M-->>S: aimost confirm reads the answer
+    alt the owner pressed ✅
+        S->>I: record with a fresh id
+        S->>H: AIMOST_CONFIRM=id ansible-playbook site.yml
+        H->>I: spend the id
+        H-->>S: pass, once
+    else the owner pressed ❌
+        S->>M: tells the colleague in the thread that the owner declined
+    else no answer in time
+        S->>M: tells the colleague that the action waits for the owner
+    end
 ```
 
 ## The decision of the peer guard for one tool call
