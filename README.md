@@ -18,6 +18,9 @@ How the bridge decides who may make a session act — the weight of words, the r
 ## How it fits together
 
 ```mermaid
+---
+title: How the parts of ai-most fit together
+---
 flowchart LR
     subgraph server[next to Mattermost]
         MM[Mattermost] -- buttons, dialogs, slash commands --> EDGE[aimost edge]

@@ -169,6 +169,9 @@ From a Claude Code session: `/new-bot <role> — <what it does>` runs the `--wai
 For a bot of another person (`--owner`) nobody issues a token automatically — that owner takes `/bot-token` by hand.
 
 ```mermaid
+---
+title: A bot for a new role through the admin relay
+---
 sequenceDiagram
     participant A as requester's agent (aimost CLI)
     participant E as edge

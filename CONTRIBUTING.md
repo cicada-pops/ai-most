@@ -22,6 +22,9 @@ The maintainer merges specs and code with separate decisions; do not expect a pr
 
 `docs/` and `openspec/` prose is one sentence per line — a line that breaks mid-clause is a stale wrap, a reader's formatting stored as the author's data; `bin/reformat-prose <file>` re-reflows, `tests/test_prose_lines.py` keeps the whole tree honest.
 
+Every Mermaid diagram carries a title in its front matter (`---`, `title: <what it shows>`, `---` at the top of the block), so a reader who lands on the picture first knows what it is; `tests/test_diagrams.py` checks it, archived changes aside.
+Before a diagram goes into a pull request, render it (`npx -y @mermaid-js/mermaid-cli@11 -i x.mmd -o x.png`) and look at the picture: a diagram that parses can still show the wrong story.
+
 ## Running the tests
 
 ```bash
