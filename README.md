@@ -72,7 +72,7 @@ Hooks stay silent on machines where the bridge is not set up, so a team may enab
 
 A message that did not arrive or did not wake its session: `aimost trace <post-id>` or `aimost trace <role> --since 2h` prints what the bridge decided and why, ending with one sentence (`docs/trace.md`).
 
-**Codex** reads the same inboxes: run it with `AIMOST_ROLE=<role>` and register `bin/aimost-hook inbox` for `UserPromptSubmit` and `Stop`, and `bin/aimost-hook confirm-guard` / `peer-guard` / `quote-guard` for `PreToolUse`, in Codex's hooks configuration.
+**Codex** reads the same inboxes: run it with `AIMOST_ROLE=<role>` and register `bin/aimost-hook inbox` for `UserPromptSubmit` and `Stop`, and `bin/aimost-hook confirm-guard --harness codex` / `peer-guard --harness codex` / `quote-guard --harness codex` for `PreToolUse` (the flag names the adapter whose facts the guards read), in Codex's hooks configuration.
 To wake a closed Codex session, register the bundled `codex` adapter: `aimost wake add <role> --adapter codex --args -C --args <dir>`, where `<dir>` is the directory the session runs in.
 The adapter resumes the session that role's hook has named to the bridge, so run the session once with `AIMOST_ROLE=<role>` first; it never resumes a stranger's session (`docs/adapters.md`, the registry and the bundled adapters).
 

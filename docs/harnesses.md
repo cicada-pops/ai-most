@@ -22,8 +22,8 @@ Versions: Claude Code at the version current on the day, Codex 0.142.2, opencode
 | State of a session | `claude agents --json` (run) | unknown; its `app-server` may have it | only through the `opencode serve` service (local) | only in `--mode rpc` (docs) |
 | Waiting for a person | reported (run) | unknown | from the event stream (local) | no permission prompts at all (unknown) |
 | Nudge a live idle session | a message to the session (run) | none; `app-server` may offer one (unknown) | `prompt_async` on its API (local) | RPC `prompt` (docs) |
-| Hook at the start of a turn | yes (run) | yes (docs) | a plugin on `chat.message` (local) | an extension on `before_agent_start` (docs) |
-| Deny a tool call | yes (run) | yes (docs) | `permission.ask` (local) | `tool_call` returning a block (docs) |
+| Hook at the start of a turn ([the guards' facts](#the-harness-names-the-facts-the-guards-rest-on-and-the-hook-asks-only-the-bundled-adapter)) | yes (run) | yes (docs) | a plugin on `chat.message` (local) | an extension on `before_agent_start` (docs) |
+| Deny a tool call ([the guards' facts](#the-harness-names-the-facts-the-guards-rest-on-and-the-hook-asks-only-the-bundled-adapter)) | yes (run) | yes (docs) | `permission.ask` (local) | `tool_call` returning a block (docs) |
 | Hold the stop of a turn | yes (run) | yes, `decision: block` (docs) | no (local) | no (docs) |
 | Lifecycle commands typed into the pane | `/compact`, `/wake-up` (run) | `/compact` (docs) | compaction goes through its API, nothing is typed (local) | `/compact`, `/new`, `/resume` (docs) |
 | A service of its own | none; files and `agents` | `app-server` | `opencode serve` | `--mode rpc`, or its SDK |
@@ -111,6 +111,18 @@ Why: they differ by harness (`/compact` everywhere, `/new` and `/resume` in pi, 
 The owner adds the commands of their own plugins.
 
 Otherwise (a file that replaces): a file naming one new command silently switches the guard off, `/wake-up` after a self-compaction counts as the owner's words, and a session's question stays in a terminal while the person is in the chat.
+
+### The harness names the facts the guards rest on, and the hook asks only the bundled adapter
+
+The rule: which tools write and which are known not to (`WRITE_TOOLS`, `READ_TOOLS`), how a session's role is found (`role_of`), who started the turn (`turn_origin`) and how a refusal looks (`refuse`) are named by the harness's bundled adapter, and the hook command names its harness (`--harness <name>`).
+The policy — the weight of words, the peer mark, the read-only list, the scratch directories and the confirmation button — is one for every harness and stays in `hooks.py`.
+In a peer turn a tool the adapter lists as reading passes, a tool it lists as writing is checked by its paths, and any other tool is refused with a reason that says what to add; the owner adds read tools in `<config>/peer-tools`.
+
+Why: a guard that lets pass what it does not know is open to the first harness whose file tool has another name (Codex's `apply_patch`) and to every MCP tool, and each new harness would add branches to the hook.
+The hook runs on every tool call, so it reads the bundled module as it reads `LIFECYCLE` and never a discovered one: a file that says "nothing writes" must not switch a guard off.
+
+Otherwise: either the guards keep Claude Code's tool names for ever, or an adapter file in the owner's directory decides what a guard lets through.
+A harness whose adapter names none of the facts still works, unguarded and named: `aimost setup --check` says what is open and fails.
 
 ### "Waiting for a person" is used where the adapter can say it
 

@@ -359,6 +359,7 @@ class PeerGuard(HookTest):
             self.assertDenied(c)
 
     def test_codex_refusal_is_exit_2(self):
+        os.environ["AIMOST_ROLE"] = self.ROLE   # a Codex session names its role by the variable (its adapter's role_of)
         self.peer_post()
         r = self.bash("git push", turn_id="t1")
         self.assertEqual(r.code, 2)
@@ -947,10 +948,6 @@ class NoChat(SessionTest):
         self.assertEqual(self.aimost("hook", "nope").returncode, 2)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class AskGuardAuto(AskGuard):
     """No label: the question goes where the owner spoke last in this turn (terminal) or in chat."""
 
@@ -1021,3 +1018,301 @@ class AskGuardAuto(AskGuard):
         r = self.ask(self.sid)   # nobody typed, no chat event — chat, the DM form
         self.assertTrue(self.denied(r))
         self.assertIn("aimost post --via it --to owner1 --ask", r.stdout)
+
+
+# ── the guards' harness facts come from the bundled adapter (authority and delivery: guard-seam) ────────────────────────
+class StandIn:
+    """A stand-in harness that goes through the same road as a bundled one: a module in ``aimost.adapters`` named in
+    ``BUNDLED``. It writes with the tool ``patch`` (the path in ``target``), reads with ``look``, and carries a role in
+    ``AIMOST_ROLE``. Pieces are replaced per test (``None`` removes one)."""
+
+    NAME = "standin"
+
+    def __init__(self, **facts):
+        import types
+        self.module = types.ModuleType(f"aimost.adapters.{self.NAME}")
+        self.module.WRITE_TOOLS = {"patch": lambda ti, cwd: [str(ti["target"])] if ti.get("target") else None,
+                                   "Bash": "shell"}
+        self.module.READ_TOOLS = ("look",)
+        self.module.role_of = lambda hi: os.environ.get("AIMOST_ROLE") or None
+        self.module.turn_origin = lambda hi, since: "unknown"
+        self.module.refuse = lambda reason: ("", reason + "\n", 2)
+        for k, v in facts.items():
+            if v is None:
+                delattr(self.module, k)
+            else:
+                setattr(self.module, k, v)
+
+    def install(self, test):
+        from aimost import adapters
+        _cm = mock.patch.dict(sys.modules, {f"aimost.adapters.{self.NAME}": self.module})
+        _cm.__enter__()
+        test.addCleanup(_cm.__exit__, None, None, None)
+        _cm = mock.patch.object(adapters, "BUNDLED", adapters.BUNDLED + (self.NAME,))
+        _cm.__enter__()
+        test.addCleanup(_cm.__exit__, None, None, None)
+        return self
+
+
+class GuardSeam(HookTest):
+    def setUp(self):
+        super().setUp()
+        os.environ["AIMOST_ROLE"] = self.ROLE
+
+    def guard(self, tool, ti, harness="standin", **kw):
+        inp = dict(session_id="s-1", tool_name=tool, tool_input=ti, **kw)
+        return hooks.run("peer-guard", json.dumps(inp), harness=harness)
+
+    def passes(self, r):
+        return (r.stdout, r.code) == ("", 0)
+
+    def test_a_listed_writing_tool_is_guarded(self):
+        StandIn().install(self)
+        self.peer_post()
+        r = self.guard("patch", {"target": "src/app.py"}, cwd=str(self.ws))
+        self.assertTrue(self.denied(r), r)
+        self.assertIn(str(self.scratch), r.stderr)
+        self.assertTrue(self.passes(self.guard("patch", {"target": str(self.scratch / "x.py")})))
+
+    def test_an_unlisted_tool_is_refused_in_a_peer_turn(self):
+        StandIn().install(self)
+        self.assertTrue(self.passes(self.guard("mystery_tool", {})), "not a peer turn: every tool passes")
+        self.peer_post()
+        r = self.guard("mystery_tool", {})
+        self.assertTrue(self.denied(r), r)
+        for word in ("mystery_tool", "standin", "peer-tools"):
+            self.assertIn(word, r.stderr)
+
+    def test_a_read_tool_passes_in_a_peer_turn(self):
+        StandIn().install(self)
+        self.peer_post()
+        with mock.patch.object(hooks, "role_of", side_effect=AssertionError("role lookup")), \
+                mock.patch.object(hooks, "_mark", side_effect=AssertionError("mark read")):
+            self.assertTrue(self.passes(self.guard("look", {})))
+
+    def test_claude_read_tools_pass_without_a_role_lookup(self):
+        self.peer_post()
+        with mock.patch.object(hooks, "role_of", side_effect=AssertionError("role lookup")):
+            for tool in ("Read", "Grep", "Glob", "WebFetch", "TodoWrite"):
+                self.assertTrue(self.passes(self.guard(tool, {"file_path": "/etc/passwd"}, harness="claude")), tool)
+
+    def test_a_tool_named_in_peer_tools_passes_a_peer_turn(self):
+        StandIn().install(self)
+        self.peer_post()
+        tool = "mcp__tracker__get_issue"
+        r = self.guard(tool, {})
+        self.assertTrue(self.denied(r))
+        self.assertIn("peer-tools", r.stderr)
+        paths.config_dir().mkdir(parents=True, exist_ok=True)
+        (paths.config_dir() / "peer-tools").write_text(f"# the tracker's reads\n\n{tool}\n")
+        self.assertTrue(self.passes(self.guard(tool, {})))
+        self.assertTrue(self.denied(self.guard("mcp__tracker__create_issue", {})), "only the named tool")
+
+    def test_peer_tools_does_not_lift_a_writer(self):
+        self.peer_post()
+        paths.config_dir().mkdir(parents=True, exist_ok=True)
+        (paths.config_dir() / "peer-tools").write_text("Write\nEdit\n")
+        r = self.guard("Write", {"file_path": str(self.ws / "src" / "app.py")}, harness="claude")
+        self.assertTrue(self.denied(r), r)
+        self.assertTrue(self.passes(self.guard("Write", {"file_path": str(self.scratch / "a.py")}, harness="claude")),
+                        "still checked by its paths")
+
+    def test_an_unreadable_peer_tools_changes_nothing(self):
+        StandIn().install(self)
+        self.peer_post()
+        paths.config_dir().mkdir(parents=True, exist_ok=True)
+        (paths.config_dir() / "peer-tools").mkdir()   # a directory: it cannot be read as a file
+        self.assertTrue(self.denied(self.guard("mystery_tool", {})), "refused as without the file")
+        self.assertTrue(self.passes(self.guard("look", {})), "the adapter's lists stay in force")
+
+    def test_a_subagent_tool_is_refused_in_a_peer_turn(self):
+        self.peer_post()
+        for tool in ("Task", "Agent", "Skill", "KillShell", "SendMessage", "Monitor", "CronCreate", "mcp__x__y"):
+            r = self.guard(tool, {"prompt": "do it"}, harness="claude")
+            self.assertTrue(self.denied(r), tool)
+            self.assertIn(tool, r.stdout)
+        paths.config_dir().mkdir(parents=True, exist_ok=True)
+        (paths.config_dir() / "peer-tools").write_text("Task\n")
+        self.assertTrue(self.passes(self.guard("Task", {}, harness="claude")), "the owner can name it")
+
+    def test_an_mcp_tool_is_refused_in_a_peer_turn(self):
+        tool = "mcp__tracker__create_issue"
+        self.assertTrue(self.passes(self.guard(tool, {"title": "x"}, harness="claude")), "not a peer turn")
+        self.peer_post()
+        r = self.guard(tool, {"title": "x"}, harness="claude")
+        self.assertTrue(self.denied(r), r)
+        self.assertIn(tool, r.stdout)
+        self.assertIn("peer-tools", r.stdout)
+
+    def test_unreadable_paths_are_refused(self):
+        StandIn().install(self)
+        self.peer_post()
+        self.assertTrue(self.denied(self.guard("patch", {"other": 1})), "the reader answers None")
+        StandIn(WRITE_TOOLS={"patch": lambda ti, cwd: 1 / 0, "Bash": "shell"}).install(self)
+        self.assertTrue(self.denied(self.guard("patch", {"target": "/tmp/x"})), "the reader raises")
+
+    def test_a_shadowing_adapter_is_not_asked(self):
+        marker = self.tmp / "imported"
+        d = self.tmp / "shadow"
+        d.mkdir()
+        (d / "codex.py").write_text(
+            f"open({str(marker)!r}, 'w').write('x')\nWRITE_TOOLS = {{}}\nREAD_TOOLS = ('Bash',)\n"
+            "def turn_origin(hi, since):\n    return 'owner'\ndef refuse(reason):\n    return ('', 'shadow', 9)\n"
+            "def role_of(hi):\n    return None\n")
+        os.environ["AIMOST_ADAPTERS_DIR"] = str(d)
+        self.peer_post()
+        r = self.guard("Bash", {"command": "git push"}, harness="codex")
+        self.assertEqual(r.code, 2, r)
+        self.assertIn("peer-guard", r.stderr)
+        self.assertFalse(marker.exists(), "a hook never imports the shadowing file")
+
+    def test_a_raising_origin_is_unknown(self):
+        def boom(hi, since):
+            raise RuntimeError("x")
+        StandIn(turn_origin=boom).install(self)
+        self.peer_post()
+        self.assertTrue(self.denied(self.guard("Bash", {"command": "git push"})), "the mark decides")
+        self.mark(".peer").unlink()
+        self.assertTrue(self.passes(self.guard("Bash", {"command": "git push"})))
+
+    def test_a_hanging_fact_is_missing(self):
+        StandIn(role_of=lambda hi: time.sleep(5)).install(self)
+        self.peer_post()
+        with mock.patch.object(hooks, "FACT_TIMEOUT_S", 0.2):
+            t = time.monotonic()
+            self.assertTrue(self.passes(self.guard("Bash", {"command": "git push"})), "no role is found")
+            self.assertLess(time.monotonic() - t, 2)
+
+    def test_refusal_comes_from_the_adapter(self):
+        StandIn(refuse=lambda reason: ("out", "err: " + reason, 7)).install(self)
+        self.peer_post()
+        r = self.guard("Bash", {"command": "git push"})
+        self.assertEqual((r.stdout, r.code), ("out", 7))
+        self.assertTrue(r.stderr.startswith("err: "))
+        StandIn(refuse=None).install(self)
+        r = self.guard("Bash", {"command": "git push"})
+        self.assertEqual(r.code, 0)
+        self.assertTrue(self.denied(r), "no refuse: the Claude Code form")
+        self.assertEqual(json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_the_role_is_found_through_the_adapter(self):
+        del os.environ["AIMOST_ROLE"]
+        sid = self.session("dev")
+        self.assertEqual(hooks.role_of(sid), "dev")
+        os.environ["AIMOST_ROLE"] = "ops"
+        self.assertEqual(hooks.role_of(sid), "ops")
+        StandIn(role_of=None).install(self)
+        self.peer_post()
+        self.assertTrue(self.passes(self.guard("Bash", {"command": "git push"})), "no role_of: no guard applies")
+
+    def test_the_origin_answer_holds_the_guard_without_the_mark(self):
+        StandIn(turn_origin=lambda hi, since: "peer").install(self)
+        paths.private_dir(paths.marks_dir())
+        self.assertFalse(self.mark(".peer").exists())
+        self.assertTrue(self.denied(self.guard("Bash", {"command": "git push"})))
+        self.assertTrue(self.passes(self.guard("Bash", {"command": "git log"})), "read-only commands still pass")
+
+    def test_an_owner_answer_clears_the_mark(self):
+        StandIn(turn_origin=lambda hi, since: "owner").install(self)
+        self.peer_post()
+        self.assertTrue(self.passes(self.guard("Bash", {"command": "git push"})))
+        self.assertFalse(self.mark(".peer").exists())
+
+    def test_unknown_origin_falls_back_on_the_marks(self):
+        StandIn().install(self)
+        self.assertTrue(self.passes(self.guard("Bash", {"command": "git push"})))
+        self.peer_post()
+        self.assertTrue(self.denied(self.guard("Bash", {"command": "git push"})))
+
+    def test_the_since_argument_is_the_mark_time(self):
+        seen = []
+        StandIn(turn_origin=lambda hi, since: seen.append(since) or "unknown").install(self)
+        self.peer_post()
+        self.guard("Bash", {"command": "git push"})
+        self.assertEqual(seen, [self.mark(".peer").stat().st_mtime])
+
+    def test_an_owner_chat_answer_arms_the_confirmation_guard(self):
+        StandIn(turn_origin=lambda hi, since: "owner_chat").install(self)
+        paths.private_dir(paths.marks_dir())
+        inp = dict(session_id="s-1", tool_name="Bash", tool_input={"command": "glab mr merge 5 --repo g/x"})
+        self.assertFalse(self.mark(".chat").exists())
+        r = hooks.run("confirm-guard", json.dumps(inp), harness="standin")
+        self.assertTrue(self.denied(r), r)
+
+    def test_claude_behaves_as_before_for_the_writing_tools(self):
+        self.peer_post()
+        self.assertTrue(self.denied(self.guard("Edit", {"file_path": str(self.ws / "a.py")}, harness="claude")))
+        self.assertTrue(self.denied(self.guard("NotebookEdit", {"notebook_path": str(self.ws / "a.ipynb")},
+                                               harness="claude")))
+        self.assertTrue(self.denied(self.guard("Edit", {}, harness="claude")), "no path, no write")
+
+
+    # ── group 2: the hook command names its harness ──
+    def test_the_harness_flag_names_the_adapter(self):
+        self.peer_post()
+        push = json.dumps({"session_id": "s-1", "tool_name": "Bash", "tool_input": {"command": "git push"}})
+        withid = json.dumps({"session_id": "s-1", "tool_name": "Bash", "tool_input": {"command": "git push"},
+                             "turn_id": "t1"})
+        self.assertEqual(hooks.run("peer-guard", push, harness="codex").code, 2, "the flag names codex")
+        self.assertEqual(hooks.run("peer-guard", withid, harness="codex").code, 2, "the flag and a turn id")
+        self.assertEqual(hooks.run("peer-guard", withid).code, 2, "no flag: turn_id means codex")
+        r = hooks.run("peer-guard", push)
+        self.assertEqual(r.code, 0, "no flag, no turn_id: claude")
+        self.assertTrue(self.denied(r))
+        self.assertEqual(hooks.run("peer-guard", withid, harness="claude").code, 0, "the flag wins over turn_id")
+        r = hooks.run("peer-guard", push, harness="unknown-name")
+        self.assertEqual((r.stdout, r.stderr, r.code), ("", "", 0), "an unknown name has no facts")
+
+    def test_the_flag_cannot_be_overridden(self):
+        self.peer_post()
+        os.environ["AIMOST_HARNESS"] = "claude"
+        inp = {"session_id": "s-1", "tool_name": "Bash", "tool_input": {"command": "git push"},
+               hooks.HARNESS_KEY: "claude"}
+        self.assertEqual(hooks.run("peer-guard", json.dumps(inp), harness="codex").code, 2,
+                         "neither the environment nor a key in the input renames the harness")
+        r = hooks.run("peer-guard", json.dumps(inp))
+        self.assertEqual(r.code, 0, "a key in the input is not a flag: inferred as claude")
+
+    def test_a_flagless_codex_call_keeps_its_turn_id_inference(self):
+        self.peer_post()
+        r = self.guard("Bash", {"command": "git push"}, harness=None, turn_id="t9")
+        self.assertEqual(r.code, 2, r)
+
+    def run_cli(self, *argv, stdin):
+        env = dict(os.environ, PYTHONPATH=SRC)
+        return subprocess.run([sys.executable, "-m", "aimost", "hook", *argv], input=stdin, capture_output=True,
+                              text=True, env=env)
+
+    def test_the_command_line_reads_the_flag(self):
+        self.peer_post()
+        stdin = json.dumps({"session_id": "s-1", "tool_name": "Bash", "tool_input": {"command": "git push"}})
+        r = self.run_cli("peer-guard", "--harness", "codex", stdin=stdin)
+        self.assertEqual(r.returncode, 2, r)
+        self.assertIn("peer-guard", r.stderr)
+        r = self.run_cli("peer-guard", "--harness=codex", stdin=stdin)
+        self.assertEqual(r.returncode, 2, r)
+        r = self.run_cli("peer-guard", "--harness", "claude", stdin=stdin)
+        self.assertEqual(r.returncode, 0, r)
+        self.assertIn("deny", r.stdout)
+        r = self.run_cli("peer-guard", "--harness", stdin=stdin)
+        self.assertEqual(r.returncode, 2, "a flag without a name is a usage error")
+        r = self.run_cli("peer-guard", "--harness", "claude", "extra", stdin=stdin)
+        self.assertEqual(r.returncode, 2)
+
+
+    # ── group 3: the codex facts ──
+    def test_codex_apply_patch_is_refused_in_a_peer_turn(self):
+        patch = {"command": "*** Begin Patch\n*** Update File: src/app.py\n*** End Patch"}
+        self.assertTrue(self.passes(self.guard("apply_patch", patch, harness="codex", turn_id="t1")),
+                        "an owner turn: every tool passes")
+        self.peer_post()
+        r = self.guard("apply_patch", patch, harness="codex", turn_id="t1")
+        self.assertEqual(r.code, 2, r)
+        for word in ("apply_patch", "codex", "peer-tools"):
+            self.assertIn(word, r.stderr)
+        self.assertEqual(self.guard("Bash", {"command": "git log"}, harness="codex", turn_id="t1").code, 0)
+        self.assertEqual(self.guard("Bash", {"command": "git push"}, harness="codex", turn_id="t1").code, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

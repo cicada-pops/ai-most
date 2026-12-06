@@ -36,7 +36,7 @@ A post of another session on the same machine carries no chat connection, so it 
 
 When the hook hands a session an event from a colleague or a peer agent, the bridge writes a mark `<role>.peer` into its marks directory, naming the senders.
 The mark is set even when the same batch holds a message of the owner, because the owner's message in some other thread must not clear it.
-While the mark exists, the peer guard checks every call of the tools it knows.
+While the mark exists, the peer guard sees every tool call, and a tool nobody listed is refused.
 
 - **Bash** passes only when every command of the chain is on the read-only list and every redirect lands in a scratch directory.
   The list holds reading tools such as `cat`, `grep`, `ls`, `jq`, the reading subcommands of `git`, `glab` and `gh`, and `aimost post`, `aimost confirm` and `aimost inbox`.
@@ -46,6 +46,10 @@ While the mark exists, the peer guard checks every call of the tools it knows.
   The scratch directories are `/tmp` (or `AIMOST_PEER_TMP`), the directories in `AIMOST_PEER_WRITABLE` (separated by `:`) and the lines of `<config>/peer-writable`.
   A path is resolved to its real location first, so a link out of `/tmp` does not help.
 - A command that starts with `AIMOST_CONFIRM=<id>` passes when that confirmation is unused and at most 15 minutes old; see section 4.
+- **Tools that only read** (for Claude Code `Read`, `Grep`, `Glob`, `WebFetch` and the like) pass.
+  Any other tool is refused with a reason that names it: an MCP tool, a subagent tool (`Task`, `Agent`), a tool the harness's adapter does not list.
+  The owner adds the tools they know never to write in `<config>/peer-tools`, one name per line, blank lines and `#` comments ignored.
+  The file only adds: a tool that writes stays checked by its paths even when it is named there, and a file that cannot be read leaves the adapter's lists in force, which `aimost setup --check` says.
 
 How the owner takes the turn back: the guard reads the session's transcript and clears the mark when the owner started a turn in the terminal after the mark was set, or typed into the session in the middle of the turn.
 The transcript records who started a turn and where mid-turn input came from, and a chat post cannot write those records, because the harness writes them for what arrives at its own prompt.
@@ -100,25 +104,23 @@ A wake-up from the inbox, another session's message and the harness's lifecycle 
 ## 6. What is specific to a harness today
 
 The guards were written against Claude Code, and Codex runs the same hooks with the differences below.
-These three rows are not yet part of the [adapter](glossary.md#adapter) interface, which covers waking and finding sessions only; they live in `src/aimost/hooks.py` and `src/aimost/turn_origin.py`.
+These rows are facts of the harness that its bundled [adapter](glossary.md#adapter) names (`WRITE_TOOLS`, `READ_TOOLS`, `role_of`, `turn_origin`, `refuse`), and the hook reads them from there; the policy is one for both and lives in `src/aimost/hooks.py`.
 
 | What | Claude Code | Codex |
 | ---- | ----------- | ----- |
-| Write tools the peer guard knows | `Bash`, `Edit`, `Write`, `NotebookEdit` | `Bash` only; its file-editing tool `apply_patch` is not known yet, so a patch in a peer turn is not stopped |
-| How the guard learns who started the turn | Reads the Claude transcript through `turn_origin` | No reader; the peer guard rests on the mark alone, which goes away at the end of a turn with an empty inbox |
+| Write tools the peer guard checks | `Bash`, `Edit`, `Write`, `NotebookEdit` | `Bash` only; its file-editing tool `apply_patch` is not listed yet, so in a peer turn it is refused as a tool nobody listed |
+| How the guard learns who started the turn | Reads the Claude transcript through its adapter's `turn_origin` | No reader (`unknown`); the peer guard rests on the mark alone, which goes away at the end of a turn with an empty inbox |
 | How a hook refuses | JSON with `permissionDecision: deny` and a reason | The reason on stderr and exit code 2 |
 
-The gap in the second and first rows is the subject of the open change `codex-integration` ([pull request 101](https://github.com/lucard17/ai-most/pull/101)).
-Until it lands, treat a Codex role's read-only turn as weaker than a Claude Code one.
+The gap in the first two rows is the subject of the open change `codex-integration` ([pull request 101](https://github.com/lucard17/ai-most/pull/101)), which fills the Codex side of these facts.
+Until it lands, treat a Codex role's read-only turn as weaker than a Claude Code one in how it learns who started the turn.
 
 ## 7. Known limits
 
 The repository has no `SECURITY.md` yet, so this list comes from reading the code, and the guards are hooks, not a sandbox.
 
-- The peer guard checks four tools.
-  Any other tool a harness offers, such as an MCP tool, passes without a look.
 - Read-only is judged by command names, arguments and a list of write patterns for interpreters.
-  A name the owner adds to `peer-readonly` is trusted as it stands.
+  A name the owner adds to `peer-readonly` or `peer-tools` is trusted as it stands.
 - Scratch directories are writable, `/tmp` included, so a peer turn can leave files there.
 - A confirmation is bound to the role, the id and the time, to the named merge request for a merge, and to the listed `commands` for anything else.
   It holds an honest session to the action the owner saw; it does not stop a session that forges the owner's press with its bot's token.
@@ -171,19 +173,22 @@ sequenceDiagram
 title: The peer guard decides on one tool call
 ---
 flowchart TD
-    A[Tool call] --> B{Bash, Edit, Write or NotebookEdit}
-    B -- no --> P[pass]
-    B -- yes --> C{peer mark of the role}
-    C -- none --> P
-    C -- set --> D{owner started a turn or typed since the mark}
+    A[Tool call] --> B{in READ_TOOLS of the harness's adapter}
+    B -- yes --> P[pass]
+    B -- no --> C{peer mark of the role, or the adapter says a peer started the turn}
+    C -- neither --> P
+    C -- yes --> D{owner started a turn or typed since the mark}
     D -- yes --> E[clear the mark] --> P
     D -- no --> F{which tool}
-    F -- Edit, Write, NotebookEdit --> G{path in a scratch directory}
+    F -- in WRITE_TOOLS, a file tool --> G{every path in a scratch directory}
     G -- yes --> P
-    G -- no --> X[deny with a hint]
+    G -- no, or paths unreadable --> X[deny with a hint]
     F -- Bash --> H{starts with AIMOST_CONFIRM, id fresh and unused}
     H -- yes --> P
     H -- no --> I{every command read-only, every redirect in scratch}
     I -- yes --> P
     I -- no --> X
+    F -- any other tool --> T{named in peer-tools}
+    T -- yes --> P
+    T -- no --> X
 ```

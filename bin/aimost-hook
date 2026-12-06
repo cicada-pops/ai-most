@@ -1,6 +1,6 @@
 #!/bin/sh
 # Hook entry for Claude Code (plugin hooks/hooks.json) and Codex:
-# `aimost-hook inbox|ask-guard|confirm-guard|peer-guard|quote-guard|session-mode|units`, and `aimost-hook gitlab` (PostToolUse Bash: an MR
+# `aimost-hook inbox|ask-guard|confirm-guard|peer-guard|quote-guard|session-mode|units [--harness <name>]`, and `aimost-hook gitlab` (PostToolUse Bash: an MR
 # the session created is linked to it — built-in GitLab plugin).
 # Where the bridge is not installed it exits at once — no Python start, no output, nothing written (delivery spec:
 # hooks stay silent where there is no chat), so the plugin may be enabled for a whole team.

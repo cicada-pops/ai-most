@@ -725,7 +725,7 @@ class BundledDocs(unittest.TestCase):
         text = self.section()
         for name in adapters.BUNDLED:
             module = adapters.load(name)
-            for const in ("LIFECYCLE", "UNREAD_HINT"):
+            for const in ("LIFECYCLE", "UNREAD_HINT", "WRITE_TOOLS", "READ_TOOLS"):
                 if hasattr(module, const):
                     self.assertTrue(f"`{const}`" in text, f"{name} defines {const}, the section does not name it")
 
@@ -745,6 +745,140 @@ class BundledDocs(unittest.TestCase):
                          - self.documented(text, "codex"), {"nudge"})
         with self.assertRaises(AssertionError):
             self.column(self.methods_table(text), "gemini")
+
+
+class GuardFacts(SessionTest):
+    """The facts the authority guards read from a bundled adapter (delivery: "An adapter names the harness facts the
+    guards rest on")."""
+
+    CLAUDE_WRITERS = {"Bash", "Edit", "Write", "NotebookEdit"}
+
+    def facts(self, name):
+        import importlib
+        return importlib.import_module(f"aimost.adapters.{name}")
+
+    def test_the_bundled_claude_names_its_facts(self):
+        m = self.facts("claude")
+        self.assertEqual(set(m.WRITE_TOOLS), self.CLAUDE_WRITERS)
+        self.assertEqual(m.WRITE_TOOLS["Bash"], "shell")
+        self.assertEqual(m.WRITE_TOOLS["Edit"]({"file_path": "a/b.py"}, "/w"), ["a/b.py"])
+        self.assertEqual(m.WRITE_TOOLS["Write"]({"file_path": "a/b.py"}, "/w"), ["a/b.py"])
+        self.assertEqual(m.WRITE_TOOLS["NotebookEdit"]({"notebook_path": "n.ipynb"}, "/w"), ["n.ipynb"])
+        self.assertIsNone(m.WRITE_TOOLS["Edit"]({}, "/w"))
+        self.assertEqual(set(m.READ_TOOLS), {
+            "Read", "Grep", "Glob", "LS", "NotebookRead", "WebSearch", "WebFetch", "TodoWrite", "BashOutput",
+            "ExitPlanMode", "AskUserQuestion", "ToolSearch", "ListAgents"})
+        for tool in ("Task", "Agent", "Skill", "SlashCommand", "KillShell", "SendMessage", "Monitor", "CronCreate",
+                     "CronDelete", "CronList", "ScheduleWakeup", "TaskStop", "Workflow", "EnterWorktree",
+                     "ExitWorktree", "EnterPlanMode"):
+            self.assertNotIn(tool, m.READ_TOOLS, tool)
+        self.assertFalse([t for t in m.READ_TOOLS if t.startswith("mcp__")])
+        for fn in ("role_of", "turn_origin", "refuse"):
+            self.assertTrue(callable(getattr(m, fn)), fn)
+
+    def test_claude_refuses_with_the_deny_json(self):
+        out, err, code = self.facts("claude").refuse("why")
+        self.assertEqual((err, code), ("", 0))
+        d = json.loads(out)["hookSpecificOutput"]
+        self.assertEqual((d["hookEventName"], d["permissionDecision"], d["permissionDecisionReason"]),
+                         ("PreToolUse", "deny", "why"))
+
+    def test_claude_finds_the_role_from_the_env_or_the_title(self):
+        m = self.facts("claude")
+        sid = self.session("dev")
+        self.assertEqual(m.role_of({"session_id": sid}), "dev")
+        os.environ["AIMOST_ROLE"] = "ops"
+        self.assertEqual(m.role_of({"session_id": sid}), "ops")
+
+    def test_no_tool_is_both_read_and_write(self):
+        for name in adapters.BUNDLED:
+            m = self.facts(name)
+            both = set(getattr(m, "WRITE_TOOLS", {})) & set(getattr(m, "READ_TOOLS", ()))
+            self.assertFalse(both, f"{name}: {sorted(both)}")
+
+    def test_claude_never_answers_owner_chat(self):
+        m = self.facts("claude")
+        sid = self.session("flags")
+        self.append(sid, self.user("human", "from chat, handed over by /inbox"), self.queued("human", 5))
+        tp = str(self.transcript(sid))
+        for since in (0, time.time() - 600, time.time() + 600):
+            self.assertIn(m.turn_origin({"transcript_path": tp}, since), ("owner", "peer", "unknown"))
+        self.assertEqual(m.turn_origin({"transcript_path": ""}, 0), "unknown")
+        self.assertEqual(m.turn_origin({}, 5), "unknown")
+
+    def test_claude_answers_owner_for_the_owner_typing_after_the_mark(self):
+        m = self.facts("claude")
+        sid = self.session("flags")
+        tp = str(self.transcript(sid))
+        since = time.time() - 60
+        self.append(sid, self.user("human", "an earlier turn", offset_s=-3600), self.user("peer", "from a session"))
+        self.assertEqual(m.turn_origin({"transcript_path": tp}, since), "unknown")
+        self.append(sid, self.queued("human", 1))
+        self.assertEqual(m.turn_origin({"transcript_path": tp}, since), "owner")
+        sid2 = self.session("other")
+        self.append(sid2, self.user("human", "a new question"))
+        self.assertEqual(m.turn_origin({"transcript_path": str(self.transcript(sid2))}, since), "owner")
+
+    def test_claude_origin_never_raises(self):
+        m = self.facts("claude")
+        self.assertEqual(m.turn_origin({"transcript_path": 5}, "x"), "unknown")
+        self.assertEqual(m.turn_origin({"transcript_path": "/no/such/file"}, 1), "unknown")
+
+    def test_the_bundled_codex_names_its_facts(self):
+        m = self.facts("codex")
+        self.assertEqual(m.WRITE_TOOLS, {"Bash": "shell"})
+        self.assertEqual(tuple(m.READ_TOOLS), ())
+        out, err, code = m.refuse("why")
+        self.assertEqual((out, err, code), ("", "why\n", 2))
+        self.assertEqual(m.role_of({"session_id": "x"}), None)
+        os.environ["AIMOST_ROLE"] = "cx"
+        self.assertEqual(m.role_of({"session_id": "x"}), "cx")
+        self.assertEqual(m.turn_origin({"turn_id": "t", "transcript_path": "/x"}, 5), "unknown")
+
+    def test_a_bundled_import_stays_under_the_ceiling(self):
+        import subprocess
+        import sys
+        code = ("import sys, time, importlib; sys.path.insert(0, sys.argv[1]); import aimost.adapters; "
+                "t = time.perf_counter(); importlib.import_module('aimost.adapters.' + sys.argv[2]); "
+                "print((time.perf_counter() - t) * 1000)")
+        src = str(Path(__file__).resolve().parent.parent / "src")
+        for name in adapters.BUNDLED:
+            best = min(float(subprocess.run([sys.executable, "-I", "-c", code, src, name], capture_output=True,
+                                            text=True, check=True).stdout) for _ in range(3))
+            self.assertLessEqual(best, 50, f"{name}: {best:.1f} ms")
+
+
+    GUARD_FACTS = ("WRITE_TOOLS", "READ_TOOLS", "role_of", "turn_origin", "refuse")
+
+    def test_the_interface_table_lists_the_guard_facts(self):
+        text = BundledDocs.DOC.read_text()
+        head = text[text.index("## The interface"):text.index("\n## ", text.index("## The interface") + 5)]
+        table = BundledDocs.tables(head)[0]
+        names = [row[0] for row in table[1:]]
+        for fact in self.GUARD_FACTS:
+            rows = [row for row in table[1:] if row[0].startswith(f"`{fact}")]
+            self.assertEqual(len(rows), 1, f"{fact}: {names}")
+            self.assertEqual(rows[0][1], "no", fact)
+            self.assertIn("bundled", rows[0][2], f"{fact}: read from the bundled module, never a discovered one")
+
+    def test_the_bundled_facts_are_named_in_the_section(self):
+        section = BundledDocs.section()
+        for name in adapters.BUNDLED:
+            m = self.facts(name)
+            for fact in self.GUARD_FACTS:
+                if hasattr(m, fact):
+                    self.assertRegex(section, rf"`{fact}[`(]", f"{name} defines {fact}, the section does not name it")
+        table = BundledDocs.methods_table(section)
+        for fact in self.GUARD_FACTS:
+            self.assertTrue([r for r in table[1:] if r[0].startswith(f"`{fact}")], f"no row for {fact}")
+
+    def test_the_authority_doc_says_unlisted_tools_are_refused(self):
+        from pathlib import Path
+        text = (Path(__file__).resolve().parent.parent / "docs" / "authority.md").read_text()
+        self.assertNotIn("passes without a look", text, "the known limit about tools passing unseen is gone")
+        self.assertNotIn("checks four tools", text)
+        self.assertIn("peer-tools", text)
+        self.assertIn("a tool nobody listed is refused", text)
 
 
 if __name__ == "__main__":

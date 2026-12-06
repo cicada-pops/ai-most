@@ -30,14 +30,30 @@ class Manifest(IsolatedTest):
         for event, groups in reg.items():
             for g in groups:
                 for h in g["hooks"]:
-                    m = re.fullmatch(r"\$\{CLAUDE_PLUGIN_ROOT\}/bin/aimost-hook ([a-z-]+)", h["command"])
+                    m = re.fullmatch(r"\$\{CLAUDE_PLUGIN_ROOT\}/bin/aimost-hook ([a-z-]+)( --harness claude)?", h["command"])
                     self.assertTrue(m, h["command"])
                     self.assertIn(m.group(1), set(hooks.HOOKS) | {"gitlab"})
                     got.add((event, g.get("matcher", ""), m.group(1)))
         self.assertEqual(got, {("SessionStart", "", "units"), ("PostToolUse", "*", "inbox"), ("PostToolUse", "Bash", "gitlab"), ("Stop", "", "inbox"), ("UserPromptSubmit", "", "session-mode"),
                                ("PreToolUse", "AskUserQuestion", "ask-guard"),
                                ("PreToolUse", "Bash", "confirm-guard"), ("PreToolUse", "Bash", "quote-guard"),
-                               ("PreToolUse", "Bash|Edit|Write|NotebookEdit", "peer-guard")})
+                               ("PreToolUse", ".*", "peer-guard")})
+
+    def test_every_guard_names_its_harness(self):
+        reg = json.loads((ROOT / "hooks" / "hooks.json").read_text())["hooks"]
+        guards = [(g.get("matcher", ""), h["command"]) for groups in reg.values() for g in groups for h in g["hooks"]
+                  if h["command"].split()[1] in ("ask-guard", "confirm-guard", "quote-guard", "peer-guard")]
+        self.assertEqual(len(guards), 4)
+        for matcher, command in guards:
+            self.assertTrue(command.endswith(" --harness claude"), command)
+
+    def test_the_peer_guard_sees_every_tool(self):
+        """A tool nobody named (an MCP tool) is seen by the hook only when the matcher covers it."""
+        reg = json.loads((ROOT / "hooks" / "hooks.json").read_text())["hooks"]
+        matchers = [g["matcher"] for g in reg["PreToolUse"] if "peer-guard" in g["hooks"][0]["command"]]
+        self.assertEqual(matchers, [".*"])
+        for tool in ("Bash", "Read", "mcp__tracker__create_issue", "apply_patch", "Task"):
+            self.assertTrue(re.fullmatch(matchers[0], tool), tool)
 
     def test_setup_command(self):
         text = (ROOT / "commands" / "setup.md").read_text()
@@ -68,8 +84,9 @@ class Wrapper(IsolatedTest):
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("AIMOST_", "XDG_"))}
         self.env.update(HOME=str(self.tmp / "home"), AIMOST_PYTHON=str(fake))
 
-    def run_hook(self, name, **env):
-        return subprocess.run([str(HOOK), name], input="{}", capture_output=True, text=True, env=dict(self.env, **env))
+    def run_hook(self, name, *args, **env):
+        return subprocess.run([str(HOOK), name, *args], input="{}", capture_output=True, text=True,
+                              env=dict(self.env, **env))
 
     def home_files(self):
         return sorted(str(p.relative_to(self.tmp / "home")) for p in (self.tmp / "home").rglob("*"))
@@ -97,6 +114,9 @@ class Wrapper(IsolatedTest):
         (state / "marks").mkdir()
         self.run_hook("peer-guard")
         self.assertTrue(self.rec.exists())
+        self.run_hook("peer-guard", "--harness", "claude")
+        self.assertEqual(self.rec.read_text().strip().split("|")[1], "-m aimost hook peer-guard --harness claude",
+                         "the flag reaches the hook body")
 
     def test_overrides_respected(self):
         (self.tmp / "inb").mkdir()

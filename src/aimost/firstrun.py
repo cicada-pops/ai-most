@@ -82,7 +82,64 @@ def _toml_reader_line(out) -> int:
 
 
 def check(out=print) -> int:
-    """The first-run chain, one line per gap; every ✗ names its fixing command."""
+    """The first-run chain, one line per gap; every ✗ names its fixing command. Then the guards' harness facts."""
+    return _chain(out) | _guard_facts(out)
+
+
+# What the guards read from an adapter, and what each missing one leaves open: (name, is a gap that leaves the harness
+# unguarded, plain words). A hook reads them from the bundled module of the harness, so a bundled name is checked there.
+GUARD_FACTS = (
+    ("WRITE_TOOLS", True, "the peer guard is not enforced for {h} sessions: its adapter names no WRITE_TOOLS, so a peer's "
+                          "chat post can make such a session write files and run commands"),
+    ("role_of", True, "no guard applies to {h} sessions: its adapter names no role_of, so no session of it is found to be "
+                      "a role"),
+    ("READ_TOOLS", False, "{h}: its adapter names no READ_TOOLS, so in a peer turn every tool but the writing ones is "
+                          "refused until the owner lists it in {peer_tools}"),
+    ("turn_origin", False, "{h}: its adapter names no turn_origin, so the guards decide on the marks alone, and a mark "
+                           "set by a peer's post survives the owner's typing"),
+    ("refuse", False, "{h}: its adapter names no refuse, so a refusal has the Claude Code form, which a harness that does "
+                      "not read it ignores"),
+)
+
+
+def _adapters_checked() -> List[str]:
+    """The bundled adapters and every adapter the wake registry names (an entry that names none reads as the default)."""
+    from . import adapters, dispatch
+    names = list(adapters.BUNDLED)
+    default = dispatch._default_adapter(False)
+    reg = wake_registry.load(paths.wake_list(), {"adapter": default})
+    for e in list(reg.entries.values()) + list(reg.unknown_field_entries.values()):
+        a = str(e.get("adapter") or default)
+        if a not in names:
+            names.append(a)
+    return names
+
+
+def _guard_facts(out) -> int:
+    """One line per fact an adapter does not name and per fact-file that cannot be read; non-zero for a harness left
+    unguarded (no ``WRITE_TOOLS`` or no ``role_of``). A bundled name is read from the bundled module, as a hook reads it."""
+    import importlib
+    from . import adapters, hooks
+    bad = 0
+    peer_tools_file = paths.config_dir() / "peer-tools"
+    for h in _adapters_checked():
+        try:
+            mod = importlib.import_module(f"{adapters.__name__}.{h}") if h in adapters.BUNDLED else adapters.load(h)
+        except (Exception, SystemExit):
+            continue   # an adapter that does not load is the wake-failure alerts' business
+        for fact, unguarded, words in GUARD_FACTS:
+            if getattr(mod, fact, None) is None:
+                out(("  ✗ " if unguarded else "  ! ") + words.format(h=h, peer_tools=peer_tools_file)
+                    + f" (name {fact} in the adapter; docs/adapters.md)")
+                bad |= unguarded
+    if not hooks.peer_tools()[1]:
+        out(f"  ✗ {peer_tools_file} cannot be read, so the tools the owner listed there are not trusted and a peer turn "
+            "keeps only the adapters' lists — make it a readable file with one tool name per line, or remove it")
+        bad = 1
+    return bad
+
+
+def _chain(out) -> int:
     bad = 0
     plugin = plugin_install_path()
     if plugin is None:

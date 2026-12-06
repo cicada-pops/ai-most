@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import unittest
 
 from helpers import IsolatedTest
@@ -179,6 +180,97 @@ class NoPluginMachine(IsolatedTest):
         os.environ["AIMOST_CLAUDE_HOME"] = str(self.tmp / "absent")
         out = []
         self.assertEqual(firstrun.check(out=out.append), 0, out)
+
+
+class GuardCheck(IsolatedTest):
+    """``--check`` names, per adapter, which of the guards' harness facts it does not name, and fails for a harness left
+    unguarded (delivery: "Setup checks and fixes the first-run chain")."""
+
+    FULL = ("WRITE_TOOLS = {'Bash': 'shell'}\nREAD_TOOLS = ()\nrole_of = lambda hi: None\n"
+            "turn_origin = lambda hi, since: 'unknown'\nrefuse = lambda r: ('', r, 2)\n")
+
+    def setUp(self):
+        super().setUp()
+        os.environ["AIMOST_CLAUDE_HOME"] = str(self.tmp / "absent")   # a services-only machine: the chain itself is quiet
+        os.environ["AIMOST_WAKE_LIST"] = str(self.tmp / "wake.list")
+        self.adapters = self.tmp / "adapters"
+        self.adapters.mkdir()
+        os.environ["AIMOST_ADAPTERS_DIR"] = str(self.adapters)
+
+    def register(self, role, adapter):
+        wake_registry.update(self.tmp / "wake.list", lambda e: e.update({role: {"name": role, "adapter": adapter}}))
+
+    def adapter(self, name, source):
+        (self.adapters / f"{name}.py").write_text(source)
+        self.register(f"{name}-role", name)
+
+    def lines(self):
+        out = []
+        bad = firstrun.check(out=out.append)
+        return bad, out
+
+    def test_bundled_adapters_are_guarded(self):
+        bad, out = self.lines()
+        self.assertEqual(bad, 0, out)
+        self.assertFalse([x for x in out if "guard" in x or "WRITE_TOOLS" in x], out)
+
+    def test_an_unguarded_harness_is_named(self):
+        self.adapter("gemini", "NAME = 'gemini'\n")
+        bad, out = self.lines()
+        self.assertEqual(bad, 1, out)
+        text = "\n".join(out)
+        self.assertIn("the peer guard is not enforced for gemini sessions", text)
+        self.assertIn("decide on the marks alone", text)
+        self.assertTrue(any("gemini" in x and "WRITE_TOOLS" in x for x in out), out)
+        self.assertTrue(any("gemini" in x and "role_of" in x for x in out), out)
+
+    def test_each_missing_fact_has_its_own_line(self):
+        for fact, words in (("WRITE_TOOLS", "not enforced"), ("role_of", "no guard applies"),
+                            ("READ_TOOLS", "every tool but the writing ones is refused"),
+                            ("turn_origin", "marks alone"), ("refuse", "Claude Code form")):
+            with self.subTest(missing=fact):
+                src = "".join(ln + "\n" for ln in self.FULL.splitlines() if not ln.startswith(fact))
+                self.adapter("probe", src)
+                bad, out = self.lines()
+                mine = [x for x in out if "probe" in x]
+                self.assertEqual(len(mine), 1, out)
+                self.assertIn(fact, mine[0])
+                self.assertIn(words, mine[0])
+                self.assertEqual(bad, 1 if fact in ("WRITE_TOOLS", "role_of") else 0, out)
+
+    def test_a_harness_with_all_the_facts_is_quiet(self):
+        self.adapter("probe", self.FULL)
+        bad, out = self.lines()
+        self.assertEqual(bad, 0, out)
+        self.assertFalse([x for x in out if "probe" in x], out)
+
+    def test_no_guarded_line_without_write_tools_or_role_of(self):
+        self.adapter("probe", "READ_TOOLS = ()\n")
+        bad, out = self.lines()
+        self.assertEqual(bad, 1, out)
+        self.assertFalse([x for x in out if re.search(r"(?<!un)guarded", x)], out)
+
+    def test_a_shadowing_file_does_not_change_what_a_bundled_adapter_is_said_to_name(self):
+        (self.adapters / "codex.py").write_text("NAME = 'codex'\n")   # shadows the bundled codex for the dispatcher
+        self.register("c", "codex")
+        bad, out = self.lines()
+        self.assertEqual(bad, 0, "the hooks read the bundled codex, and so does the check")
+        self.assertFalse([x for x in out if "codex" in x], out)
+
+    def test_an_unreadable_peer_tools_is_named(self):
+        cfg = self.tmp / "config"
+        cfg.mkdir(exist_ok=True)
+        (cfg / "peer-tools").mkdir()   # a directory cannot be read as the file
+        bad, out = self.lines()
+        self.assertEqual(bad, 1, out)
+        self.assertTrue(any("peer-tools" in x and str(cfg / "peer-tools") in x for x in out), out)
+        (cfg / "peer-tools").rmdir()
+        bad, out = self.lines()
+        self.assertEqual(bad, 0, "a missing file is an empty one")
+        (cfg / "peer-tools").write_text("mcp__x__read\n")
+        bad, out = self.lines()
+        self.assertEqual(bad, 0, out)
+        self.assertFalse([x for x in out if "peer-tools" in x], out)
 
 
 if __name__ == "__main__":

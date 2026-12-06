@@ -2,9 +2,9 @@
 
 ## In plain words
 
-The rules of the guards are one for every harness: a peer's chat post makes a turn read-only, the [owner](../../../docs/glossary.md#owner)'s typing hands it back, a dangerous command needs the owner's button.
+The rules of the guards are one for every harness: a peer's chat post makes a turn read-only, the [owner](../../../../docs/glossary.md#owner)'s typing hands it back, a dangerous command needs the owner's button.
 But four facts under those rules are Claude Code's, written into the hook code: which tools write files (and which are known not to), who started the turn, how a refusal looks, and how a session's role is found.
-After this change each harness's bundled [adapter](../../../docs/glossary.md#adapter) names those four facts, the hook reads them from it, and the rules stay in one place.
+After this change each harness's bundled [adapter](../../../../docs/glossary.md#adapter) names those four facts, the hook reads them from it, and the rules stay in one place.
 The seam is that place: the one spot where the hook asks the harness's adapter for those facts instead of knowing them itself.
 Example: Codex edits files with `apply_patch`, a name the guard does not know, so a peer's post can make Codex patch any file; with the seam, a tool the adapter did not list is refused in a peer's turn, and the Codex change only adds one line to the Codex adapter.
 An MCP tool is the same: today it passes the peer guard unseen, and after this change it is refused in a peer's turn until someone lists it.
