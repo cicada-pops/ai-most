@@ -204,12 +204,45 @@ class SessionMode(IsolatedTest):
         inbox.set_mode("r", "auto")
         self.assertEqual(inbox.mode_of("r", has_bot=lambda r: False), ("cli", "default"))
 
+    def test_auto_is_written_and_read_back(self):
+        inbox.set_mode("r", "auto")
+        f = paths.inbox_dir() / "r.mode"
+        self.assertTrue(f.exists(), "auto is a written value, not an absence")
+        self.assertRegex(f.read_text(), r"^auto \d+\n$")
+        self.assertEqual(inbox.mode_value("r")[0], "auto")
+
+    def test_a_missing_file_reads_as_auto(self):
+        self.assertEqual(inbox.mode_value("nobody"), ("auto", None))
+        self.assertFalse((paths.inbox_dir() / "nobody.mode").exists())
+
+    def test_background_fact_resolves_auto_to_chat_and_writes_nothing(self):
+        self.assertEqual(inbox.mode_of("r", has_bot=lambda x: False, background=True), ("chat", "background"))
+        self.assertFalse((paths.inbox_dir() / "r.mode").exists())
+        self.assertEqual(inbox.mode_of("r", has_bot=lambda x: False), ("cli", "default"), "recomputed on every read")
+
+    def test_background_does_not_beat_an_explicit_value(self):
+        inbox.set_mode("r", "cli")
+        self.assertEqual(inbox.mode_of("r", has_bot=lambda x: False, background=True)[0], "cli")
+        inbox.set_mode("r", "chat")
+        self.assertEqual(inbox.mode_of("r", has_bot=lambda x: False)[0], "chat")
+
+    def test_printed_line_starts_with_the_value(self):
+        line = inbox.mode_line("r", has_bot=lambda x: True)
+        self.assertTrue(line.startswith("auto \u2192 chat (own bot; questions where the owner spoke last"), line)
+        self.assertEqual(inbox.mode_line("q", has_bot=lambda x: False), "auto \u2192 cli (default)")
+        self.assertTrue(inbox.mode_line("q", has_bot=lambda x: False, background=True)
+                        .startswith("auto \u2192 chat (background; questions where the owner spoke last"))
+        inbox.set_mode("r", "chat")
+        self.assertRegex(inbox.mode_line("r"), r"^chat \(since \d\d\.\d\d \d\d:\d\d")
+        inbox.set_mode("r", "cli")
+        self.assertRegex(inbox.mode_line("r"), r"^cli \(since ")
+
     def test_mode_report_auto(self):
-        """The first word stays the delivery mode (callers read it); auto is said in the brackets."""
         r = self.aimost("inbox", "mode", "foo")
-        self.assertTrue(r.stdout.startswith("cli (auto: default)"), r.stdout)
+        self.assertEqual(r.stdout.strip(), "auto \u2192 cli (default)")
         inbox.set_mode("foo", "chat")
-        self.assertTrue(self.aimost("inbox", "mode", "foo").stdout.startswith("chat (label"))
+        self.assertTrue(self.aimost("inbox", "mode", "foo").stdout.startswith("chat (since"))
+        self.assertTrue(self.aimost("inbox", "mode", "foo", "auto").stdout.startswith("auto \u2192"))
 
     def test_cli_is_refused_for_a_live_background_session(self):
         env = self.claude_listing([{"name": "ops", "kind": "background", "status": "idle"}])

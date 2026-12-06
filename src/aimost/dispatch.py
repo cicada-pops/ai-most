@@ -266,6 +266,14 @@ def cli_refusal(role: str, rows: Optional[list] = None) -> Optional[str]:
     return None
 
 
+def is_background(role: str, rows: Optional[list] = None) -> bool:
+    """The fact ``inbox.mode_of`` takes: the role is live in the background — its adapter's ``sessions()`` row says
+    ``background`` or ``role_session``. Read on every call; nothing is written."""
+    if rows is None:
+        rows = _session_list() or []
+    return any(r.get("name") == role and (r.get("background") or r.get("role_session")) for r in rows)
+
+
 def status(agents: list, name: str) -> str:
     st = [a.get("status") for a in live(agents, name)]
     if not st:
@@ -770,14 +778,9 @@ def _cli_peer_wake(box: inbox.Inbox, peers: List[int], ask, source: str = "") ->
 
 def _one(box: inbox.Inbox, n: int, rows: Optional[list], entry: dict) -> None:
     name = box.name
-    # A live role or background session without a label is "chat": its hook labels it on the first event, but an idle
-    # one never runs the hook until woken. The adapter's rows say which sessions those are.
-    mode, mode_source = inbox.mode_of(name)   # once per pass: each call reads the registry
-    if mode == "cli" and not (box.dir / f"{name}.mode").exists():
-        if any(r.get("name") == name and (r.get("background") or r.get("role_session")) for r in rows or []):
-            inbox.set_mode(name, "chat", if_unset=True)
-            log(f"{name}: live role or background session without a mode label — chat")
-            mode, mode_source = "chat", "label"
+    # A live role or background session in auto is chat while it is so: an idle one never runs its hook, so the
+    # adapter's rows give the fact. Nothing is written — the owner's mode file is the owner's.
+    mode, mode_source = inbox.mode_of(name, background=is_background(name, rows or []))   # once per pass: each call reads the registry
     if mode == "cli":
         peers = _peer_lines(box)
         if peers:

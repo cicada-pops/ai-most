@@ -4,6 +4,7 @@
                    unread events as context of the turn
     ask-guard      PreToolUse AskUserQuestion — a session with a bot asks the owner in chat, not in the terminal
     confirm-guard  PreToolUse Bash — a dangerous command in a chat-started turn needs the owner's button
+    session-mode   UserPromptSubmit — ``/session-mode [cli|chat|auto]`` answered in the terminal, the prompt refused
     quote-guard    PreToolUse Bash — no back-tick command substitution in the text of a post or a merge request
     peer-guard     PreToolUse Bash|Edit|Write|NotebookEdit — a turn started by a peer's post is read-only
 
@@ -126,6 +127,13 @@ def _deliver(ev: str, text: str) -> Result:
     return Result(text + "\n")  # UserPromptSubmit (Codex): stdout is the turn's context
 
 
+def background_of(inp: dict) -> bool:
+    """The fact ``inbox.mode_of`` takes from a hook: this session runs in the background — a role started with
+    ``--agent``, an unattended session, or Codex. Read from the hook's own environment on every call; nothing is written."""
+    return bool(os.environ.get("CLAUDE_CODE_AGENT") or os.environ.get("CLAUDE_CODE_SESSION_ATTENDED") == "0"
+                or is_codex(inp))
+
+
 def inbox_hook(inp: dict) -> Result:
     if not paths.inbox_dir().is_dir():
         return PASS
@@ -139,9 +147,6 @@ def inbox_hook(inp: dict) -> Result:
     if codex:   # the first event of a codex session that names its role joins the codex adapter's map
         from .adapters import codex as codex_adapter
         codex_adapter.note_session(name, sid)
-    # A role (--agent), a background session or Codex labels itself "chat" on its first event if unlabelled.
-    if os.environ.get("CLAUDE_CODE_AGENT") or os.environ.get("CLAUDE_CODE_SESSION_ATTENDED") == "0" or codex:
-        inbox.set_mode(name, "chat", if_unset=True)
     if ev == "PostToolUse":
         ti = inp.get("tool_input") or {}
         desc = ti.get("description") or ""
@@ -160,7 +165,7 @@ def inbox_hook(inp: dict) -> Result:
             clear_turn_marks(name)
             _activity("end", name)
         return PASS
-    if inbox.mode_of(name)[0] == "cli":
+    if inbox.mode_of(name, background=background_of(inp))[0] == "cli":
         # cut off from the inbox: nothing mid-turn, no block on Stop; one line to the owner per new batch
         if ev != "Stop":
             return PASS
@@ -223,15 +228,15 @@ def _trace_peer_deferred(box: "inbox.Inbox", name: str, pp: Tuple[int, List[str]
 
 # ── ask guard ──────────────────────────────────────────────────────────────────────────────────────────────────────────
 def ask_guard(inp: dict) -> Result:
-    """A session with a bot asks the owner where the owner spoke last (authority spec): label ``cli`` — the terminal,
-    label ``chat`` — chat; no label — the terminal when the owner typed (this turn, or recently) after their latest chat
+    """A session with a bot asks the owner where the owner spoke last (authority spec): mode ``cli`` — the terminal,
+    mode ``chat`` — chat; ``auto`` (a background session too: its effective mode is only for waking) — the terminal when the owner typed (this turn, or recently) after their latest chat
     word, else chat in that word's thread."""
     if not paths.inbox_dir().is_dir() or inp.get("agent_id"):
         return PASS
     name = role_of(inp.get("session_id") or "")
     if not name:
         return PASS
-    mode, source = inbox.mode_of(name)
+    mode, source = inbox.mode_of(name, background=background_of(inp))
     if mode == "cli":
         return PASS  # CLI mode: the terminal is the way to ask
     conn = connections.own_connection(name)
@@ -307,7 +312,7 @@ def confirm_guard(inp: dict) -> Result:
             continue
     m = confirm.PREFIX_RE.search(cmd)
     if not m:
-        if inbox.mode_of(name)[0] == "cli":
+        if inbox.mode_of(name, background=background_of(inp))[0] == "cli":
             return deny(inp, f"{pre} (handed out by /inbox), the command is a dangerous action (pattern «{hit}»). The "
                              "session is in CLI mode: ask the owner in the terminal and end the turn — their answer is a "
                              "new turn without the mark.")
@@ -807,6 +812,40 @@ def peer_guard(inp: dict) -> Result:
     return PASS
 
 
+SESSION_MODE_RE = re.compile(r"^\s*/(?:ai-most:)?session-mode(?:\s+(\S+))?\s*$")
+
+
+def session_mode(inp: dict) -> Result:
+    """UserPromptSubmit: ``/session-mode [cli|chat|auto]`` is answered here and the prompt refused, so the model takes
+    no turn (delivery spec). Any other prompt, a subagent, the bridge not set up — silent."""
+    if not paths.inbox_dir().is_dir() or inp.get("agent_id"):
+        return PASS
+    m = SESSION_MODE_RE.match(str(inp.get("prompt") or ""))
+    if not m:
+        return PASS
+
+    def say(text: str) -> Result:
+        return _json({"decision": "block", "reason": text})
+
+    value = m.group(1)
+    if value is not None and value not in inbox.MODES:
+        return say("the mode is cli, chat or auto: `/session-mode cli|chat|auto`. Nothing was changed.")
+    name = role_of(inp.get("session_id") or "")
+    if not name:
+        return say("this session has no name \u2014 /rename <role> first. Nothing was changed.")
+    from . import dispatch
+    bg = background_of(inp) or dispatch.is_background(name)
+    if value is None:
+        return say(f"{name}: {inbox.mode_line(name, background=bg)}")
+    before = inbox.mode_value(name)[0]
+    if value == "cli":
+        reason = dispatch.cli_refusal(name)
+        if reason:
+            return say(reason)
+    inbox.set_mode(name, value)
+    return say(f"{name}: {before} \u2192 {inbox.mode_line(name, background=bg)}")
+
+
 def units_hook(inp: dict) -> Result:
     """SessionStart: after a plugin update the background services still run the old version until ``aimost setup`` —
     move them to this one (``install.refresh_after_update``). Fails open and silent; one line when it moved them."""
@@ -820,7 +859,7 @@ def units_hook(inp: dict) -> Result:
 
 HOOKS: Dict[str, Callable[[dict], Result]] = {
     "inbox": inbox_hook, "ask-guard": ask_guard, "confirm-guard": confirm_guard, "peer-guard": peer_guard,
-    "quote-guard": quote_guard, "units": units_hook}
+    "quote-guard": quote_guard, "units": units_hook, "session-mode": session_mode}
 
 
 def run(name: str, raw: str) -> Result:

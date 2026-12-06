@@ -418,13 +418,13 @@ class Mode(IsolatedTest):
     def test_away_from_the_laptop(self):
         from aimost import inbox
         out = self.run_mode("chat")
-        self.assertIn("workbench: chat (label", out)
+        self.assertIn("workbench: chat (since", out)
         self.assertIn("questions in chat", out)
         self.assertEqual(inbox.mode_of("workbench")[0], "chat")
-        self.assertIn("auto: ", self.run_mode("auto"))
+        self.assertIn("workbench: auto \u2192 ", self.run_mode("auto"))
 
     def test_show_and_bad_value(self):
-        self.assertIn("workbench: cli (auto: default)", self.run_mode())
+        self.assertIn("workbench: auto \u2192 cli (default)", self.run_mode())
         self.assertIn("mode is cli, chat or auto", self.run_mode("phone"))
 
     def test_background_never_cli(self):
