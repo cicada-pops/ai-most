@@ -49,11 +49,18 @@ def _cache_versions() -> List[str]:
         return []
 
 
+def _role_bots(c) -> List[str]:
+    """The bots of a connection that are roles: all but the admin relay's (``ADMIN_BOT``, default ``admin``), which
+    posts requests for people to press and is no session (docs/admin-relay.md)."""
+    admin = c.get("ADMIN_BOT") or "admin"
+    return sorted(r for r in connections.bots(c) if r != admin)
+
+
 def machine_roles() -> List[str]:
     """Roles this machine carries a bot token for — the roles a wake must reach."""
     roles = set()
     for c in connections.connections().values():
-        roles.update(connections.bots(c))
+        roles.update(_role_bots(c))
     return sorted(roles)
 
 
@@ -108,7 +115,7 @@ def check(out=print) -> int:
                 bad = 1
     for name, c in connections.connections().items():
         admitted = [x.strip() for x in (c.get("SESSIONS") or "").split(",") if x.strip()]
-        for role in sorted(connections.bots(c)):
+        for role in _role_bots(c):
             if role not in admitted:
                 out(f"  ✗ {name}: role {role} has a bot but is not in SESSIONS — "
                     f"aimost bot add {role} --admit --via {name}")
