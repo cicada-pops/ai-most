@@ -70,15 +70,8 @@ def main(argv: List[str]) -> int:
                     return 3
             if a.value:
                 inbox.set_mode(a.role, a.value, if_unset=a.if_unset)
-            m, src = inbox.mode_of(a.role)
-            if src.startswith("label") or m == "cli":
-                print(f"{m} ({src})" if src.startswith("label") else f"{m} (auto: {src})")
-                return 0
-            at, via, thread = inbox.owner_at(a.role)
-            last = (f"; owner's latest chat word {time.strftime('%d.%m %H:%M', time.localtime(at))} "
-                    f"{('thread ' + thread) if thread else 'DM'}") if at else ""
-            print(f"{m} (auto: {src}; questions where the owner spoke last — the terminal when typed into this turn, "
-                  f"else chat{last})")
+            from . import dispatch
+            print(inbox.mode_line(a.role, background=dispatch.is_background(a.role)))
             return 0
         box = inbox.Inbox(a.role)
         if a.cmd == "put":

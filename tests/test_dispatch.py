@@ -1451,7 +1451,7 @@ class CliMode(DispatchTest):
         with mock.patch.object(Path, "read_text", guard):
             self.once()
         self.assertEqual(self.n("named 'idler'"), 1)
-        self.assertEqual(inbox.mode_of("idler")[0], "chat")
+        self.assertFalse((self.box.dir / "idler.mode").exists(), "the dispatcher writes no label")
 
 
 class CliModeRows(DispatchTest):
@@ -1467,15 +1467,23 @@ class CliModeRows(DispatchTest):
     def rows(self, row):
         self.shadow_claude(f"def sessions():\n    return [{row!r}]\n")
 
-    def test_a_background_row_without_a_label_becomes_chat(self):
+    def test_a_background_row_in_auto_is_woken_as_chat_and_writes_no_label(self):
         self.rows({"name": "ghost", "status": "idle", "background": True, "role_session": False})
         self.once()
-        self.assertEqual(inbox.mode_of("ghost")[0], "chat")
+        self.assertFalse((self.box.dir / "ghost.mode").exists())
+        self.assertNotIn("mode-cli", [r["data"]["reason"] for r in trace.read_all() if r["code"] == "wake-skipped"])
 
-    def test_a_role_session_row_without_a_label_becomes_chat(self):
+    def test_a_role_session_row_in_auto_writes_no_label(self):
         self.rows({"name": "ghost", "status": "idle", "background": False, "role_session": True})
         self.once()
-        self.assertEqual(inbox.mode_of("ghost")[0], "chat")
+        self.assertFalse((self.box.dir / "ghost.mode").exists())
+        self.assertNotIn("mode-cli", [r["data"]["reason"] for r in trace.read_all() if r["code"] == "wake-skipped"])
+
+    def test_an_explicit_cli_beats_a_background_row(self):
+        inbox.set_mode("ghost", "cli")
+        self.rows({"name": "ghost", "status": "idle", "background": True, "role_session": False})
+        self.once()
+        self.assertEqual(inbox.mode_of("ghost")[0], "cli")
 
     def test_a_plain_row_stays_cli_whatever_the_raw_list_says(self):
         self.set_agents([{"name": "ghost", "sessionId": "x", "status": "idle", "kind": "background"}])

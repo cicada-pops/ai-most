@@ -6,7 +6,7 @@ session. Storage, all under ``paths.inbox_dir()`` (mode 0700, the trust boundary
     <role>.jsonl    events, one JSON object per line, only appended
     <role>.cursor   how many lines have been handed out
     <role>.lock     flock target: two readers never hand out the same event twice
-    <role>.mode     "chat|cli <epoch>" — explicit session mode label
+    <role>.mode     "auto|chat|cli <epoch>" — the session mode the owner set; a missing file reads as auto
     <role>.mute     thread ids that do not wake the role (a mention still does)
     <role>.follow   foreign thread ids the role gets in full
     <role>.held     line numbers of held events the cursor passed while the hours were closed (bot-hours spec)
@@ -448,23 +448,38 @@ def _bot_file_exists(role: str) -> bool:
         return False
 
 
-def mode_of(role: str, directory: Optional[Path] = None,
-            has_bot: Callable[[str], bool] = _has_bot_default, read_only: bool = False) -> Tuple[str, str]:
-    """(mode, source). chat — the inbox wakes the session and delivers mid-turn, questions go to chat; cli — the session
-    is cut off: no waking, events wait for /inbox, questions in the terminal. An explicit label wins; without one —
-    chat if the role is in the wake list or has its own bot, else cli. ``read_only`` (``aimost trace``): writes nothing —
-    no bot cache, no directory — and asks no chat server and no transcript: the bot cache whatever its age, else the role's
-    token file."""
+MODES = ("auto", "chat", "cli")
+
+
+def mode_value(role: str, directory: Optional[Path] = None) -> Tuple[str, Optional[int]]:
+    """(value, epoch it was set): what the role's mode file holds — ``auto``, ``chat`` or ``cli``. A missing, empty or
+    unreadable file is ``auto`` (epoch None): auto is the default, written or not."""
     d = Path(directory) if directory else paths.inbox_dir()
     try:
         m, *rest = (d / f"{valid_name(role)}.mode").read_text().split()
-        if m in ("chat", "cli"):
-            when = ""
-            if rest and rest[0].isdigit():
-                when = " since " + datetime.fromtimestamp(int(rest[0])).strftime("%d.%m %H:%M")
-            return m, f"label{when}"
-    except (FileNotFoundError, ValueError):
-        pass
+    except (OSError, ValueError):
+        return "auto", None
+    if m not in MODES:
+        return "auto", None
+    return m, (int(rest[0]) if rest and rest[0].isdigit() else None)
+
+
+def mode_of(role: str, directory: Optional[Path] = None,
+            has_bot: Callable[[str], bool] = _has_bot_default, read_only: bool = False,
+            background: bool = False) -> Tuple[str, str]:
+    """(effective mode, source). chat — the inbox wakes the session and delivers mid-turn; cli — the session is cut off:
+    no waking, events wait for /inbox. ``chat`` and ``cli`` written in the mode file win (source ``label …``). ``auto``
+    (also a missing file) derives: ``background`` — the caller's fact that the session is live in the background (its
+    hook's environment, the adapter's session rows) — then the wake list, then an own bot, else cli. Nothing is written
+    for the fact: it is the caller's to give on every read. The effective mode never decides where a question goes.
+    ``read_only`` (``aimost trace``): writes nothing — no bot cache, no directory — and asks no chat server and no
+    transcript: the bot cache whatever its age, else the role's token file."""
+    d = Path(directory) if directory else paths.inbox_dir()
+    value, at = mode_value(role, d)
+    if value in ("chat", "cli"):
+        return value, "label" + (" since " + datetime.fromtimestamp(at).strftime("%d.%m %H:%M") if at else "")
+    if background:
+        return "chat", "background"
     listed, broken = _registry_names(role)
     if listed:
         return "chat", "wake list"
@@ -493,14 +508,30 @@ def mode_of(role: str, directory: Optional[Path] = None,
     return "cli", f"default; {broken}" if broken else "default"
 
 
+def mode_line(role: str, directory: Optional[Path] = None, has_bot: Callable[[str], bool] = _has_bot_default,
+              background: bool = False) -> str:
+    """The line ``aimost inbox mode <role>`` prints: the value first; for ``auto`` an arrow and the effective mode with
+    its source; for ``chat`` and ``cli`` when it was set and where questions go."""
+    value, at = mode_value(role, directory)
+    if value != "auto":
+        since = datetime.fromtimestamp(at).strftime("%d.%m %H:%M") if at else ""
+        where = "questions in the terminal" if value == "cli" else "questions in chat"
+        return f"{value} (since {since}; {where})" if since else f"{value} ({where})"
+    m, src = mode_of(role, directory, has_bot=has_bot, background=background)
+    if m == "cli":
+        return f"auto \u2192 cli ({src})"
+    at_, _via, thread = owner_at(role)
+    last = (f"; owner's latest chat word {time.strftime('%d.%m %H:%M', time.localtime(at_))} "
+            f"{('thread ' + thread) if thread else 'DM'}") if at_ else ""
+    return (f"auto \u2192 chat ({src}; questions where the owner spoke last \u2014 the terminal when typed into this "
+            f"turn, else chat{last})")
+
+
 def set_mode(role: str, value: str, if_unset: bool = False, directory: Optional[Path] = None) -> None:
+    if value not in MODES:
+        raise InboxError("mode is cli|chat|auto")
     d = paths.private_dir(Path(directory) if directory else paths.inbox_dir())
     f = d / f"{valid_name(role)}.mode"
-    if value == "auto":
-        f.unlink(missing_ok=True)
-        return
-    if value not in ("chat", "cli"):
-        raise InboxError("mode is cli|chat|auto")
     if if_unset and f.exists():
         return
     tmp = d / f"{role}.mode.tmp"

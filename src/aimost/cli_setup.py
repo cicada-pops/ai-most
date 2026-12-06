@@ -8,7 +8,7 @@
                               first-run chain: the plugin installed, enabled and at its newest cache version, the
                               services running that cache's code, every role admitted and woken, the session
                               settings accepting wakes (`crossSessionInbound`). Exit 0 — all fine, 1 — something to
-                              fix (each ✗ names the command)
+                              fix (each ✗ names the command); it also lists the mode files set to chat, changing none
   aimost setup --fix           the idempotent half of what --check found: rewrite a lagging service unit to the
                               plugin cache's code line and restart, add missing wake.list lines; Claude Code
                               settings are never written — their residue prints as exact commands
@@ -23,9 +23,10 @@ hooks; this command installs everything else. Service manager override: ``AIMOST
 from __future__ import annotations
 
 import sys
+import time
 from typing import List
 
-from . import connections, firstrun, hours, install, mattermost, paths
+from . import connections, firstrun, hours, inbox, install, mattermost, paths
 
 
 def check(out=print) -> int:
@@ -67,6 +68,26 @@ def check(out=print) -> int:
     return bad
 
 
+def check_mode_files(out=print) -> None:
+    """Every ``chat`` mode file with its time and the command that returns the role to ``auto``. An earlier version wrote
+    ``chat`` by itself and that cannot be told from the owner's own choice, so nothing is changed here (design D3)."""
+    rows = []
+    try:
+        files = sorted(paths.inbox_dir().glob("*.mode"))
+    except OSError:
+        return
+    for f in files:
+        role = f.name[:-len(".mode")]
+        value, at = inbox.mode_value(role)
+        if value == "chat":
+            since = time.strftime("%d.%m %H:%M", time.localtime(at)) if at else "?"
+            rows.append(f"  - {role}: chat since {since} \u2014 `aimost inbox mode {role} auto` returns it to auto")
+    if rows:
+        out("mode files set to chat (an earlier version could write them by itself; nothing is changed):")
+        for r in rows:
+            out(r)
+
+
 def main(argv: List[str]) -> int:
     if any(a in ("-h", "--help") for a in argv):
         print(__doc__)
@@ -97,6 +118,7 @@ def main(argv: List[str]) -> int:
     bad = check()
     if manager == "systemd":
         bad |= install.units_check()
+    check_mode_files()
     print("first run:")
     bad |= firstrun.check()
     return bad

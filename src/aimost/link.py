@@ -913,14 +913,8 @@ def _mode(link: "Link", role: str, payload: dict, caller_role: str) -> str:
             if reason:
                 return reason
         inbox.set_mode(role, value)
-    m, src = inbox.mode_of(role)
-    if src.startswith("label"):
-        where = "questions in the terminal" if m == "cli" else "questions in chat"
-        return f"{role}: {m} ({src}) — {where}."
-    if m == "cli":
-        return f"{role}: {m} (auto: {src}) — not woken, questions in the terminal."
-    return (f"{role}: {m} (auto: {src}) — woken by the inbox; a question goes where you spoke last: the terminal when you "
-            "typed into its turn, else chat.")
+    from . import dispatch
+    return f"{role}: {inbox.mode_line(role, background=dispatch.is_background(role))}"
 
 
 def _hours(link: "Link", role: str, payload: dict, caller_role: str) -> str:

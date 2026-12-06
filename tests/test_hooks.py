@@ -584,22 +584,39 @@ class InboxHook(HookTest):
         self.ev("Stop")
         self.assertFalse(self.mark(".chat").exists())
 
-    def test_role_and_background_label_themselves_chat(self):
+    def test_role_and_background_write_no_mode_file(self):
         sid = self.session("role")
         inbox.Inbox("role").put("for the role")
-        os.environ["CLAUDE_CODE_AGENT"] = "devops"
-        out = self.hook("inbox", hook_event_name="PostToolUse", session_id=sid)
-        self.assertEqual(inbox.mode_of("role")[0], "chat")
-        self.assertIn("for the role", out.stdout)
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_AGENT": "devops"}):
+            out = self.hook("inbox", hook_event_name="PostToolUse", session_id=sid)
+            self.assertIn("for the role", out.stdout, "a role is delivered to as chat")
+        self.assertFalse((paths.inbox_dir() / "role.mode").exists())
         inbox.set_mode("role", "cli")
         inbox.Inbox("role").put("more", kind="message")
-        self.assertEqual(self.hook("inbox", hook_event_name="PostToolUse", session_id=sid).stdout, "")
-        self.assertEqual(inbox.mode_of("role")[0], "cli", "an explicit label stays")
-        del os.environ["CLAUDE_CODE_AGENT"]
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_AGENT": "devops"}):
+            self.assertEqual(self.hook("inbox", hook_event_name="PostToolUse", session_id=sid).stdout, "")
+        self.assertEqual(inbox.mode_of("role")[0], "cli", "an explicit value stays")
         sid = self.session("bgs")
         inbox.Inbox("bgs").put("for the background")
-        os.environ["CLAUDE_CODE_SESSION_ATTENDED"] = "0"
-        self.assertEqual(json.loads(self.hook("inbox", hook_event_name="Stop", session_id=sid).stdout)["decision"], "block")
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ATTENDED": "0"}):
+            self.assertEqual(json.loads(self.hook("inbox", hook_event_name="Stop", session_id=sid).stdout)["decision"], "block")
+        self.assertFalse((paths.inbox_dir() / "bgs.mode").exists(), "an unattended first event writes no label")
+
+    def test_attached_again_the_session_is_no_longer_chat(self):
+        sid = self.session("bgs")
+        inbox.Inbox("bgs").put("for the background")
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ATTENDED": "0"}):
+            self.assertEqual(json.loads(self.hook("inbox", hook_event_name="Stop", session_id=sid).stdout)["decision"], "block")
+        inbox.Inbox("bgs").put("later")
+        os.environ.pop("CLAUDE_CODE_SESSION_ATTENDED", None)
+        self.assertEqual(self.hook("inbox", hook_event_name="PostToolUse", session_id=sid).stdout, "",
+                         "nothing is left behind from the background past")
+
+    def test_codex_writes_no_mode_file(self):
+        os.environ["AIMOST_ROLE"] = "codex-role"
+        inbox.Inbox("codex-role").put("hi", via="it", role="person", kind="message")
+        self.hook("inbox", hook_event_name="Stop", session_id="cx-9", turn_id="t1", cwd="/w")
+        self.assertFalse((paths.inbox_dir() / "codex-role.mode").exists())
 
     def test_codex(self):
         os.environ["AIMOST_ROLE"] = "codex-role"
@@ -716,6 +733,89 @@ class AskGuard(HookTest):
         self.assertEqual(self.ask(self.sid).stdout, "", "CLI mode — the terminal is the way")
 
 
+class SessionMode(HookTest):
+    """delivery spec, "`/session-mode` answers in the terminal without a model turn"."""
+    ROLE = "ops"
+
+    def setUp(self):
+        super().setUp()
+        (paths.config_dir() / "connections").mkdir(parents=True)
+        (paths.config_dir() / "bots" / "it").mkdir(parents=True)
+        (paths.config_dir() / "connections" / "it.env").write_text(
+            "URL=http://127.0.0.1:1\nOWNER=owner1\nTEAM=t\nSESSIONS=ops\n")
+        (paths.config_dir() / "bots" / "it" / "ops").write_text("tok")
+        self.file = paths.inbox_dir() / "ops.mode"
+
+    def cmd(self, prompt, **kw):
+        kw.setdefault("session_id", self.sid)
+        return self.hook("session-mode", hook_event_name="UserPromptSubmit", prompt=prompt, **kw)
+
+    def line(self, r):
+        d = json.loads(r.stdout)
+        self.assertEqual(set(d), {"decision", "reason"}, "the prompt is refused: the model takes no turn")
+        self.assertEqual(d["decision"], "block")
+        self.assertNotIn("\n", d["reason"])
+        return d["reason"]
+
+    def files(self):
+        return sorted(p.name for p in paths.inbox_dir().glob("*.mode"))
+
+    def test_no_argument_shows_the_printed_line(self):
+        self.assertRegex(self.line(self.cmd("/session-mode")), r"^ops: chat \(since \d\d\.\d\d \d\d:\d\d")
+        self.file.unlink()
+        self.assertTrue(self.line(self.cmd("/ai-most:session-mode")).startswith("ops: auto \u2192 chat (own bot; "))
+
+    def test_chat_to_auto(self):
+        r = self.line(self.cmd("/session-mode auto"))
+        self.assertTrue(r.startswith("ops: chat \u2192 auto \u2192 chat (own bot; "), r)
+        self.assertTrue(self.file.read_text().startswith("auto "))
+
+    def test_auto_to_chat_and_cli(self):
+        inbox.set_mode("ops", "auto")
+        r = self.line(self.cmd("/session-mode chat"))
+        self.assertTrue(r.startswith("ops: auto \u2192 chat"), r)
+        self.assertTrue(self.file.read_text().startswith("chat "))
+        r = self.line(self.cmd("/session-mode cli"))
+        self.assertTrue(r.startswith("ops: chat \u2192 cli"), r)
+        self.assertTrue(self.file.read_text().startswith("cli "))
+
+    def test_unknown_word_writes_nothing(self):
+        before = self.file.read_text()
+        r = self.line(self.cmd("/session-mode on"))
+        self.assertIn("cli, chat or auto", r)
+        self.assertEqual(self.file.read_text(), before)
+
+    def test_cli_is_refused_for_a_live_background_session(self):
+        self.shadow_claude("def sessions():\n    return [{'name': 'ops', 'background': True, 'status': 'idle'}]\n")
+        before = self.file.read_text()
+        r = self.line(self.cmd("/session-mode cli"))
+        self.assertIn("refused: ops is a background session", r)
+        self.assertEqual(self.file.read_text(), before)
+
+    def test_an_unnamed_session(self):
+        sid = self.session("not a role name")
+        before = self.files()
+        r = self.line(self.cmd("/session-mode chat", session_id=sid))
+        self.assertIn("this session has no name \u2014 /rename <role> first", r)
+        self.assertEqual(self.files(), before)
+
+    def test_aimost_role_names_the_session(self):
+        sid = self.session("not a role name")
+        with mock.patch.dict(os.environ, {"AIMOST_ROLE": "ops"}):
+            self.assertIn("ops: chat \u2192 auto", self.line(self.cmd("/session-mode auto", session_id=sid)))
+
+    def test_other_prompts_pass_silently(self):
+        for p in ("hello", "/inbox", "/session-modes auto", "say /session-mode"):
+            self.assertEqual(self.cmd(p).stdout, "", p)
+        self.assertTrue(self.file.read_text().startswith("chat "))
+
+    def test_the_bridge_not_set_up_is_silent(self):
+        import shutil
+        shutil.rmtree(paths.inbox_dir())
+        self.assertEqual(self.cmd("/session-mode auto").stdout, "")
+        self.assertFalse(paths.inbox_dir().exists())
+
+
 class NoChat(SessionTest):
     """The bridge not installed: hooks print nothing, create nothing under $HOME (run as the CLI does)."""
 
@@ -769,6 +869,23 @@ class AskGuardAuto(AskGuard):
         self.append(self.sid, self.user("human", "do X", offset_s=-120))
         self.owner_event(kind="answer", thread="t1")
         r = self.ask(self.sid)
+        self.assertTrue(self.denied(r))
+        self.assertIn("--thread t1", r.stdout)
+
+    def test_background_session_in_auto_asks_in_the_terminal_when_the_owner_typed(self):
+        self.owner_event(kind="message", thread="t0")
+        time.sleep(1.1)
+        self.append(self.sid, self.user("human", "do X"))
+        before = (paths.inbox_dir() / f"{self.ROLE}.mode").read_text()
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ATTENDED": "0"}):
+            self.assertEqual(self.ask(self.sid).stdout, "")
+        self.assertEqual((paths.inbox_dir() / f"{self.ROLE}.mode").read_text(), before, "the mode file is unchanged")
+
+    def test_background_session_in_auto_asks_in_chat_when_the_owner_spoke_there_last(self):
+        self.append(self.sid, self.user("human", "do X", offset_s=-120))
+        self.owner_event(kind="answer", thread="t1")
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ATTENDED": "0"}):
+            r = self.ask(self.sid)
         self.assertTrue(self.denied(r))
         self.assertIn("--thread t1", r.stdout)
 

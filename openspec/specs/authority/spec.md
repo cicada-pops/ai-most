@@ -97,7 +97,7 @@ An inbox wake-up, a session's message and a session-lifecycle command a tool pri
 Test: `tests/test_hooks.py` (AskGuard)
 
 #### Scenario: auto, the owner typed last
-- **WHEN** an unlabelled session with a bot got the owner's chat message at 10:00, the owner typed "do X" into its terminal at 10:05, and the session calls the terminal question dialog
+- **WHEN** a session in `auto` with a bot got the owner's chat message at 10:00, the owner typed "do X" into its terminal at 10:05, and the session calls the terminal question dialog
 - **THEN** the dialog is allowed
 Test: `tests/test_hooks.py` (AskGuardAuto)
 
@@ -107,7 +107,7 @@ Test: `tests/test_hooks.py` (AskGuardAuto)
 Test: `tests/test_hooks.py` (AskGuardAuto)
 
 #### Scenario: auto, woken from chat
-- **WHEN** an unlabelled session with a bot was woken by `/inbox` and given the owner's message from thread `t2`, and nobody typed in its terminal
+- **WHEN** a session in `auto` with a bot was woken by `/inbox` and given the owner's message from thread `t2`, and nobody typed in its terminal
 - **THEN** a terminal question is refused with `--thread t2`
 Test: `tests/test_hooks.py` (AskGuardAuto)
 
