@@ -21,15 +21,13 @@ Versions: Claude Code at the version current on the day, Codex 0.142.2, opencode
 | State of a session | `claude agents --json` (run) | unknown; its `app-server` may have it | only through the `opencode serve` service (local) | only in `--mode rpc` (docs) |
 | Waiting for a person | reported (run) | unknown | from the event stream (local) | no permission prompts at all (unknown) |
 | Nudge a live idle session | a message to the session (run) | none; `app-server` may offer one (unknown) | `prompt_async` on its API (local) | RPC `prompt` (docs) |
-| Hook at the start of a turn | yes (run) | yes (run) | a plugin on `chat.message` (local) | an extension on `before_agent_start` (docs) |
-| Deny a tool call | yes (run) | yes (run) | `permission.ask` (local) | `tool_call` returning a block (docs) |
-| Hold the stop of a turn | yes (run) | yes, `decision: block` (run) | no (local) | no (docs) |
-| Lifecycle commands typed into the pane | `/compact`, `/wake-up` (run) | `/compact` (run) | compaction goes through its API, nothing is typed (local) | `/compact`, `/new`, `/resume` (docs) |
+| Hook at the start of a turn | yes (run) | yes (docs) | a plugin on `chat.message` (local) | an extension on `before_agent_start` (docs) |
+| Deny a tool call | yes (run) | yes (docs) | `permission.ask` (local) | `tool_call` returning a block (docs) |
+| Hold the stop of a turn | yes (run) | yes, `decision: block` (docs) | no (local) | no (docs) |
+| Lifecycle commands typed into the pane | `/compact`, `/wake-up` (run) | `/compact` (docs) | compaction goes through its API, nothing is typed (local) | `/compact`, `/new`, `/resume` (docs) |
 | A service of its own | none; files and `agents` | `app-server` | `opencode serve` | `--mode rpc`, or its SDK |
 
-A model is not a harness.
-DeepSeek, Qwen and other models run through these programs: through Claude Code by pointing its base URL at a compatible endpoint, through opencode by its provider setting.
-It is then still that program, so the adapter is the program's: one adapter per harness program, whichever model sits behind it.
+One adapter per harness program, whichever model sits behind it: DeepSeek, Qwen and other models run through these programs (through Claude Code by pointing its base URL at a compatible endpoint, through opencode by its provider setting) and use that program's adapter.
 A model vendor's own harness is one more program, and gets its own adapter when someone writes one.
 Only `claude` and `codex` are bundled; opencode and pi have no adapter yet, and the table above is what one could offer.
 
