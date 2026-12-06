@@ -53,8 +53,14 @@ def main(argv: List[str]) -> int:
     md.add_argument("value", nargs="?", choices=["chat", "cli", "auto"])
     md.add_argument("--if-unset", action="store_true")
 
+    kn = sub.add_parser("known", help="whether the bridge knows each role and would wake it closed (reads only)")
+    kn.add_argument("roles", nargs="+", metavar="role")
+    kn.add_argument("--json", action="store_true", help="one object per role, in the order given")
+
     a = p.parse_args(argv)
     try:
+        if a.cmd == "known":
+            return _known(a.roles, a.json)
         if a.cmd == "name":
             n = inbox.session_name(a.session_id)
             if not n:
@@ -112,3 +118,38 @@ def main(argv: List[str]) -> int:
     except inbox.InboxError as err:
         print(f"aimost inbox: {err}", file=sys.stderr)
         return err.code
+
+
+def _why(k: dict) -> List[str]:
+    """For a role that would not be woken closed: the reasons, each with the owner's command that changes it."""
+    role, out = k["role"], []
+    if not k["in_registry"]:
+        out.append(f"{role} is not in the wake registry, so a closed session of it is not resumed — "
+                   f"the owner can run: aimost wake add {role} --relaunch on")
+    elif k["relaunch"] != "on":
+        out.append(f"{role} has relaunch {k['relaunch']}, so a closed session of it is not resumed — "
+                   f"the owner can run: aimost wake add {role} --relaunch on")
+    if k["has_resume_session"] is None:
+        out.append(f"the {k['adapter']} adapter cannot say whether {role} has a session to resume")
+    elif not k["has_resume_session"]:
+        if not k["inbox"] and not k["in_registry"]:
+            out.append(f"{role} has never been started; start it once so it has a session: {k['hint']}")
+        else:
+            out.append(f"the {k['adapter']} adapter finds no session of {role} to resume; start it once: {k['hint']}")
+    return out
+
+
+def _known(roles: List[str], as_json: bool) -> int:
+    from . import dispatch
+    rows = [dispatch.known(r) for r in roles]
+    if as_json:
+        print(json.dumps([{k: v for k, v in r.items() if k != "hint"} for r in rows], ensure_ascii=False, indent=1))
+    else:
+        for r in rows:
+            if r["wakes_closed"]:
+                print(f"{r['role']}: a closed session would be resumed ({r['adapter']}, relaunch on)")
+                continue
+            print(f"{r['role']}: would NOT be woken closed")
+            for line in _why(r):
+                print(f"  - {line}")
+    return 0 if all(r["wakes_closed"] for r in rows) else 1

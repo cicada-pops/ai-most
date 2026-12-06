@@ -311,6 +311,12 @@ Writes are atomic replacements under a lock, so two writers do not lose each oth
 It refuses while the running dispatch unit is older than the CLI or its version cannot be told, because an older reader would read the migrated file as garbage roles; run `aimost setup --fix` first.
 The first `wake add` against an old-format file migrates it the same way.
 
+A tool that hands work to roles asks `aimost inbox known` with the role names, and `--json` if it parses the answer, before it starts, instead of reading the bridge's files.
+For each role it answers, reading only, whether the role has an inbox and an entry, the entry's `relaunch` with the default applied, the adapter, whether the adapter's `find` gives a session to resume, and `wakes_closed`: true when a closed session would be resumed, that is the entry says `relaunch = "on"` and `find` gives a session.
+The exit code is 0 when every role would be woken, 1 when one would not, 2 for a usage error; `--json` prints one list, in the order given, and the text form names for each role the reason and the owner's command that changes it.
+A `find` that is missing, raises or does not answer within `AIMOST_WAKE_TIMEOUT_S` gives `has_resume_session` null and `wakes_closed` false.
+The command writes nothing and launches nothing: whether a closed role is brought back stays the owner's `relaunch`, and the tool only tells the owner which role would not be.
+
 ## relaunch
 
 `relaunch` is asked only of entries whose adapter has `live`, because only there does the bridge know a session is closed.
