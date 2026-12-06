@@ -49,6 +49,7 @@ State next to the inboxes: ``<role>.woke`` "<lines> <time> [mode]", ``<role>.ver
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import inspect
 import json
@@ -58,6 +59,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -84,7 +86,23 @@ def claude_bin() -> str:
     return os.environ.get("AIMOST_CLAUDE_BIN") or "claude"
 
 
+_mute = threading.local()
+
+
+@contextlib.contextmanager
+def muted():
+    """Within this block, in this thread, ``log`` writes nothing: a read-only command may call an adapter that logs."""
+    was = getattr(_mute, "on", False)
+    _mute.on = True
+    try:
+        yield
+    finally:
+        _mute.on = was
+
+
 def log(msg: str) -> None:
+    if getattr(_mute, "on", False):
+        return
     d = paths.private_dir(paths.inbox_dir())
     with open(d / "dispatch.log", "a", encoding="utf-8") as f:
         f.write(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
@@ -865,7 +883,9 @@ def known(role: str) -> dict:
     """What the bridge knows of ``role`` and whether a closed session of it would be resumed — reading only: no file is
     written (nothing is logged, no owner is told), nothing is launched. Keys: ``role``, ``inbox``, ``in_registry``,
     ``relaunch`` (the entry's, default applied; None when not in the registry), ``adapter``, ``has_resume_session``
-    (the adapter's ``find``, bounded; None when it has none, raised or did not answer), ``wakes_closed``, and ``hint``
+    (the adapter's ``find``, bounded; None when it has none, raised or did not answer), ``live`` (the adapter's ``live``,
+    bounded the same way and muted — ``idle``|``busy``|``waiting``|``none``; None when it has none, raised, hung or
+    answered otherwise), ``wakes_closed``, and ``hint``
     (the adapter's start hint, for the text form)."""
     from . import wake_registry
     inbox.valid_name(role)
@@ -875,7 +895,9 @@ def known(role: str) -> dict:
     adapter = str((entry or {}).get("adapter") or aname)
     relaunch = str((entry or {}).get("relaunch") or "warn") if entry is not None else None
     resume: Optional[bool] = None
+    live: Optional[str] = None
     hint = ""
+    mod = None
     try:
         mod = adapters.load(adapter)
         hint = adapters.hint_of(mod, role)
@@ -884,9 +906,18 @@ def known(role: str) -> dict:
             resume = bool(adapters.bounded(fn, wake_timeout(), "find()", role))
     except (Exception, SystemExit):
         resume = None
+    if mod is not None and adapters.has_live(mod):
+        def ask():
+            with muted():   # the adapter's live may log a note of its own: this command writes nothing
+                return mod.live(role)
+        try:
+            got = adapters.bounded(ask, wake_timeout(), "live()")
+            live = got if got in ("idle", "busy", "waiting", "none") else None
+        except (Exception, SystemExit):
+            live = None
     return {"role": role, "inbox": (paths.inbox_dir() / f"{role}.jsonl").is_file(), "in_registry": entry is not None,
             "relaunch": relaunch, "adapter": adapter, "has_resume_session": resume,
-            "wakes_closed": entry is not None and relaunch == "on" and resume is True, "hint": hint}
+            "live": live, "wakes_closed": entry is not None and relaunch == "on" and resume is True, "hint": hint}
 
 
 def _role_bug(box: inbox.Inbox, n: int, e: Exception) -> None:
