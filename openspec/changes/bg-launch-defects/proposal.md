@@ -19,7 +19,8 @@ What goes wrong today:
 
 ## What changes
 
-- One function builds the environment of every adapter launch, closed and detached alike: the same allowlist, and the rule that a provider is selected by the role's settings, never by process variables.
+- One function builds the environment of every adapter launch, closed and detached alike, by the rule the owner chooses (`AIMOST_LAUNCH_ENV`): `all`, the default — everything but the provider variables the adapter names and what the owner drops (`AIMOST_LAUNCH_ENV_DROP`); or `listed` — only the bridge's variables, the owner's session environment and what the owner keeps (`AIMOST_LAUNCH_ENV_KEEP`); `docs/adapters.md` gives both lists and examples.
+  A provider is selected by the role's settings, never by process variables.
   A `cmd` entry keeps the dispatcher's environment as documented.
   An adapter may name its harness's provider variables (`PROVIDER_ENV`); the dispatcher says once at start which of them its own environment carries — names, never values — and that adapter launches do not pass them on.
 - A role that cannot start is reported at once from its own bot: a minute after a resume whose session is gone, a reply in the thread of each waiting post and a direct message to the owner with the start hint — not after five failures.

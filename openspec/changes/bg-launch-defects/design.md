@@ -16,18 +16,18 @@ flowchart LR
     H1 --> T1[every other background<br/>session, tabs included]
 ```
 
-After this change: a short list of variables on every adapter launch, no cap where it bounds nothing, the cap kept where the unit is the session.
+After this change: one environment on every adapter launch, built by the rule the owner chooses — by default everything but the provider variables — no cap where it bounds nothing, the cap kept where the unit is the session.
 
 ```mermaid
 ---
 title: Closed launch of the claude adapter, after this change
 ---
 flowchart LR
-    D2[aimost dispatch<br/>service] -->|"short list:<br/>PATH, HOME, AIMOST_*, XDG_*"| S2["scope, no cap<br/>(HANDS_OFF adapter)"]
+    D2[aimost dispatch<br/>service] -->|"all (default): everything<br/>but provider variables<br/>listed: only a named list"| S2["scope, no cap<br/>(HANDS_OFF adapter)"]
     S2 --> C2["claude --bg --resume id"]
     C2 --> H2[Claude daemon]
     H2 --> R2["role session<br/>provider from --settings only"]
-    D2 -->|same short list| U2["unit, MemoryMax=4G<br/>(adapter without liveness:<br/>the unit is the session)"]
+    D2 -->|the same rule| U2["unit, MemoryMax=4G<br/>(adapter without liveness:<br/>the unit is the session)"]
 ```
 
 A role that cannot start, after this change: the person who waits is told in the same thread a minute later, from the role's own bot, and so is the owner.
@@ -105,8 +105,15 @@ A closed role is not affected: the requirement "A role's session is the one whos
 A `cmd` entry keeps the whole environment: it is the owner's command, and a provider of its own is a reason to write one.
 The model messenger and the courier stay as the canon has them.
 
-An allowlist rather than a list of provider variables to strip: the variables a harness invents change faster than the bridge follows, and the detached path already chose the allowlist.
-It costs nothing for a daemon-hosted session, whose environment the daemon builds anyway; a third-party adapter gets the same `AIMOST_*` and `XDG_*` and may carry its own variables in its command.
+Two rules, chosen by the owner (`AIMOST_LAUNCH_ENV`), because no single list fits every machine.
+`all`, the default, passes the dispatcher's environment except the provider variables the adapters name and what the owner drops (`AIMOST_LAUNCH_ENV_DROP`).
+`listed` passes only the bridge's variables, the owner's session environment and what the owner keeps (`AIMOST_LAUNCH_ENV_KEEP`).
+
+Why `all` is the default: a harness daemon passes its own environment on to every session it hosts later, the owner's tabs included, so a variable the launch drops is gone from those sessions too.
+What a session needs differs between machines and cannot be listed in advance — an ssh agent, a network proxy, a company's certificates (`NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`), `TMPDIR` on macOS, `XAUTHORITY` under X11, a signing agent, a version manager's variables.
+A variable missing from an allowlist breaks a tool on someone's machine in a way that is hard to trace; a provider variable missing from the adapter's list can reach the dispatcher's environment only by a mistake of setup, and the start-up line names it.
+`listed` stays for an owner who wants nothing unlisted to pass, with the session list as its base, and in both rules a provider variable is never passed, even when the keep list names it.
+The two lists and examples live in `docs/adapters.md`, so an owner whose tool broke finds the knob there.
 
 The names of provider variables are the adapter's (`PROVIDER_ENV`, a tuple of names and prefixes, optional), because the dispatcher MUST NOT know any harness's variables; `claude` names the courier's list, one constant shared.
 The start-up note is a log line only: a provider variable in the dispatcher's own environment harms nothing once no adapter launch passes it on.
