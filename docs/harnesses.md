@@ -2,6 +2,7 @@
 
 The [bridge](glossary.md#bridge) talks to a coding-agent harness only through its [adapter](glossary.md#adapter) (`docs/adapters.md` is the author's guide to the interface).
 This page says why that interface asks so little.
+The guards that keep a peer's chat post from making a session act are not part of that interface yet; what they do and where Claude Code and Codex differ is in [authority.md](authority.md).
 It rests on a check of four harnesses made on 5 December 2026, and every cell below carries the kind of evidence behind it.
 
 - **run**: tried on this machine.

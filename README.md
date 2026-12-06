@@ -13,6 +13,7 @@ Behaviour is specified in [openspec/specs](openspec/specs); why it is built this
 Wiring a chat server end to end (edge, admin relay, bot lifecycle) is nine ordered steps with copy-paste commands — [docs/admin-relay.md](docs/admin-relay.md).
 Waking a closed session of any harness — the adapter interface, the wake registry and a worked tmux example — [docs/adapters.md](docs/adapters.md).
 What the contract asks of a harness, and why — [docs/harnesses.md](docs/harnesses.md).
+How the bridge decides who may make a session act — the weight of words, the read-only peer turn, buttons before dangerous commands — [docs/authority.md](docs/authority.md).
 
 ## How it fits together
 
