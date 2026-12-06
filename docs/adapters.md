@@ -3,6 +3,7 @@
 An [adapter](glossary.md#adapter) is the bridge-side knowledge of one coding-agent harness.
 The dispatcher decides when a role must be woken; the adapter says how.
 Behaviour is specified in `openspec/specs/delivery`; this page is the author's guide.
+Why the interface asks so little of a harness, and what four harnesses offer, is in [harnesses.md](harnesses.md).
 
 ## The interface
 
@@ -276,6 +277,32 @@ The first `wake add` against an old-format file migrates it the same way.
 - `off`: it is never launched.
   A live session is still nudged; for a closed one nothing runs, no DM goes out, and the log names the leave-alone once an hour.
 - `warn` (the default): nothing is launched; the owner gets one DM with the start hint per batch of new events, never repeated by a timer.
+
+## How a wake travels
+
+The path of an event from the inbox to the verdict "read", by the names in `src/aimost/dispatch.py`.
+
+1. **The loop.** `serve` calls `pass_once` every `AIMOST_DISPATCH_EVERY_S` (5 s).
+   A pass lists the inboxes and, for each role, first judges any wake still waiting for its verdict (`verify`), then counts the unread events.
+   A role with none is done for the pass.
+2. **One role.** `_one` is given the role's unread count and its registry entry.
+   It reads the role's `woke` stamp (the event count and the time of the last wake) and does nothing while `AIMOST_WAKE_MIN_S` (120 s) has not passed or while no event is newer than the stamp.
+   A role whose inbox mode is `cli` is woken only for a peer's message.
+3. **Liveness.** `_one` loads the role's adapter (the entry's `adapter`, else `AIMOST_DEFAULT_ADAPTER`) and asks its `live` through `_adapter_live`, bounded in time.
+   An adapter with no `live` makes the role closed; an adapter that raised, hung or gave no answer leaves the role alone for the pass.
+4. **Three branches** by the answer:
+   - `idle`: `_nudge_idle` asks the adapter's `nudge`.
+     A `target` or `fault` verdict is a failure counted by `wake_failed`; `ok` stamps `woke` and arms the check.
+   - `none` (closed): the entry's `relaunch` decides.
+     With `on`, `adapters.attempt` calls the adapter's `wake`, which gives the command and its directory.
+     The launch is run by `wake_run` for a harness that reports its end, or by `wake_detached` for one that does not.
+     Both put it in a transient systemd unit with a memory cap (`AIMOST_WAKE_MEM`, 4G) when the user's systemd is available.
+     With `warn` or `off` nothing is launched, and `orphan` tells the owner once, or the log says so, as described under `relaunch`.
+   - `busy` or `waiting`: nothing is sent; the session's own hooks deliver on its next turn.
+5. **The verdict.** `armed` records the time, the inbox cursor and the way the wake went.
+   On a later pass `verify` compares the cursor: if it moved, the log says `wake <role> — read within N s` and the streak of that role ends; if not within `AIMOST_WAKE_VERIFY_S` (300 s), it says `NOT read`.
+   No adapter's `ok` is that verdict, only the cursor is.
+   `wake_failed` counts the failures of one kind in a row; the fifth (`AIMOST_WAKE_ALERT_N`) sends one alert to the owner, and `wake_ok` clears the count.
 
 ## Fire-and-forget and liveness
 

@@ -12,6 +12,7 @@ A bridge between Claude Code sessions and a Mattermost server, built for teams w
 Behaviour is specified in [openspec/specs](openspec/specs); why it is built this way — [docs/decisions.md](docs/decisions.md).
 Wiring a chat server end to end (edge, admin relay, bot lifecycle) is nine ordered steps with copy-paste commands — [docs/admin-relay.md](docs/admin-relay.md).
 Waking a closed session of any harness — the adapter interface, the wake registry and a worked tmux example — [docs/adapters.md](docs/adapters.md).
+What the contract asks of a harness, and why — [docs/harnesses.md](docs/harnesses.md).
 
 ## How it fits together
 
@@ -65,7 +66,12 @@ Hooks stay silent on machines where the bridge is not set up, so a team may enab
 A message that did not arrive or did not wake its session: `aimost trace <post-id>` or `aimost trace <role> --since 2h` prints what the bridge decided and why, ending with one sentence (`docs/trace.md`).
 
 **Codex** reads the same inboxes: run it with `AIMOST_ROLE=<role>` and register `bin/aimost-hook inbox` for `UserPromptSubmit` and `Stop`, and `bin/aimost-hook confirm-guard` / `peer-guard` / `quote-guard` for `PreToolUse`, in Codex's hooks configuration.
-A wake command for an idle Codex session goes into `~/.config/aimost/wake.list` as `<role> cmd <command>`.
+To wake a closed Codex session, register the bundled `codex` adapter: `aimost wake add <role> --adapter codex --args -C --args <dir>`, where `<dir>` is the directory the session runs in.
+The adapter resumes the session that role's hook has named to the bridge, so run the session once with `AIMOST_ROLE=<role>` first; it never resumes a stranger's session (`docs/adapters.md`, the registry and the bundled adapters).
+
+**Where sessions run is the owner's choice.** The bridge treats every way of running sessions alike: terminal tabs (zellij or tmux), background sessions, a server, or chat only with no terminal at all.
+The owner picks the way per installation or per role: `relaunch` in a role's wake entry, `AIMOST_DEFAULT_ADAPTER` for the harness and `AIMOST_DEFAULT_RELAUNCH` for whether a closed session is brought back.
+What the bridge can do for a role depends on what its harness's adapter offers (what each harness offers: [docs/harnesses.md](docs/harnesses.md)).
 
 **`/health`** (optional): the edge can answer "are our services up?"
 per environment.
