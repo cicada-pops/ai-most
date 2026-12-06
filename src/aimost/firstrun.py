@@ -139,6 +139,25 @@ def check(out=print) -> int:
         out(f'  ✗ wakes reach a session as inter-session messages and Claude Code may hold them for review — '
             f'set "crossSessionInbound": "accept" in {settings_path} (setup never writes your Claude Code settings)')
         bad = 1
+    bad |= _ambiguous_roles(out)
+    return bad
+
+
+def _ambiguous_roles(out) -> int:
+    """A role that two live sessions carry is woken by none (the dispatcher cannot tell which a message would reach): a
+    failure naming the sessions. Read from the default adapter's ``sessions()``; one that has none, or does not answer,
+    says nothing."""
+    from . import dispatch
+    rows = dispatch._session_list() or []
+    bad = 0
+    for role in machine_roles():
+        mine = [r for r in rows if r.get("name") == role]
+        if len(mine) > 1:
+            names = ", ".join(f"{r.get('session_id') or 'no id'} ({'background' if r.get('background') else 'terminal'}"
+                              f"{', ' + str(r['cwd']) if r.get('cwd') else ''})" for r in mine)
+            out(f"  ✗ role {role} has {len(mine)} live sessions: {names} — nothing is woken for it until one is "
+                f"stopped; keep the one active last")
+            bad = 1
     return bad
 
 

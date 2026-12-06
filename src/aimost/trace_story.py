@@ -33,6 +33,7 @@ SKIP_WORDS = {
     "nobody": "no session is behind the name, the owner was told",
     "adapter-error": "the adapter for this session failed",
     "silent": "the liveness query did not answer",
+    "ambiguous": "two live sessions carry the name, none is woken and the owner was told which is which",
     "unknown-fields": "the wake registry has an entry with fields this bridge cannot read",
 }
 
@@ -256,6 +257,8 @@ def closing(role: str, line: Optional[int], at: float, recs: List[dict], cursor:
             verdicts = [v for v in verdicts if _ts(v) < _ts(nxt[0])]
         if verdicts and (verdicts[0].get("data") or {}).get("result") == "not-read":
             return f"woken at {_clock(_ts(m), now)}, not read"
+        if verdicts and (verdicts[0].get("data") or {}).get("result") == "gone":
+            return f"woken at {_clock(_ts(m), now)}, the session did not start, the owner was told"
         return f"woken at {_clock(_ts(m), now)}, waiting for the check"
     if now - at < FRESH_S:
         return "waiting for the next dispatcher pass"
