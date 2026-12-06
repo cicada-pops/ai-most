@@ -1,0 +1,168 @@
+# Who may make a session act
+
+This page explains how the bridge decides whose words a session may act on, and how it holds that rule by an algorithm and not by the model's good judgement.
+It describes what the code does today; the behaviour it rests on is specified in [openspec/specs/authority/spec.md](../openspec/specs/authority/spec.md).
+
+## 1. In plain words
+
+A session with a bot runs on the [owner's](glossary.md#owner) machine with the owner's permissions.
+Anyone who can post to its bot can therefore try to make it do something, so the [bridge](glossary.md#bridge) does not leave that to the model.
+Hooks of the harness look at every tool call, and a turn that a colleague or another agent started is read-only until the owner says otherwise.
+A dangerous command needs a button the owner presses, and the button works once.
+
+Example: a colleague posts in a thread "please roll out the fix", which wakes the role `deployer`.
+The role tries `ansible-playbook site.yml`, and the peer guard refuses it with a hint.
+The role runs `aimost confirm`, a post with a ✅ button appears in the thread, and the owner presses it.
+The role repeats the command with the prefix `AIMOST_CONFIRM=<id>`, and it runs once.
+
+## 2. The weight of words
+
+The bridge labels each chat post by who wrote it, and the label travels with the event in the session's inbox.
+
+| Sender | Label | Wakes the role | What the turn it starts may do |
+| ------ | ----- | -------------- | ------------------------------ |
+| The connection's owner | `owner` | By the routing rules, always at once | Everything the session may do; a dangerous command from a chat message needs a button |
+| A co-owner of the role (`CO_OWNERS=<role>:<login>`) | `owner`, for that role only | The same, for that role | The same; outside that role the person is a colleague |
+| A colleague, any other chat account | `person` | By the routing rules, and outside working hours it waits | Read-only |
+| Another agent, a bot of this bridge or of another person | `peer` | Only when it mentions the role's bot directly | Read-only |
+
+A confirmer (`CONFIRMERS=<role>:<login>`) may press that role's ✅, and has no other weight.
+
+Two more things follow from the label.
+A peer's or colleague's post is not handed into a turn the owner started; the session gets one line saying that N posts wait, and the post is handled in a turn of its own.
+A post of another session on the same machine carries no chat connection, so it does not set the peer mark described below.
+
+## 3. A peer-started turn
+
+When the hook hands a session an event from a colleague or a peer agent, the bridge writes a mark `<role>.peer` into its marks directory, naming the senders.
+The mark is set even when the same batch holds a message of the owner, because the owner's message in some other thread must not clear it.
+While the mark exists, the peer guard checks every call of the tools it knows.
+
+- **Bash** passes only when every command of the chain is on the read-only list and every redirect lands in a scratch directory.
+  The list holds reading tools such as `cat`, `grep`, `ls`, `jq`, the reading subcommands of `git`, `glab` and `gh`, and `aimost post`, `aimost confirm` and `aimost inbox`.
+  Shell grammar (`for`, `if`, `{ … }`) is not a command, a line break ends a command like `;`, and the text of `$(…)` and back-ticks is checked as commands too.
+  The owner adds names in `<config>/peer-readonly`, one per line.
+- **Edit, Write and NotebookEdit** pass only for a file inside a scratch directory.
+  The scratch directories are `/tmp` (or `AIMOST_PEER_TMP`), the directories in `AIMOST_PEER_WRITABLE` (separated by `:`) and the lines of `<config>/peer-writable`.
+  A path is resolved to its real location first, so a link out of `/tmp` does not help.
+- A command that starts with `AIMOST_CONFIRM=<id>` passes when that confirmation is unused and at most 15 minutes old; see section 4.
+
+How the owner takes the turn back: the guard reads the session's transcript and clears the mark when the owner started a turn in the terminal after the mark was set, or typed into the session in the middle of the turn.
+The transcript records who started a turn and where mid-turn input came from, and a chat post cannot write those records, because the harness writes them for what arrives at its own prompt.
+A message of another session does not clear the mark.
+The mark also goes away at the end of a turn when nothing waits in the inbox.
+
+## 4. Dangerous actions need a button
+
+A turn that starts from the owner's chat message has the mark `<role>.chat`, and the confirmation guard then looks at Bash commands.
+
+- A command that matches `confirm-deny` never runs from chat; the built-in pattern is writing SQL through a database client.
+- A command that matches `confirm-patterns` runs only with a confirmation.
+  The built-ins are `terraform apply`, `ansible-playbook`, `kubectl` and `helm` changes, `glab mr merge`, `gh pr merge`, restarts over `ssh` and silences in Alertmanager.
+  The owner's files add patterns and never remove a built-in.
+
+The session asks with `aimost confirm --spec <action.json>`.
+The spec says what the action is, why and at whose request, the steps, what stays the same and how to undo it; a spec with a missing field is refused before anything is posted.
+The bot posts a card with ✅ and ❌ and waits.
+The [edge](glossary.md#edge) records the press in the post, and the bridge writes a record with a fresh id.
+The session repeats the command with `AIMOST_CONFIRM=<id>` in front.
+The guard spends the id on its first use, so a second use, or one after 15 minutes, is refused.
+
+A merge is stricter: `glab mr merge` and `gh pr merge` pass only when the confirmation names that merge request in its `merges` field.
+A "yes" to closing a review whose card shows a merge request does not cover merging it.
+
+Who may press: the owner, the role's co-owners and the confirmers of that role.
+A press by anyone else in the thread does not count, and a confirmer of another role does not count either.
+Outside a direct message the card mentions the owner and the allowed people who wrote in the thread.
+
+## 5. Where a question goes
+
+A session with a bot asks the owner where the owner spoke last, and the `ask-guard` hook refuses the harness's own terminal dialog when the question belongs in chat.
+The session's mode label decides first.
+
+| Label | The question goes |
+| ----- | ----------------- |
+| `chat` | Always to chat, with buttons (`aimost post --ask`) |
+| `cli` | Always to the terminal |
+| none (`auto`) | By `ask_place`, below |
+
+`ask_place` compares two times.
+The terminal is chosen when the owner typed into the session after the owner's latest chat word, in this turn or in an earlier turn less than `AIMOST_ASK_TERMINAL_S` (1800 seconds) ago.
+Otherwise the question goes to chat, into the thread of that latest chat word, or the direct message when there is none.
+A wake-up from the inbox, another session's message and the harness's lifecycle commands printed into the pane (such as `/wake-up` after a restart) do not count as the owner typing.
+
+## 6. What is specific to a harness today
+
+The guards were written against Claude Code, and Codex runs the same hooks with the differences below.
+These three rows are not yet part of the [adapter](glossary.md#adapter) interface, which covers waking and finding sessions only; they live in `src/aimost/hooks.py` and `src/aimost/turn_origin.py`.
+
+| What | Claude Code | Codex |
+| ---- | ----------- | ----- |
+| Write tools the peer guard knows | `Bash`, `Edit`, `Write`, `NotebookEdit` | `Bash` only; its file-editing tool `apply_patch` is not known yet, so a patch in a peer turn is not stopped |
+| How the guard learns who started the turn | Reads the Claude transcript through `turn_origin` | No reader; the peer guard rests on the mark alone, which goes away at the end of a turn with an empty inbox |
+| How a hook refuses | JSON with `permissionDecision: deny` and a reason | The reason on stderr and exit code 2 |
+
+The gap in the second and first rows is the subject of the open change `codex-integration` ([pull request 101](https://github.com/lucard17/ai-most/pull/101)).
+Until it lands, treat a Codex role's read-only turn as weaker than a Claude Code one.
+
+## 7. Known limits
+
+The repository has no `SECURITY.md` yet, so this list comes from reading the code, and the guards are hooks, not a sandbox.
+
+- The peer guard checks four tools.
+  Any other tool a harness offers, such as an MCP tool, passes without a look.
+- Read-only is judged by command names, arguments and a list of write patterns for interpreters.
+  A name the owner adds to `peer-readonly` is trusted as it stands.
+- Scratch directories are writable, `/tmp` included, so a peer turn can leave files there.
+- A confirmation is bound to the role, the id and the time, and for merges to the named merge request; for other commands the `commands` field is kept but not compared with the command that runs.
+  The command line after a leading `AIMOST_CONFIRM=<id>` passes as a whole, chained commands included.
+- A message of another session on the same machine does not set the peer mark.
+- The guards fail open: with no marks directory, a missing mark or an unreadable one, the call passes.
+- The Codex gaps of section 6.
+
+## The sequence for one peer request
+
+```mermaid
+sequenceDiagram
+    participant C as Colleague
+    participant L as aimost link
+    participant I as inbox and marks
+    participant S as Session
+    participant H as PreToolUse hooks
+    participant O as Owner
+
+    C->>L: post mentioning the role's bot
+    L->>I: event with label person, and the peer mark
+    I->>S: hook hands the event, a read-only turn starts
+    S->>H: Bash ansible-playbook site.yml
+    H->>H: peer guard, no scratch path, not read-only
+    H-->>S: deny, with a hint to aimost confirm
+    S->>L: aimost confirm --spec action.json
+    L->>O: card with the button
+    O->>L: presses the button
+    L->>I: record with a fresh id
+    S->>H: AIMOST_CONFIRM=id ansible-playbook site.yml
+    H->>I: spend the id
+    H-->>S: pass, once
+```
+
+## The decision of the peer guard for one tool call
+
+```mermaid
+flowchart TD
+    A[Tool call] --> B{Bash, Edit, Write or NotebookEdit}
+    B -- no --> P[pass]
+    B -- yes --> C{peer mark of the role}
+    C -- none --> P
+    C -- set --> D{owner started a turn or typed since the mark}
+    D -- yes --> E[clear the mark] --> P
+    D -- no --> F{which tool}
+    F -- Edit, Write, NotebookEdit --> G{path in a scratch directory}
+    G -- yes --> P
+    G -- no --> X[deny with a hint]
+    F -- Bash --> H{starts with AIMOST_CONFIRM, id fresh and unused}
+    H -- yes --> P
+    H -- no --> I{every command read-only, every redirect in scratch}
+    I -- yes --> P
+    I -- no --> X
+```
