@@ -117,6 +117,35 @@ class FirstRun(IsolatedTest):
         self.assertTrue(any("aimost bot add review --admit --via w" in line for line in out), out)
 
 
+    def test_admin_bot_is_not_a_role(self):
+        """The admin relay's bot posts requests for people to press; it is no session: not asked into SESSIONS, not
+        into wake.list, and --fix does not add it."""
+        for u in install.CORE_UNITS:
+            (self.units / u).write_text(install.render(
+                (install.DATA / "systemd" / u).read_text(),
+                dict(install.values(), PYTHONPATH=str(self.cached / "src"))))
+        (self.tmp / "config" / "bots" / "w" / "admin").write_text("tok")
+        (self.tmp / "wake.list").write_text("review\n")
+        bad, out = self.lines()
+        self.assertEqual(bad, 0, out)
+        self.assertFalse(any("admin" in line for line in out), out)
+        firstrun.fix(out=lambda s: None)
+        self.assertEqual(sorted(wake_registry.load(self.tmp / "wake.list").entries), ["review"])
+
+    def test_admin_bot_named_by_the_connection(self):
+        """ADMIN_BOT names another bot as the admin relay's; that one is skipped, a bot called admin is a role then."""
+        for u in install.CORE_UNITS:
+            (self.units / u).write_text(install.render(
+                (install.DATA / "systemd" / u).read_text(),
+                dict(install.values(), PYTHONPATH=str(self.cached / "src"))))
+        (self.tmp / "config" / "connections" / "w.env").write_text(
+            "URL=http://127.0.0.1:1\nTEAM=t\nOWNER=o\nSESSIONS=review\nADMIN_BOT=relay\n")
+        (self.tmp / "config" / "bots" / "w" / "relay").write_text("tok")
+        (self.tmp / "wake.list").write_text("review\n")
+        bad, out = self.lines()
+        self.assertEqual(bad, 0, out)
+
+
 class NoPluginMachine(IsolatedTest):
     def test_services_only_machine_is_not_blamed(self):
         os.environ["AIMOST_CLAUDE_HOME"] = str(self.tmp / "absent")
