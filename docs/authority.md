@@ -78,13 +78,13 @@ Outside a direct message the card mentions the owner and the allowed people who 
 ## 5. Where a question goes
 
 A session with a bot asks the owner where the owner spoke last, and the `ask-guard` hook refuses the harness's own terminal dialog when the question belongs in chat.
-The session's mode label decides first.
+The session's mode decides first: `cli` or `chat` set by the owner, else `auto`.
 
-| Label | The question goes |
+| Mode | The question goes |
 | ----- | ----------------- |
 | `chat` | Always to chat, with buttons (`aimost post --ask`) |
 | `cli` | Always to the terminal |
-| none (`auto`) | By `ask_place`, below |
+| `auto` (the default) | By `ask_place`, below |
 
 `ask_place` compares two times.
 The terminal is chosen when the owner typed into the session after the owner's latest chat word, in this turn or in an earlier turn less than `AIMOST_ASK_TERMINAL_S` (1800 seconds) ago.
