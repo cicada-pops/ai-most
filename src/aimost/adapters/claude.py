@@ -28,6 +28,59 @@ UNREAD_HINT = {"key": "crossSessionInbound",
                        "accept them (crossSessionInbound) or match the sender's permission mode"}
 
 
+# ── the facts the authority guards read (a hook reads them from this module without calling a discovered adapter) ────
+def _paths_of(key: str):
+    """A path reader for a writing tool whose input names the file under ``key``; None when it does not."""
+    def read(tool_input: dict, cwd: Optional[str]) -> Optional[List[str]]:
+        v = tool_input.get(key) if isinstance(tool_input, dict) else None
+        return [v] if isinstance(v, str) and v else None
+    return read
+
+
+# Tools that write a file or run a command: ``"shell"`` — the input carries a command the bridge's read-only list
+# judges; a function — the paths the call writes (None: cannot read them).
+WRITE_TOOLS = {"Bash": "shell", "Edit": _paths_of("file_path"), "Write": _paths_of("file_path"),
+               "NotebookEdit": _paths_of("notebook_path")}
+# Tools known never to write a file, run a command or send anything outside the session. Left out on purpose: Task and
+# Agent (a subagent runs tools of its own), Skill and SlashCommand, KillShell, SendMessage, Monitor, the cron and
+# wake-up tools, TaskStop, Workflow, the worktree and plan-mode tools, and every MCP tool.
+READ_TOOLS = ("Read", "Grep", "Glob", "LS", "NotebookRead", "WebSearch", "WebFetch", "TodoWrite", "BashOutput",
+              "ExitPlanMode", "AskUserQuestion", "ToolSearch", "ListAgents")
+
+
+def role_of(hook_input: dict) -> Optional[str]:
+    """``AIMOST_ROLE``, else the last custom title of the session's transcript (read, with its cache, by ``claude_store``)."""
+    if os.environ.get("AIMOST_ROLE"):
+        return os.environ["AIMOST_ROLE"]
+    from .. import claude_store
+    return claude_store.title(str((hook_input or {}).get("session_id") or ""))
+
+
+def turn_origin(hook_input: dict, since: float) -> str:
+    """Who started the current turn, from the transcript: ``owner`` when the owner typed into the terminal at or after
+    ``since`` (a turn they started after the mark, or input typed mid-turn); ``unknown`` otherwise — including for a
+    chat-started turn (``owner_chat`` is never answered: the ``.chat`` mark is the source for Claude Code) and for a
+    turn a session's message started (the marks decide). Never raises."""
+    try:
+        tp = (hook_input or {}).get("transcript_path") or ""
+        if not tp or not since or not os.path.isfile(tp):   # no mark time: nothing to be typed after
+            return "unknown"
+        from .. import turn_origin as reader
+        kind, start = reader.origin(tp)
+        if (kind == "human" and start >= int(since)) or reader.owner_typed_since(tp, since):
+            return "owner"
+    except Exception:
+        pass
+    return "unknown"
+
+
+def refuse(reason: str) -> Tuple[str, str, int]:
+    """The refusal of a tool call: the ``permissionDecision: deny`` JSON on stdout, exit code 0."""
+    import json
+    return (json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                               "permissionDecisionReason": reason}}, ensure_ascii=False), "", 0)
+
+
 def find(name: str) -> Optional[str]:
     """The newest session whose latest title (the transcripts' custom title) is ``name``."""
     from .. import claude_store

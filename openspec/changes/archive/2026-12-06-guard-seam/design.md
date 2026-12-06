@@ -44,7 +44,7 @@ Why the policy stays out: "every path inside the scratch directories" is the sam
 Alternative rejected: the adapter answers allow or deny itself — then the policy is in two adapters and the owner's `PEER_WRITABLE` has two readers.
 
 `READ_TOOLS` is a tuple of tool names the harness documents as never writing a file or running a command (Decided 06.12 by the maintainer; D8 uses it).
-For `claude`: `Read`, `Grep`, `Glob`, `LS`, `NotebookRead`, `WebSearch`, `WebFetch` (they reach the network but run no command and write no file), `TodoWrite`, `BashOutput`, `ExitPlanMode`, `AskUserQuestion`.
+For `claude`: `Read`, `Grep`, `Glob`, `LS`, `NotebookRead`, `WebSearch`, `WebFetch` (they reach the network but run no command and write no file), `TodoWrite`, `BashOutput`, `ExitPlanMode`, `AskUserQuestion`, `ToolSearch`, `ListAgents`.
 Left out on purpose, so they are refused in a peer turn: `Task` and `Agent` (a subagent runs tools of its own, and the hook cannot be sure it sees them under the same peer mark), `Skill` and `SlashCommand` (they expand into instructions), `KillShell` (it stops a process) and every MCP tool (`mcp__*`).
 The bundled `codex` adapter names an empty `READ_TOOLS` until the Codex tool list is read in #101. A tool must not be in both constants; a test holds that.
 

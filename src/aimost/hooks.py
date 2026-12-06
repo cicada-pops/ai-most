@@ -6,12 +6,14 @@
     confirm-guard  PreToolUse Bash — a dangerous command in a chat-started turn needs the owner's button
     session-mode   UserPromptSubmit — ``/session-mode [cli|chat|auto]`` answered in the terminal, the prompt refused
     quote-guard    PreToolUse Bash — no back-tick command substitution in the text of a post or a merge request
-    peer-guard     PreToolUse Bash|Edit|Write|NotebookEdit — a turn started by a peer's post is read-only
+    peer-guard     PreToolUse, every tool — a turn started by a peer's post is read-only
 
 Every hook exits at once, printing nothing and creating nothing, where the bridge is not installed (no inbox or marks
 directory), and for subagents (``agent_id`` in the input: they share the session id and would eat its events).
-A refusal is the PreToolUse ``permissionDecision: deny`` JSON for Claude Code; for Codex (``turn_id`` in the input) —
-exit code 2 with the reason on stderr.
+The harness is named on the hook command (``--harness <name>``; without it ``turn_id`` in the input means Codex), and the
+guards read what is that harness's — which tools write, how a role is found, who started a turn, how a refusal looks —
+from its bundled adapter, never from a discovered one. A refusal is the form its adapter's ``refuse`` makes: for Claude
+Code the PreToolUse ``permissionDecision: deny`` JSON, for Codex exit code 2 with the reason on stderr.
 """
 
 from __future__ import annotations
@@ -26,7 +28,7 @@ import time
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
-from . import activity, claude_store, confirm, connections, inbox, paths, stale_asks, trace, turn_origin
+from . import activity, confirm, connections, inbox, paths, stale_asks, trace, turn_origin
 
 
 
@@ -45,30 +47,82 @@ def _json(obj: dict) -> Result:
     return Result(json.dumps(obj, ensure_ascii=False))
 
 
+# ── the harness facts the guards rest on: read from the bundled adapter of the harness whose hook asks ───────────────────
+HARNESS_KEY = "_aimost_harness"   # set by ``run`` from the hook command's ``--harness``; never taken from the input
+FACT_TIMEOUT_S = 1.0              # a fact function that does not answer within this is missing for that call
+ORIGINS = ("owner", "owner_chat", "peer", "unknown")
+
+
+def harness_of(inp: dict) -> str:
+    """The harness whose hook asks: the name on the hook command (``--harness``), else the old inference — ``turn_id`` in
+    the input means Codex, its absence Claude Code."""
+    h = inp.get(HARNESS_KEY)
+    if isinstance(h, str) and h:
+        return h
+    return "codex" if "turn_id" in inp else "claude"
+
+
 def is_codex(inp: dict) -> bool:
-    return "turn_id" in inp
+    return harness_of(inp) == "codex"
+
+
+def facts(inp: dict):
+    """The bundled adapter module of the harness whose hook asks, imported by name from the package — never a discovered
+    adapter, a shadowing file included (a hook runs on every tool call, and a guard must not be switched off by a file).
+    None for a name that is not a bundled harness: no facts, no guard."""
+    import importlib
+    from . import adapters
+    h = harness_of(inp)
+    if h not in adapters.BUNDLED:
+        return None
+    try:
+        return importlib.import_module(f"{adapters.__name__}.{h}")
+    except Exception:
+        return None
+
+
+def hook_input(inp: dict) -> dict:
+    """The input as the harness sent it: what an adapter's function is handed."""
+    return {k: v for k, v in inp.items() if k != HARNESS_KEY}
+
+
+def fact(inp: dict, name: str, *args) -> Tuple[bool, object]:
+    """(True, the answer) of the adapter's function ``name``; (False, None) when it is missing, raises or does not answer
+    within ``FACT_TIMEOUT_S`` — then the guard decides on what remains (the marks, the Claude Code form of a refusal)."""
+    from . import adapters
+    fn = getattr(facts(inp), name, None)
+    if not callable(fn):
+        return False, None
+    try:
+        return True, adapters.bounded(fn, FACT_TIMEOUT_S, f"{name}()", *args)
+    except (Exception, SystemExit):
+        return False, None
+
+
+def tool_names(inp: dict, const: str) -> set:
+    try:
+        return {str(x) for x in getattr(facts(inp), const, ()) or ()}
+    except TypeError:
+        return set()
 
 
 def deny(inp: dict, reason: str) -> Result:
-    if is_codex(inp):
-        return Result(stderr=reason + "\n", code=2)
-    return _json({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
-                                         "permissionDecisionReason": reason}})
+    ok, got = fact(inp, "refuse", reason)
+    if not (ok and isinstance(got, tuple) and len(got) == 3 and isinstance(got[0], str) and isinstance(got[1], str)
+            and isinstance(got[2], int) and not isinstance(got[2], bool)):
+        from .adapters import claude
+        got = claude.refuse(reason)   # a harness whose adapter has no ``refuse`` gets the Claude Code form
+    return Result(*got)
 
 
-def role_of(sid: str) -> Optional[str]:
-    """Role name of the session, None — the session is not a role. A session title is free text (spaces, any script);
-    only a title that can name an inbox (``inbox.NAME_RE``) makes the session a role. Any other title is not an error:
-    the session simply has no chat, and every hook passes it by."""
-    return inbox.role_name(_title_of(sid))
-
-
-def _title_of(sid: str) -> Optional[str]:
-    """``AIMOST_ROLE``, else the last custom title of the session's transcript — read, with its cache, by
-    ``claude_store`` (the hooks never ask the discovered adapter)."""
-    if os.environ.get("AIMOST_ROLE"):
-        return os.environ["AIMOST_ROLE"]
-    return claude_store.title(sid)
+def role_of(sid: str, inp: Optional[dict] = None) -> Optional[str]:
+    """Role name of the session, None — the session is not a role. How the name is found is a fact of the harness
+    (its adapter's ``role_of``); a harness whose adapter names none finds no role, and no guard applies to it. A name
+    is free text (spaces, any script); only one that can name an inbox (``inbox.NAME_RE``) makes the session a role.
+    Any other is not an error: the session simply has no chat, and every hook passes it by."""
+    probe = dict(inp or {}, session_id=sid)
+    ok, name = fact(probe, "role_of", hook_input(probe))
+    return inbox.role_name(name if ok and isinstance(name, str) else None)
 
 
 def _mark(role: str, suffix: str) -> Path:
@@ -141,7 +195,7 @@ def inbox_hook(inp: dict) -> Result:
     codex = is_codex(inp)
     if inp.get("agent_id") or (codex and ev == "PostToolUse") or not sid:
         return PASS  # Codex: PostToolUse context has another format — events wait for Stop / the next turn
-    name = role_of(sid)
+    name = role_of(sid, inp)
     if not name:
         return PASS
     if codex:   # the first event of a codex session that names its role joins the codex adapter's map
@@ -233,7 +287,7 @@ def ask_guard(inp: dict) -> Result:
     word, else chat in that word's thread."""
     if not paths.inbox_dir().is_dir() or inp.get("agent_id"):
         return PASS
-    name = role_of(inp.get("session_id") or "")
+    name = role_of(inp.get("session_id") or "", inp)
     if not name:
         return PASS
     mode, source = inbox.mode_of(name, background=background_of(inp))
@@ -319,9 +373,13 @@ def confirm_guard(inp: dict) -> Result:
     sid, cmd = inp.get("session_id") or "", str((inp.get("tool_input") or {}).get("command") or "")
     if not sid or not cmd or not paths.marks_dir().is_dir():
         return PASS  # no "turn from chat" mark ever — no chat here
-    name = role_of(sid)
-    if not name or not _mark(name, ".chat").exists():
+    name = role_of(sid, inp)
+    if not name:
         return PASS
+    if not _mark(name, ".chat").exists():
+        ok, answer = fact(inp, "turn_origin", hook_input(inp), 0)   # a harness may know the turn is the owner's chat message
+        if not (ok and answer == "owner_chat"):
+            return PASS
     pre = "🛡 aimost confirm-guard: the turn was started by the owner's chat message"
     hit = confirm.match(cmd, confirm.patterns("deny"))
     if hit:
@@ -787,43 +845,85 @@ def read_only_reason(cmd: str, cwd: Optional[str]) -> Optional[str]:
     return None
 
 
+def peer_tools() -> Tuple[set, bool]:
+    """(the tool names the owner added in ``<config>/peer-tools`` — one per line, blank lines and ``#`` comments ignored —,
+    whether the file could be read). A missing file is an empty one; a file that cannot be read adds nothing, so the
+    adapter's lists stay in force, and ``aimost setup --check`` says so. The names are trusted as they stand."""
+    try:
+        lines = (paths.config_dir() / "peer-tools").read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return set(), True
+    except (OSError, ValueError):
+        return set(), False
+    return {x.strip() for x in lines if x.strip() and not x.startswith("#")}, True
+
+
 def peer_guard(inp: dict) -> Result:
     tool = inp.get("tool_name")
-    if tool not in ("Bash", "Edit", "Write", "NotebookEdit"):
-        return PASS
+    mod = facts(inp)
+    write = getattr(mod, "WRITE_TOOLS", None)
+    if not isinstance(write, dict) or not isinstance(tool, str) or not tool:
+        return PASS   # no WRITE_TOOLS (or no tool): this harness has no peer guard, which ``setup --check`` says
+    if tool not in write and tool in tool_names(inp, "READ_TOOLS"):
+        return PASS   # known not to write: before any role lookup or mark read
     sid = inp.get("session_id") or ""
     if not sid or not paths.marks_dir().is_dir():
         return PASS
-    name = role_of(sid)
-    mark = _mark(name, ".peer") if name else None
-    if not mark or not mark.exists():
+    name = role_of(sid, inp)
+    if not name:
         return PASS
-    try:
-        who = mark.read_text()[:200].strip()
-        since = mark.stat().st_mtime
-    except OSError:
-        return PASS
+    mark = _mark(name, ".peer")
+    marked, who, since = mark.exists(), "", 0.0
+    if marked:
+        try:
+            who = mark.read_text()[:200].strip()
+            since = mark.stat().st_mtime
+        except OSError:
+            return PASS
     # The owner's words in the session itself make the rest of the turn theirs: a turn the owner started in the terminal
     # after the mark (the mark is from a previous turn), or input the owner typed mid-turn. A chat post cannot fake either.
-    tp = inp.get("transcript_path") or ""
-    if tp and os.path.isfile(tp):
-        kind, start = turn_origin.origin(tp)
-        if (kind == "human" and start >= int(since)) or turn_origin.owner_typed_since(tp, since):
-            mark.unlink(missing_ok=True)
+    # What the harness's record shows is the adapter's to say; ``unknown`` leaves the decision to the marks.
+    ok, answer = fact(inp, "turn_origin", hook_input(inp), since)
+    origin = answer if ok and answer in ORIGINS else "unknown"
+    if origin == "owner":
+        mark.unlink(missing_ok=True)
+        return PASS
+    if not marked:
+        if origin != "peer":
             return PASS
+        who = "the harness's own record"   # a peer's turn holds the guard even where no mark was written or it is gone
     how = ("Need an action — ask the owner: `aimost confirm --via <via> --thread <thread> --spec <action.json>` (fields "
            "— `aimost confirm --help`), after their button repeat the command with the prefix `AIMOST_CONFIRM=<id> `. Or "
            "tell the colleague in the thread that the owner does this.")
     pre = f"🛡 aimost peer-guard: the turn was started by a peer's chat post ({who or 'not the owner'}) — read-only"
     cwd = inp.get("cwd") or None
-    if tool != "Bash":
-        ti = inp.get("tool_input") or {}
-        f = str(ti.get("file_path") or ti.get("notebook_path") or "")
-        if f and in_scratch(f, cwd):
+    ti = inp.get("tool_input") or {}
+    if tool not in write:
+        extra, readable = peer_tools()
+        if tool in extra:
             return PASS
-        return deny(inp, f"{pre}: files are edited only in scratch directories ({', '.join(writable_roots())}), not "
-                         f"{f}. {how}")
-    cmd = str((inp.get("tool_input") or {}).get("command") or "")
+        file = paths.config_dir() / "peer-tools"
+        return deny(inp, f"{pre}: the tool «{tool}» is in neither WRITE_TOOLS nor READ_TOOLS of the {harness_of(inp)} "
+                         f"adapter, so it is not known to leave things as they are. If it never writes a file, runs a "
+                         f"command or sends anything out, add a line `{tool}` to {file}"
+                         + ("" if readable else " (that file cannot be read now)")
+                         + "; if it writes, it belongs in WRITE_TOOLS of the adapter, with a reader of its paths. " + how)
+    reader = write[tool]
+    if reader != "shell":
+        from . import adapters
+        try:
+            got = adapters.bounded(reader, FACT_TIMEOUT_S, f"the path reader of {tool}", ti, cwd)
+        except (Exception, SystemExit):
+            got = None
+        if not isinstance(got, (list, tuple)) or not got or not all(isinstance(x, str) and x for x in got):
+            return deny(inp, f"{pre}: the paths this {tool} call writes cannot be read, and with no path known no write "
+                             f"is allowed. {how}")
+        bad = [x for x in got if not in_scratch(x, cwd)]
+        if bad:
+            return deny(inp, f"{pre}: files are edited only in scratch directories ({', '.join(writable_roots())}), not "
+                             f"{bad[0]}. {how}")
+        return PASS
+    cmd = str(ti.get("command") or "")
     m = confirm.LEADING_RE.match(cmd)
     if m:
         refused = merge_refused(name, m.group(1), cmd, inp)
@@ -859,7 +959,7 @@ def session_mode(inp: dict) -> Result:
     value = m.group(1)
     if value is not None and value not in inbox.MODES:
         return say("the mode is cli, chat or auto: `/session-mode cli|chat|auto`. Nothing was changed.")
-    name = role_of(inp.get("session_id") or "")
+    name = role_of(inp.get("session_id") or "", inp)
     if not name:
         return say("this session has no name \u2014 /rename <role> first. Nothing was changed.")
     from . import dispatch
@@ -891,11 +991,16 @@ HOOKS: Dict[str, Callable[[dict], Result]] = {
     "quote-guard": quote_guard, "units": units_hook, "session-mode": session_mode}
 
 
-def run(name: str, raw: str) -> Result:
+def run(name: str, raw: str, harness: Optional[str] = None) -> Result:
+    """``harness`` is the hook command's ``--harness``: which bundled adapter's facts the guards read. Without it the
+    harness is inferred from the input (``turn_id`` means Codex); the input itself can never name it."""
     try:
         inp = json.loads(raw or "{}")
     except ValueError:
         return PASS
     if not isinstance(inp, dict):
         return PASS
+    inp.pop(HARNESS_KEY, None)
+    if harness:
+        inp[HARNESS_KEY] = harness
     return HOOKS[name](inp)

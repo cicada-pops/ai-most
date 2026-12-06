@@ -24,6 +24,27 @@ MODEL_FLAG = "-m"
 # ``compact`` is the harness's; ``wake-up`` and ``self-compact`` are the plugin's, typed into any pane.
 LIFECYCLE = ("compact", "wake-up", "self-compact")
 
+# The facts the authority guards read (a hook reads them from this module without calling a discovered adapter).
+# Codex's file tool, ``apply_patch``, is not listed until its patch parser is: in a peer turn it is refused as unlisted.
+WRITE_TOOLS = {"Bash": "shell"}
+READ_TOOLS = ()
+
+
+def role_of(hook_input: dict) -> Optional[str]:
+    """``AIMOST_ROLE``: the variable its hook already uses to name the role to the bridge."""
+    return os.environ.get("AIMOST_ROLE") or None
+
+
+def turn_origin(hook_input: dict, since: float) -> str:
+    """Codex has no turn source the bridge reads yet: ``unknown``, so the marks decide."""
+    return "unknown"
+
+
+def refuse(reason: str) -> Tuple[str, str, int]:
+    """Exit code 2 with the reason on stderr."""
+    return "", reason + "\n", 2
+
+
 _dropped_logged = False
 
 
