@@ -2,10 +2,10 @@
 
 ## 1. One environment for adapter launches, red first
 
-- [ ] Tests first, red on the shipped code: a closed adapter launch's environment holds no `ANTHROPIC_*`, `CLAUDE_CODE_USE_*`, OAuth token or unit variable outside the allowlist, and holds `AIMOST_ROLE`; the detached launch's environment is the same mapping; a `cmd` entry still gets the whole environment plus `AIMOST_WAKE_*`.
+- [ ] Tests first, red on the shipped code: by default a closed adapter launch's environment holds no `ANTHROPIC_*`, `CLAUDE_CODE_USE_*` or OAuth token and holds `AIMOST_ROLE`, `SSH_AUTH_SOCK` and the other unit variables; `AIMOST_LAUNCH_ENV_DROP` removes names and prefixes; `AIMOST_LAUNCH_ENV=listed` passes only the bridge's variables, the session list and `AIMOST_LAUNCH_ENV_KEEP`, never a provider variable; the detached launch's environment is the same mapping; a `cmd` entry still gets the whole environment plus `AIMOST_WAKE_*`.
 - [ ] One builder (`_detached_env` renamed for both paths) used by `wake_run` for an adapter launch; `wake_run` keeps its `env` parameter for the `cmd` and messenger callers.
 - [ ] `PROVIDER_ENV` read from the adapter (optional); `claude` names the courier's strip list, one constant shared; one `dispatch.log` line at dispatcher start naming the provider variable names its environment carries for the adapters in use (names, never values), silent when there are none.
-- [ ] `docs/adapters.md`: the environment of a launch, in one paragraph, and the rule that a provider is the role's settings.
+- [ ] `docs/adapters.md`: a section on the environment of a launch — the two rules, the default session list, the provider rule, and examples of variables to keep or drop (macOS `TMPDIR`, X11 `XAUTHORITY`, company certificates, a proxy).
 
 Verify: `AIMOST_IT=0 python3 -m unittest tests.test_dispatch.LaunchEnv tests.test_wakecourier -v` — the check must catch:
 
