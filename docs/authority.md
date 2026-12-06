@@ -123,6 +123,9 @@ The repository has no `SECURITY.md` yet, so this list comes from reading the cod
 ## The sequence for one peer request
 
 ```mermaid
+---
+title: A colleague asks a session for a dangerous command
+---
 sequenceDiagram
     participant C as Colleague
     participant M as Mattermost and the edge
@@ -158,6 +161,9 @@ sequenceDiagram
 ## The decision of the peer guard for one tool call
 
 ```mermaid
+---
+title: The peer guard decides on one tool call
+---
 flowchart TD
     A[Tool call] --> B{Bash, Edit, Write or NotebookEdit}
     B -- no --> P[pass]
