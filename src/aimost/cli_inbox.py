@@ -146,10 +146,11 @@ def _known(roles: List[str], as_json: bool) -> int:
         print(json.dumps([{k: v for k, v in r.items() if k != "hint"} for r in rows], ensure_ascii=False, indent=1))
     else:
         for r in rows:
+            who = r["role"] + (f" (live: {r['live']})" if r["live"] else "")
             if r["wakes_closed"]:
-                print(f"{r['role']}: a closed session would be resumed ({r['adapter']}, relaunch on)")
+                print(f"{who}: a closed session would be resumed ({r['adapter']}, relaunch on)")
                 continue
-            print(f"{r['role']}: would NOT be woken closed")
+            print(f"{who}: would NOT be woken closed")
             for line in _why(r):
                 print(f"  - {line}")
     return 0 if all(r["wakes_closed"] for r in rows) else 1

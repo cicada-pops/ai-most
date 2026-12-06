@@ -521,8 +521,10 @@ class Trace(IsolatedTest):
 class InboxKnown(IsolatedTest):
     """Spec delivery, "A tool can ask whether the bridge knows a role and would wake it"."""
 
-    def adapter(self, body: str = 'return {"ops": "sid-1", "dev": "sid-2"}.get(name)') -> dict:
-        """A shadow `claude` adapter: `find` runs ``body``; `wake`/`live`/`nudge` leave a marker file if ever called."""
+    def adapter(self, body: str = 'return {"ops": "sid-1", "dev": "sid-2"}.get(name)',
+                live: str = 'return "none"') -> dict:
+        """A shadow `claude` adapter: `find` runs ``body``, `live` runs ``live`` after logging a note of its own (as the
+        claude adapter does); `wake`/`nudge` leave a marker file if ever called."""
         marker = self.tmp / "touched"
         return self.shadow_claude(f'''
             import pathlib
@@ -533,7 +535,9 @@ class InboxKnown(IsolatedTest):
             def wake(name, **kw):
                 pathlib.Path({str(marker)!r}).write_text("wake")
             def live(name):
-                pathlib.Path({str(marker)!r}).write_text("live")
+                from aimost import dispatch
+                dispatch.log("live: a note of the adapter's own")
+                {live}
             def nudge(name, *a, **kw):
                 pathlib.Path({str(marker)!r}).write_text("nudge")
         ''')
@@ -554,7 +558,7 @@ class InboxKnown(IsolatedTest):
         r, rows = self.known("ops", env=env)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(rows, [{"role": "ops", "inbox": True, "in_registry": True, "relaunch": "on", "adapter": "claude",
-                                 "has_resume_session": True, "wakes_closed": True}])
+                                 "has_resume_session": True, "live": "none", "wakes_closed": True}])
 
     def test_warn_role_is_not_woken_and_owner_command_named(self):
         env = self.adapter()
@@ -617,6 +621,39 @@ class InboxKnown(IsolatedTest):
         r, rows = self.known("ops", env=env)
         self.assertEqual((r.returncode, rows[0]["has_resume_session"], rows[0]["wakes_closed"]), (1, None, False))
 
+    def test_live_is_the_adapters_answer(self):
+        self.registry('name = "ops"\nrelaunch = "warn"')
+        for state in ("idle", "busy", "waiting", "none"):
+            env = dict(self.adapter(live=f"return {state!r}"), PYTHONDONTWRITEBYTECODE="1")
+            r, rows = self.known("ops", env=env)
+            self.assertEqual(rows[0]["live"], state)
+            self.assertEqual((r.returncode, rows[0]["wakes_closed"]), (1, False), "live does not change the exit code")
+
+    def test_live_does_not_change_the_exit_code(self):
+        self.registry('name = "ops"\nrelaunch = "on"')
+        for state in ("idle", "none"):
+            r, rows = self.known("ops", env=dict(self.adapter(live=f"return {state!r}"), PYTHONDONTWRITEBYTECODE="1"))
+            self.assertEqual((r.returncode, rows[0]["live"], rows[0]["wakes_closed"]), (0, state, True))
+
+    def test_live_is_none_when_absent_raising_hanging_or_odd(self):
+        self.registry('name = "ops"\nrelaunch = "on"')
+        r, rows = self.known("ops", env=self.shadow_claude('def find(name):\n    return "sid"\n'))
+        self.assertEqual((rows[0]["live"], r.returncode), (None, 0), "no live")
+        for body in ('raise RuntimeError("boom")', "import time; time.sleep(30)", 'return "asleep"', "return None"):
+            env = self.adapter(live=body)
+            env["AIMOST_WAKE_TIMEOUT_S"] = "0.5"
+            r, rows = self.known("ops", env=env)
+            self.assertEqual((rows[0]["live"], r.returncode), (None, 0), body)
+
+    def test_text_form_names_the_live_state(self):
+        self.registry('name = "ops"\nrelaunch = "on"', 'name = "dev"')
+        env = self.adapter(live='return "idle"')
+        text = self.known("ops", "dev", "ghost", env=env, json_out=False)[0].stdout
+        self.assertIn("ops (live: idle): a closed session would be resumed", text)
+        self.assertIn("dev (live: idle): would NOT be woken closed", text)
+        env = self.shadow_claude('def find(name):\n    return "sid"\n')
+        self.assertNotIn("live:", self.known("ops", env=env, json_out=False)[0].stdout)
+
     def test_entry_adapter_and_default_adapter(self):
         env = self.adapter()
         self.registry('name = "ops"\nadapter = "codex"\nrelaunch = "on"', 'name = "dev"\nrelaunch = "on"')
@@ -644,7 +681,7 @@ class InboxKnown(IsolatedTest):
             for as_json in (True, False):
                 self.known(*args, env=env, json_out=as_json)
         self.assertEqual(snap(), before)
-        self.assertFalse((self.tmp / "touched").exists(), "no wake, live or nudge of the adapter was called")
+        self.assertFalse((self.tmp / "touched").exists(), "no wake or nudge of the adapter was called")
 
     def test_unreadable_registry_writes_nothing(self):
         env = self.adapter()
