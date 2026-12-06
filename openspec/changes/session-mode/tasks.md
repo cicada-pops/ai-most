@@ -16,8 +16,8 @@ Verify: `AIMOST_IT=0 python3 -m unittest discover -s tests -t tests -k SessionMo
 
 ## 3. The old labels, docs and the gates
 
-- [ ] `aimost setup --check`: the line of design Q1 as the owner answers it.
-- [ ] README: `/session-mode` next to `/inbox`; the note to the session-layer plugin about `/session-config mode`.
+- [ ] `aimost setup --check`: the list of design D3, removing nothing.
+- [ ] README: `/session-mode` next to the `/inbox` command.
 - [ ] Spec gates green after the delta is applied.
 
 Verify: `AIMOST_IT=0 python3 -m unittest discover -s tests -t tests -k Setup -k test_openspec_shape -k test_prose_lines -k test_glossary -v` — the check must catch: a check that removes a label, and a requirement without its `Test:` line.
