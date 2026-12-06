@@ -252,9 +252,18 @@ class PeerGuard(HookTest):
 
     def test_owner_confirmation_one_action(self):
         self.peer_post()
-        confirm.save(self.ROLE, {"id": "c0ffee00", "at": time.time(), "used": False})
+        confirm.save(self.ROLE, {"id": "c0ffee00", "at": time.time(), "used": False,
+                                 "commands": ["git push origin x"]})
         self.assertPasses("AIMOST_CONFIRM=c0ffee00 git push origin x")
         self.assertDenied("AIMOST_CONFIRM=c0ffee00 git push origin x")
+        confirm.save(self.ROLE, {"id": "c0ffee02", "at": time.time(), "used": False, "commands": ["git push origin x"]})
+        self.assertDenied("AIMOST_CONFIRM=c0ffee02 git push origin x && git push origin y")
+        self.assertDenied("AIMOST_CONFIRM=c0ffee02 git push origin y")
+        self.assertFalse(confirm.peek(self.ROLE, "c0ffee02")["used"], "a refused command does not spend it")
+        self.assertPasses("AIMOST_CONFIRM=c0ffee02 git  push origin x")
+        confirm.save(self.ROLE, {"id": "c0ffee03", "at": time.time(), "used": False})
+        self.assertDenied("AIMOST_CONFIRM=c0ffee03 git push origin x")
+        self.assertFalse(confirm.peek(self.ROLE, "c0ffee03")["used"], "no commands — covers no command")
         confirm.save(self.ROLE, {"id": "c0ffee01", "at": time.time(), "used": False, "merges": ["api!5"]})
         self.assertDenied("AIMOST_CONFIRM=c0ffee01 glab mr merge 6 -R g/api")
         self.assertPasses("AIMOST_CONFIRM=c0ffee01 glab mr merge 5 -R g/api")
@@ -394,10 +403,11 @@ class ConfirmGuard(HookTest):
 
     def test_confirmation_once_fresh_own(self):
         self.owner_message()
-        confirm.save(self.ROLE, {"id": "a1b2c3d4", "action": "deploy", "at": time.time(), "used": False})
+        confirm.save(self.ROLE, {"id": "a1b2c3d4", "action": "deploy", "at": time.time(), "used": False,
+                                 "commands": [self.DEPLOY]})
         self.assertFalse(self.denied(self.guard(f"AIMOST_CONFIRM=a1b2c3d4 {self.DEPLOY}")))
         self.assertTrue(self.denied(self.guard(f"AIMOST_CONFIRM=a1b2c3d4 {self.DEPLOY}")))
-        confirm.save(self.ROLE, {"id": "01d01d00", "at": time.time() - 1000, "used": False})
+        confirm.save(self.ROLE, {"id": "01d01d00", "at": time.time() - 1000, "used": False, "commands": [self.DEPLOY]})
         self.assertTrue(self.denied(self.guard(f"AIMOST_CONFIRM=01d01d00 {self.DEPLOY}")))
         self.assertTrue(self.denied(self.guard(f"AIMOST_CONFIRM=ffffffff {self.DEPLOY}")))
 
@@ -441,10 +451,108 @@ class ConfirmGuard(HookTest):
         self.assertFalse(self.denied(self.guard("AIMOST_CONFIRM=aaaa0002 glab mr merge 47 --repo group/api --yes")))
         confirm.save(self.ROLE, dict(rec, id="aaaa0003"))
         self.assertTrue(self.denied(self.guard("AIMOST_CONFIRM=aaaa0003 glab mr merge 47")), "which one — cannot tell")
-        confirm.save(self.ROLE, dict(rec, id="aaaa0004"))
-        self.assertFalse(self.denied(self.guard(f"AIMOST_CONFIRM=aaaa0004 {self.DEPLOY}")), "not a merge — as before")
+        confirm.save(self.ROLE, dict(rec, id="aaaa0004", commands=[self.DEPLOY]))
+        self.assertFalse(self.denied(self.guard(f"AIMOST_CONFIRM=aaaa0004 {self.DEPLOY}")), "not a merge, but listed")
         confirm.save(self.ROLE, {"id": "aaaa0005", "action": "x", "at": time.time(), "used": False, "merges": []})
         self.assertTrue(self.denied(self.guard("AIMOST_CONFIRM=aaaa0005 gh pr merge 3 -R o/web")))
+
+    def listed(self, cid, commands, **kw):
+        confirm.save(self.ROLE, dict({"id": cid, "action": "x", "at": time.time(), "used": False, "commands": commands},
+                                     **kw))
+
+    def test_a_chain_does_not_pass_under_its_first_part(self):
+        self.owner_message()
+        self.listed("bbbb0001", ["ansible-playbook deploy.yml -l web"])
+        for cmd in ("ansible-playbook deploy.yml -l web && rm -rf data", "ansible-playbook deploy.yml -l web; ls",
+                    "ansible-playbook deploy.yml", "ansible-playbook deploy.yml -l web-2",
+                    "cd /srv && AIMOST_CONFIRM=bbbb0001 ansible-playbook deploy.yml -l web"):
+            full = cmd if "AIMOST_CONFIRM" in cmd else f"AIMOST_CONFIRM=bbbb0001 {cmd}"
+            self.assertTrue(self.denied(self.guard(full)), cmd)
+        self.assertFalse(confirm.peek(self.ROLE, "bbbb0001")["used"], "a refused command does not spend it")
+        r = self.guard("AIMOST_CONFIRM=bbbb0001 ansible-playbook  deploy.yml\t-l   web ")
+        self.assertFalse(self.denied(r), "runs of blanks collapse")
+        self.assertTrue(self.denied(self.guard("AIMOST_CONFIRM=bbbb0001 ansible-playbook deploy.yml -l web")), "once")
+
+    def test_another_dangerous_command_is_refused_and_the_hint_lists_the_commands(self):
+        self.owner_message()
+        self.listed("bbbb0002", ["deploy.sh prod"])
+        pat = paths.config_dir()
+        pat.mkdir(parents=True, exist_ok=True)
+        (pat / "confirm-patterns").write_text("\\bdeploy\\.sh\\b\n")
+        r = self.guard("AIMOST_CONFIRM=bbbb0002 deploy.sh prod && rm -rf data")
+        self.assertTrue(self.denied(r))
+        self.assertIn("not one of its commands", r.stdout)
+        self.assertIn("deploy.sh prod", r.stdout, "the hint lists what is covered")
+        self.assertFalse(confirm.peek(self.ROLE, "bbbb0002")["used"])
+        self.assertFalse(self.denied(self.guard("AIMOST_CONFIRM=bbbb0002 deploy.sh  prod")), "the listed one still passes")
+        self.assertTrue(confirm.peek(self.ROLE, "bbbb0002")["used"])
+
+    def test_a_confirmation_without_commands_covers_no_other_dangerous_command(self):
+        self.owner_message()
+        self.listed("bbbb0003", [])
+        confirm.save(self.ROLE, {"id": "bbbb0004", "action": "x", "at": time.time(), "used": False})
+        for cid in ("bbbb0003", "bbbb0004"):
+            r = self.guard(f"AIMOST_CONFIRM={cid} {self.DEPLOY}")
+            self.assertTrue(self.denied(r), cid)
+            self.assertIn("name the command in `commands`", r.stdout)
+            self.assertFalse(confirm.peek(self.ROLE, cid)["used"])
+
+    def test_one_yes_for_several_commands_each_once_in_any_order(self):
+        self.owner_message()
+        cmds = ["ansible-playbook backup.yml", "ansible-playbook change.yml", "ansible-playbook reload.yml"]
+        self.listed("bbbb0005", cmds)
+        run = lambda c: self.guard(f"AIMOST_CONFIRM=bbbb0005 {c}")  # noqa: E731
+        self.assertFalse(self.denied(run(cmds[2])), "any order")
+        self.assertFalse(confirm.peek(self.ROLE, "bbbb0005")["used"])
+        self.assertTrue(self.denied(run(cmds[2])), "a second run of the same one")
+        self.assertFalse(self.denied(run(cmds[0])))
+        self.assertFalse(confirm.peek(self.ROLE, "bbbb0005")["used"], "one still to run")
+        self.assertTrue(self.denied(run("ansible-playbook other.yml")), "an unlisted one")
+        self.assertFalse(self.denied(run(cmds[1])))
+        self.assertTrue(confirm.peek(self.ROLE, "bbbb0005")["used"], "spent after the last")
+        self.assertTrue(self.denied(run(cmds[0])), "the backup a second time")
+
+    def test_several_commands_end_with_the_window(self):
+        self.owner_message()
+        cmds = ["ansible-playbook a.yml", "ansible-playbook b.yml"]
+        self.listed("bbbb0006", cmds, at=time.time() - 1000)
+        self.assertTrue(self.denied(self.guard(f"AIMOST_CONFIRM=bbbb0006 {cmds[0]}")))
+
+    def test_a_record_with_commands_and_no_run_list_still_reads(self):
+        self.owner_message()
+        self.listed("bbbb0007", [self.DEPLOY])      # the form written before the run list existed
+        self.assertNotIn("ran", confirm.peek(self.ROLE, "bbbb0007"))
+        self.assertFalse(self.denied(self.guard(f"AIMOST_CONFIRM=bbbb0007 {self.DEPLOY}")))
+
+    def test_a_merge_string_does_not_open_a_chain(self):
+        self.owner_message()
+        rec = {"action": "x", "at": time.time(), "used": False, "merges": ["web#5"], "commands": []}
+        for i, cmd in enumerate(("rm -rf data && gh pr merge 5 -R o/web", "rm -rf data # gh pr merge 5 -R o/web",
+                                 "gh pr merge 5 -R o/web && rm -rf data", "gh pr merge 5 -R o/web; rm -rf data",
+                                 "gh pr merge 5 -R o/web $(rm -rf data)", "echo hi | gh pr merge 5 -R o/web")):
+            cid = f"cccc000{i}"
+            confirm.save(self.ROLE, dict(rec, id=cid))
+            self.assertTrue(self.denied(self.guard(f"AIMOST_CONFIRM={cid} {cmd}")), cmd)
+            self.assertFalse(confirm.peek(self.ROLE, cid)["used"], cmd)
+        confirm.save(self.ROLE, {"id": "cccc0010", "action": "x", "at": time.time(), "used": False})
+        self.assertTrue(self.denied(self.guard("AIMOST_CONFIRM=cccc0010 rm -rf data && gh pr merge 5 -R o/web")),
+                        "a record without merges: a merge string covers nothing")
+        self.assertTrue(self.denied(self.guard("AIMOST_CONFIRM=cccc0010 gh pr merge 5 -R o/web")),
+                        "a record without merges covers no merge")
+        self.assertFalse(confirm.peek(self.ROLE, "cccc0010")["used"])
+        confirm.save(self.ROLE, dict(rec, id="cccc0011"))
+        self.assertTrue(self.denied(self.guard("cd $(rm-data) && AIMOST_CONFIRM=cccc0011 gh pr merge 5 -R o/web")),
+                        "a substitution in the leading cd is not a plain cd")
+        self.assertFalse(confirm.peek(self.ROLE, "cccc0011")["used"])
+
+    def test_a_single_merge_still_passes_with_a_cd(self):
+        self.owner_message()
+        rec = {"action": "x", "at": time.time(), "used": False, "merges": ["web#5", "api!46"]}
+        confirm.save(self.ROLE, dict(rec, id="cccc0020"))
+        self.assertFalse(self.denied(self.guard("AIMOST_CONFIRM=cccc0020 gh pr merge 5 -R o/web")))
+        confirm.save(self.ROLE, dict(rec, id="cccc0021"))
+        self.assertFalse(self.denied(self.guard("cd /r && AIMOST_CONFIRM=cccc0021 glab mr merge 46 -R g/api")))
+        self.assertTrue(confirm.peek(self.ROLE, "cccc0021")["used"])
 
     def test_codex_exit_2(self):
         os.environ["AIMOST_ROLE"] = self.ROLE

@@ -4,9 +4,10 @@ A post of the owner in chat is the owner's word, but before a deploy, a merge, a
 visible *before* the action. ``aimost confirm --spec <action.json>`` posts the action described by fields
 (``confirm_spec``: what, why, steps, what stays, rollback, merge requests) with ✅/❌ from the role's bot and waits; an
 accepted press writes a record, and the guard lets one command through with the prefix ``AIMOST_CONFIRM=<id>``. A merge
-is covered only for the merge requests the description names in ``merges``.
+is covered only for the merge requests the description names in ``merges``, any other dangerous command only when it
+is one of the description's ``commands`` (each once; ``ran`` lists those that have run).
 
-    <marks>/<role>/<id>.json   {id, action, details, by, at (unix s), used, used_at, mrs, merges, commands}
+    <marks>/<role>/<id>.json   {id, action, details, by, at (unix s), used, used_at, mrs, merges, commands, ran}
 
 Merge request cards in the post (title, state, CI) come from plugins (``CARDS``: fn(ref, conn) -> card or None); without
 one the card says "not checked".
@@ -159,9 +160,42 @@ def merge_ref(command: str, cwd: str = "") -> Optional[str]:
     return f"{repo.rstrip('/').rsplit('/', 1)[-1]}{'!' if gl else '#'}{nums[0]}"
 
 
-def spend(role: str, cid: str, now: Optional[float] = None) -> Optional[str]:
-    """Use confirmation ``cid`` of the role once. None — spent now (the command may run); otherwise why not:
-    ``missing`` or ``used or older than 15 minutes``."""
+_SEPARATORS = re.compile(r"&&|\|\||[;|&\n]")
+_UNSAFE_IN_MERGE = re.compile(r"[`$(){}<>]")
+
+
+def sole_merge(command: str, cid: str) -> bool:
+    """True when the command is exactly one merge under confirmation ``cid``: split on shell separators, the segments are
+    an optional leading ``cd <dir>`` and one that starts with the prefix and then a merge command, with no substitution
+    or redirection in it. A merge string anywhere else — after another command, in a comment — does not make a command
+    a merge."""
+    segs = [x.strip() for x in _SEPARATORS.split(command)]
+    segs = [x for x in segs if x]
+    if segs and re.fullmatch(r"cd\s+[^\s$`(){}<>]+", segs[0]):
+        segs = segs[1:]
+    if len(segs) != 1:
+        return False
+    m = LEADING_RE.match(segs[0])
+    if not m or m.group(1) != cid or _UNSAFE_IN_MERGE.search(segs[0]):
+        return False
+    hit = MERGE_CMD.match(segs[0][m.end():].lstrip())
+    return bool(hit)
+
+
+def normalize_command(text: str) -> str:
+    """A command as compared: runs of blanks and tabs collapsed, the ends stripped. A line break stays — it ends a command
+    in the shell, so two lines are never the same as one."""
+    return re.sub(r"[ \t]+", " ", text or "").strip()
+
+
+def spend(role: str, cid: str, now: Optional[float] = None, command: Optional[str] = None) -> Optional[str]:
+    """Use confirmation ``cid`` of the role. None — spent now (the command may run); otherwise why not: ``missing``,
+    ``used or older than 15 minutes``, and with ``command`` also ``not covered`` (it is not one of the record's
+    ``commands`` — the record is left as it was) and ``already run`` (it ran under this confirmation).
+
+    Without ``command`` (a merge, which ``merges`` covers) the first use spends the record. With ``command`` the
+    record lets each of its ``commands`` through once and is used when every one has run; ``ran`` lists those that have
+    (a record written before it existed reads as none). The whole check and write is under one lock."""
     if not ID_RE.match(cid or ""):
         return "missing"
     p = record_path(role, cid)
@@ -178,7 +212,19 @@ def spend(role: str, cid: str, now: Optional[float] = None) -> Optional[str]:
             return "missing"
         if rec.get("used") is not False or now - float(rec.get("at") or 0) > TTL_S:
             return "used or older than 15 minutes"
-        rec["used"], rec["used_at"] = True, now
+        if command is None:
+            rec["used"], rec["used_at"] = True, now
+        else:
+            listed = [normalize_command(c) for c in rec.get("commands") or [] if isinstance(c, str)]
+            ran = [normalize_command(c) for c in rec.get("ran") or []]
+            cmd = normalize_command(command)
+            if not cmd or cmd not in listed:
+                return "not covered"
+            if cmd in ran:
+                return "already run"
+            rec["ran"] = ran + [cmd]
+            if all(c in rec["ran"] for c in listed):
+                rec["used"], rec["used_at"] = True, now
         f.seek(0)
         f.truncate()
         f.write(json.dumps(rec, ensure_ascii=False))
@@ -204,7 +250,7 @@ def render_confirm(cid: str, action: str, details: str, agent: Optional[str], ur
          "integration": {"url": url, "context": dict(ctx, answer="no")}}]}]
 
 
-TEMPLATE = ("🛡 **Confirm: {do}**\n{why}\n{cards}\n**What happens:**\n{steps}\n\n**Stays the same:** {keeps}\n"
+TEMPLATE = ("🛡 **Confirm: {do}**\n{why}\n{cards}\n**What happens:**\n{steps}\n\n{commands}**Stays the same:** {keeps}\n"
             "**Rollback:** {rollback}\n_{rule}_")
 CARD = "- **MR:** [{ref}]({url}) «{title}» · {state} · CI on `{sha}` — {ci}"
 CARD_UNKNOWN = "- **MR:** {ref} — not checked (no answer about it)"
@@ -216,6 +262,17 @@ def rule(merges: Sequence[str]) -> str:
     """The line under the buttons: a merge is promised only for the merge requests in ``merges`` — not for numbers found
     in the text."""
     return f"Merge of {', '.join(merges)} — once each; anything else — one “yes”, one action; 15 minutes." if merges else RULE
+
+
+def commands_block(commands: Sequence[str]) -> str:
+    """The commands the confirmation covers, in a code block — what the owner presses on is what will run. The fence is
+    longer than any run of back-ticks inside, so a command cannot close the block early."""
+    cmds = [str(c) for c in commands if str(c).strip()]
+    if not cmds:
+        return ""
+    runs = [len(m) for c in cmds for m in re.findall(r"`+", c)]
+    fence = "`" * max(3, max(runs, default=0) + 1)
+    return "**Commands:**\n" + fence + "\n" + "\n".join(cmds) + "\n" + fence + "\n\n"
 
 
 def card_line(c: dict) -> str:
@@ -232,7 +289,7 @@ def render_confirm_spec(cid: str, spec: dict, cards: Sequence[dict], agent: Opti
     lines = [card_line(c) for c in cards]
     msg = TEMPLATE.format(do=spec["do"], why=spec["why"], cards=("\n" + "\n".join(lines) + "\n") if lines else "",
                           steps="\n".join(f"{i}. {x}" for i, x in enumerate(spec["steps"], 1)), keeps=spec["keeps"],
-                          rollback=spec["rollback"], rule=rule(spec.get("merges") or []))
+                          commands=commands_block(spec.get("commands") or []), rollback=spec["rollback"], rule=rule(spec.get("merges") or []))
     ctx = {"kind": "confirm", "v": 2, "id": cid, "agent": agent, **auth}
     if to:
         ctx["to"] = list(to)

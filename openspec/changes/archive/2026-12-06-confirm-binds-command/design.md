@@ -23,5 +23,5 @@ A merge confirmation stays spent by its first use, as today.
 ## Questions
 
 ### Q1. Does a confirmation without `commands` still cover a dangerous command that is not a merge?
-Default taken 06.12, awaiting the owner: no — such a command is refused and the hint says to name it in `commands`.
+Default taken 06.12: no — such a command is refused and the hint says to name it in `commands`.
 A confirmation of a merge only needs `merges`, as today.
