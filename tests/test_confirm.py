@@ -391,6 +391,101 @@ class RequestAttested(ChatWorld, IsolatedTest):
         self.assertFalse([p for p in self.chat.posts.values() if (p["props"] or {}).get("aimost_confirm_request")])
 
 
+class EdgeCard(ChatWorld, IsolatedTest):
+    """(authority, "A confirmation is asked through the edge's card") the role's bot posts a card request, the edge draws the
+    card; a record counts only on a card of the edge account that names this request and this bot."""
+
+    def setUp(self):
+        super().setUp()
+        self.chat_world("deployer", env="EDGE_ACCOUNT=edge\nEDGE_PUBLIC=edge:1\n")
+        os.environ["AIMOST_CONFIRM_EVERY_S"] = "0.05"
+        self.addCleanup(os.environ.pop, "AIMOST_CONFIRM_EVERY_S", None)
+        self.start_edge()
+
+    def run_request(self, timeout=5, **kw):
+        out = {}
+
+        def go():
+            try:
+                out["id"] = confirm.request("deployer", SPEC, via="t", timeout=timeout, **kw)
+            except confirm.ConfirmError as e:
+                out["code"], out["why"] = e.code, str(e)
+            except Exception as e:                 # surfaced by the assertions
+                out["error"] = repr(e)
+        t = threading.Thread(target=go)
+        t.start()
+        return t, out
+
+    def wait_card(self):
+        for _ in range(300):
+            if self.cards():
+                return self.cards()[0]
+            time.sleep(0.02)
+        self.fail("no card")
+
+    def test_a_press_on_the_edge_card_confirms(self):
+        t, out = self.run_request(timeout=20)
+        card = self.wait_card()
+        self.assertEqual((card["props"]["aimost_card"]["requester"], card["props"]["aimost_card"]["kind"]),
+                         (self.bot, "confirm"))
+        self.assertEqual(sorted(self.buttons(card)), ["✅ Confirm", "❌ Cancel"])
+        self.press_button(card, "✅ Confirm", self.ann)
+        t.join(20)
+        self.assertIn("id", out, out)
+        mark = confirm.peek("deployer", out["id"])
+        self.assertEqual(mark["post"], card["id"], "the mark names the card")
+        self.assertEqual(self.chat.posts[mark["record"]]["props"]["aimost_press"]["requester"], self.bot)
+        self.assertEqual(self.requests(), [], "the bot deleted its request post")
+        self.assertIsNone(confirm.spend("deployer", out["id"], command="ansible-playbook deploy.yml"))
+
+    def test_cancel_declines(self):
+        t, out = self.run_request(timeout=20)
+        self.press_button(self.wait_card(), "❌ Cancel", self.ann)
+        t.join(20)
+        self.assertEqual(out.get("code"), 1, out)
+
+    def test_a_record_on_a_bot_drawn_card_is_not_spent(self):
+        c = self.confirmed("a1b2c3d4", commands=["x"], card=False)       # the card was drawn by the role's bot
+        self.assertEqual(confirm.spend("deployer", "a1b2c3d4", command="x"), "not attested")
+        self.assertFalse(confirm.peek("deployer", "a1b2c3d4")["used"])
+        c = self.confirmed("b1b2c3d4", commands=["x"], card=True)
+        self.assertIsNone(confirm.spend("deployer", "b1b2c3d4", command="x"), "the same on the edge's card")
+        c = self.confirmed("c1b2c3d4", commands=["x"], card=True)
+        self.chat.posts[c["post"]]["props"]["aimost_card"]["requester"] = self.rogue          # another bot's card
+        self.assertEqual(confirm.spend("deployer", "c1b2c3d4", command="x"), "not attested")
+
+    def test_the_edge_down_refuses(self):
+        self.edge_down()
+        with self.assertRaises(confirm.ConfirmError) as e:
+            confirm.request("deployer", SPEC, via="t", timeout=2)
+        self.assertEqual(e.exception.code, 3)
+        self.assertIn("the edge did not answer", str(e.exception))
+        self.assertEqual(self.requests(), [], "the request post is deleted")
+        self.assertEqual(self.cards(), [])
+        self.assertFalse([p for p in self.chat.posts.values() if p["user_id"] == self.bot and "Confirm" in p["message"]],
+                         "nothing for the owner to press")
+
+    def test_a_card_the_bot_drew_is_not_taken_for_the_edges(self):
+        drawn = self.chat.post(self.dm, self.bot, "🛡 **Confirm: x**", props={"attachments": []})
+
+        def lying(caller, body):
+            return {"text": "card " + drawn}
+        self.chat.commands_hook = lying
+        with self.assertRaises(confirm.ConfirmError) as e:
+            confirm.request("deployer", SPEC, via="t", timeout=2)
+        self.assertEqual(e.exception.code, 3)
+        self.assertEqual(self.requests(), [])
+
+    def test_an_expired_confirmation_is_closed_by_the_edge(self):
+        with self.assertRaises(confirm.ConfirmError) as e:
+            confirm.request("deployer", SPEC, via="t", timeout=0.3)
+        self.assertEqual(e.exception.code, 2)
+        (card,) = self.cards()
+        self.assertIn("expired", card["message"])
+        self.assertEqual(self.buttons(card), {})
+        self.assertEqual([c["command"].split()[1] for c in self.commands_seen], ["card", "card"])
+
+
 class Render(unittest.TestCase):
     def test_buttons_and_outcome(self):
         msg, atts = confirm.render_confirm("c1", "deploy api", "v1.2, host-1", "deployer", "http://edge:8767/action",

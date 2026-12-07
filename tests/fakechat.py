@@ -31,6 +31,10 @@ class Chat:
         self.born = 1_000_000_000_000    # ms: every account and bot gets the next one, like the server's ``create_at``
         self.writes = []                 # (method, path, body) of every call that is not a GET
         self.passwords, self.sessions, self.audits = {}, {}, {}   # uid → password; token → uid; uid → [password lines of the person]
+        self.team_roles, self.channel_roles = {}, {}      # (uid, team id) / (uid, channel id) → "team_user team_admin", …
+        self.role_perms = {"system_user": [], "team_user": [], "channel_user": [], "channel_admin": ["manage_channel_roles"],
+                           "team_admin": ["manage_team", "edit_others_posts", "delete_others_posts"],
+                           "system_admin": ["manage_system", "edit_others_posts", "delete_others_posts"]}
         self.patch_quirk = None          # None | "silent" (200, nothing changed) | "applied_400" (changed, but answers 400)
         self.me = self.edge = self.user("edge", bot=True)     # the edge's account: a bot here, a person's (admin) on a server
         self.t = int(time.time() * 1000) - 50000   # ms, like Mattermost: the arbiter reads posts since "now - 60 s"
@@ -204,6 +208,8 @@ class Chat:
                 po["message"] = body["message"]
             if "props" in (body or {}):
                 po["props"] = body["props"]
+            self.t = max(self.t + 1, int(time.time() * 1000))
+            po["edit_at"] = self.t                          # the server says when a post was edited, not by whom
             return po
         if method == "POST" and m(rf"/bots/{I}/assign/{I}"):
             r = m(rf"/bots/{I}/assign/{I}")
@@ -219,6 +225,16 @@ class Chat:
         if method == "GET" and m(rf"/users/{I}/teams/{I}/channels"):
             r = m(rf"/users/{I}/teams/{I}/channels")
             return [c for cid, c in self.channels.items() if c["team_id"] == r.group(2) and r.group(1) in self.members[cid]]
+        if method == "GET" and m(rf"/users/{I}/teams/members"):
+            uid = m(rf"/users/{I}/teams/members").group(1)
+            return [{"team_id": tid, "user_id": uid, "roles": self.team_roles.get((uid, tid), "team_user")}
+                    for tid, ms in self.team_members.items() if uid in ms]
+        if method == "GET" and m(rf"/users/{I}/teams/{I}/channels/members"):
+            r = m(rf"/users/{I}/teams/{I}/channels/members")
+            return [{"channel_id": cid, "user_id": r.group(1), "roles": self.channel_roles.get((r.group(1), cid), "channel_user")}
+                    for cid, c in self.channels.items() if c["team_id"] == r.group(2) and r.group(1) in self.members[cid]]
+        if method == "POST" and p == "/roles/names":
+            return [{"name": n, "permissions": list(self.role_perms.get(n, []))} for n in body or []]
         if method == "POST" and m(rf"/teams/{I}/members"):
             self.team_members.setdefault(m(rf"/teams/{I}/members").group(1), set()).add(body["user_id"])
             return {}
@@ -296,8 +312,13 @@ class Chat:
             if "message" in body:
                 x["message"] = body["message"]
             self.t = max(self.t + 1, int(time.time() * 1000))
-            x["update_at"] = self.t
+            x["update_at"] = x["edit_at"] = self.t        # the server says when a post was edited, not by whom
             return x
+        if method == "POST" and p == "/commands/execute":
+            hook = getattr(self, "commands_hook", None)   # the chat server calling the edge: set by the test
+            if not hook:
+                raise err(path, 404)
+            return hook(self.me, body or {})
         if method == "POST" and p == "/posts":
             pid = self.post(body["channel_id"], self.me, body.get("message", ""), body.get("root_id", ""), body.get("props"))
             return self.posts[pid]

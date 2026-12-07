@@ -239,6 +239,46 @@ class Rules(IsolatedTest):
 # ── the decision log: what a pass records about each post ──────────────────────────────────────────────────────────────
 
 
+class EdgeCards(IsolatedTest):
+    """(delivery: "An edge card is read as its requester's own post") a card of the edge account naming one of the bridge's
+    bots is that bot's question or confirmation, never a message."""
+
+    CH = {"type": "D", "name": "a__b"}
+
+    def card(self, requester="BOT", author="EDGE", props=None):
+        return {"id": "K1", "user_id": author, "channel_id": "C", "message": "❓ deploy?", "create_at": 10, "update_at": 20,
+                "props": dict({"aimost_card": {"kind": "ask", "q": "ask-1", "requester": requester, "request": "R",
+                                               "nonce": "n"}, "aimost_answers": {"1": {"option": 1}}}, **(props or {}))}
+
+    def feed(self, post):
+        x = fake_link()
+        x.put = lambda *a, **k: x.sent.append(("put", a, k))
+        x.react = lambda *a, **k: x.sent.append(("react", a))
+        x.loop_note = lambda p: None
+        x.delivered, x.unrouted = {}, {}
+        x.relevant = lambda *a: None                 # no rule routes it: only the card's own path can act on it
+        x.trace_not_routed = lambda *a, **k: None
+        x.role = lambda uid, who=None: "person"
+        seen = []
+        with mock.patch.object(link.waiting, "on_post", lambda conn, p, who=None: seen.append((p["id"], who))):
+            x.on_post(post, "deployer", {"since": 0, "seen": []}, self.CH, 0)
+        return x, seen
+
+    def test_an_edge_card_is_not_a_message(self):
+        x, seen = self.feed(self.card())
+        self.assertEqual(seen, [("K1", "deployer")], "its press reaches the role's question upkeep")
+        self.assertEqual([c for c in x.sent if c[0] in ("put", "react")], [], "no inbox gets a message for it")
+
+    def test_an_edge_card_of_another_bot_is_ignored(self):
+        x, seen = self.feed(self.card(requester="STRANGER"))
+        self.assertEqual(seen, [])
+        self.assertEqual([c for c in x.sent if c[0] in ("put", "react")], [])
+
+    def test_the_same_shape_from_another_author_is_an_ordinary_post(self):
+        x, seen = self.feed(self.card(author="H1"))
+        self.assertEqual(seen, [], "a person's post with the property is not a card")
+
+
 class Trace(IsolatedTest):
     CH_OPS = {"id": "C", "name": "ops", "type": "O"}
     CH_RND = {"id": "C", "name": "random", "type": "O"}

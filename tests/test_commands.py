@@ -70,7 +70,7 @@ class Registry(Base):
         self.assertEqual(got, {("unfollow", ""): "edge", ("bot-token", ""): "edge", ("agent", "status"): "edge",
                                ("agent", "who"): "edge", ("agent", "waiting"): "bridge", ("agent", "mute"): "bridge",
                                ("agent", "follow"): "bridge", ("agent", "mode"): "bridge", ("agent", "hours"): "bridge",
-                               ("agent", "ask"): "session", ("bot", "add"): "edge", ("bot", "prefix"): "edge",
+                               ("agent", "ask"): "session", ("agent", "card"): "edge", ("bot", "add"): "edge", ("bot", "prefix"): "edge",
                                ("user", "invite"): "edge"})
 
     def test_help_lists_only_what_the_caller_may_use(self):
@@ -83,6 +83,14 @@ class Registry(Base):
         for sub in ("status", "who", "waiting", "mute", "follow", "hours", "ask"):
             self.assertIn(f"/agent {sub}", owner)
         self.assertIn("Unknown subcommand `nope`", self.run_cmd("agent", "UO", "nope"))
+
+    def test_agent_card_is_for_bots_only(self):
+        self.mm.user("UH", "nobots")
+        self.assertEqual(commands.subcommands("agent")["card"].who, ("peer",))
+        for uid in ("UH", "UO"):
+            self.assertNotIn("/agent card", self.run_cmd("agent", uid, "help"), "a person's help does not list it")
+        self.assertIn("is not open to you", self.run_cmd("agent", "UO", "card SOMEPOST"))
+        self.assertEqual(self.mm.requests("POST", r"^/posts$"), [], "no card")
 
     def test_registration_urls_are_keyed(self):
         regs = {r["trigger"]: r for r in commands.registration("edge:1", "sl4sh", "T")}
