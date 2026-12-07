@@ -21,5 +21,8 @@ each); ideas set aside for good are named nowhere — git and the archives remem
 
 Terminology (02.12): backticks mark only things that exist in code — commands, CLI, API fields, kind values. Domain
 words stay plain prose with their definite article; the domain vocabulary and its single owning definition per term
-live in `docs/glossary.md`, and a document links a term at its first occurrence (plain words after that; tasks files
-and code comments are exempt). `tests/test_glossary.py` keeps links and targets honest.
+live in `docs/glossary.md`, and a document links a term at its first occurrence. A term is set in italics wherever it
+stands, the link included: asterisks around the whole link at the first use, `*edge*` after (07.12) — so that it reads as a term,
+not as the everyday word; glossary words that are also everyday English (`EXEMPT_FIRST_USE`) are italic only where
+they mean the term. Tasks files and code comments are exempt. `tests/test_glossary.py` keeps links, targets and
+italics honest in open changes; `python3 tests/test_glossary.py --italicize <file>…` sets the italics.

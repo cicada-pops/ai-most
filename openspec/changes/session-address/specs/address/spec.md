@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: A post that starts with the relay's mention and a session name is an address
-The [bridge](../../../../../docs/glossary.md#bridge) SHALL read a post as an address when, after leading whitespace, it starts with the relay's mention (`@<relay login>`, case-insensitive), then a colon or whitespace, then optional whitespace, then a session name made of the characters of a role name, then whitespace or the end of the text; the colon SHALL be optional, so that `@<relay>:<session> <text>` and `@<relay> <session> <text>` are the same address.
+The *[bridge](../../../../../docs/glossary.md#bridge)* SHALL read a post as an address when, after leading whitespace, it starts with the relay's mention (`@<relay login>`, case-insensitive), then a colon or whitespace, then optional whitespace, then a session name made of the characters of a role name, then whitespace or the end of the text; the colon SHALL be optional, so that `@<relay>:<session> <text>` and `@<relay> <session> <text>` are the same address.
 The address SHALL be read by code from the stored text of the post alone, by one pure function; no model reads it and nothing but the text decides the session and the body.
 A mention elsewhere in the post, a quoted or fenced address, a mention whose login only starts with the relay's, and an edit of a post that was already delivered MUST NOT be an address; a name followed by anything but whitespace is a `bad-address`, and an address with no body and no file is refused as empty.
 
@@ -21,14 +21,14 @@ Test: `tests/test_address.py` (Grammar.test_a_mention_elsewhere_or_of_another_lo
 Test: `tests/test_address.py` (Grammar.test_a_name_followed_by_punctuation_is_bad)
 
 ### Requirement: An address puts the body into the session's inbox under the real author
-For an address, the bridge SHALL put the body into the inbox of the named session as a `message` event whose `from` is the chat login of the post's author, whose sender role is computed from that author (the connection [owner](../../../../../docs/glossary.md#owner) and the session's co-owners are `owner`, another [bot](../../../../../docs/glossary.md#bot) is `peer`, anyone else is `person`), and which carries `via`, the channel, the thread and the post as for any chat event.
+For an address, the *bridge* SHALL put the body into the inbox of the named session as a `message` event whose `from` is the chat login of the post's author, whose sender role is computed from that author (the connection *[owner](../../../../../docs/glossary.md#owner)* and the session's co-owners are `owner`, another *[bot](../../../../../docs/glossary.md#bot)* is `peer`, anyone else is `person`), and which carries `via`, the channel, the thread and the post as for any chat event.
 Nothing in the text of the post MUST be able to set `from`, the role or the thread of the event.
-The event SHALL be written before anything asks whether the session is live, and the bridge MUST NOT ask: a session that is closed, busy or in the wake list is addressed the same way and the dispatcher wakes it as for any event.
-The working hours hold the event of anyone but the owner as for any chat post.
+The event SHALL be written before anything asks whether the session is live, and the *bridge* MUST NOT ask: a session that is closed, busy or in the wake list is addressed the same way and the dispatcher wakes it as for any event.
+The working hours hold the event of anyone but the *owner* as for any chat post.
 
 #### Scenario: the owner addresses a known session
-- **WHEN** the owner posts an address of a session that has an inbox and is admitted by the connection
-- **THEN** the session's inbox gets the event with `from` the owner's login, role `owner`, the body without the address, and the post gets 📬
+- **WHEN** the *owner* posts an address of a session that has an inbox and is admitted by the connection
+- **THEN** the session's inbox gets the event with `from` the *owner*'s login, role `owner`, the body without the address, and the post gets 📬
 Test: `tests/test_address.py` (Route.test_the_owner_addresses_a_known_session)
 
 #### Scenario: the body claims another author
@@ -42,15 +42,15 @@ Test: `tests/test_address.py` (Route.test_from_is_the_authors_login_whatever_the
 Test: `tests/test_address.py` (Route.test_the_event_is_written_without_asking_for_liveness)
 
 ### Requirement: Who may address which session is a setting, and the owner alone by default
-The bridge SHALL let the connection owner and a session's co-owners address that session, and anyone else only when the connection file's `ADDRESS_ALLOW=<session pattern>:<login>[+<login>],…` names the login for a pattern the session matches.
-With no setting only the owner and the co-owners address.
+The *bridge* SHALL let the connection *owner* and a session's co-owners address that session, and anyone else only when the connection file's `ADDRESS_ALLOW=<session pattern>:<login>[+<login>],…` names the login for a pattern the session matches.
+With no setting only the *owner* and the co-owners address.
 A session is known when the connection admits it and it has an inbox; an unknown session and a known one the author may not address MUST get the same refusal, and a post of an author who may address no session MUST be refused without naming any session.
 The refusal SHALL be one reply in the thread of the refused post by the relay, with ⚠️ on the post, and no inbox SHALL be written.
 For an author who may address some session the reply SHALL list the known sessions that author may address, at most 30 names and then "and N more", and never a session the author may not address.
 
 #### Scenario: an unknown session
-- **WHEN** the owner addresses `bild`, a session no inbox has
-- **THEN** the reply says no such session can be addressed and lists the sessions the owner can address; nothing is written
+- **WHEN** the *owner* addresses `bild`, a session no inbox has
+- **THEN** the reply says no such session can be addressed and lists the sessions the *owner* can address; nothing is written
 Test: `tests/test_address.py` (Route.test_an_unknown_session_is_refused_with_the_authors_own_list)
 
 #### Scenario: a colleague off the list
@@ -69,7 +69,7 @@ Test: `tests/test_address.py` (Route.test_forbidden_and_unknown_look_the_same)
 Test: `tests/test_address.py` (Route.test_a_session_the_connection_does_not_admit_is_unknown)
 
 ### Requirement: An addressed post keeps every guard of a chat event
-An addressed event MUST be guarded exactly as any chat event of that sender: a turn started from a `person` or `peer` event is read-only and its writing and network commands need the owner's one-time confirmation, the loop guard stops the seventh agent post in a row of the thread, and each addressed post and each refusal counts toward a per-author limit (`ADDRESS_LIMIT`, 10 per 10 minutes by default, the owner and the co-owners exempt) over which the first post gets one notice and the rest only a record.
+An addressed event MUST be guarded exactly as any chat event of that sender: a turn started from a `person` or `peer` event is read-only and its writing and network commands need the *owner*'s one-time confirmation, the loop guard stops the seventh agent post in a row of the thread, and each addressed post and each refusal counts toward a per-author limit (`ADDRESS_LIMIT`, 10 per 10 minutes by default, the *owner* and the co-owners exempt) over which the first post gets one notice and the rest only a record.
 The allow-list MUST NOT widen what an addressed message may make a session do.
 
 #### Scenario: a colleague's addressed post starts a read-only turn
@@ -88,17 +88,17 @@ Test: `tests/test_link.py` (Relay.test_the_loop_guard_stops_an_addressed_thread)
 Test: `tests/test_address.py` (Route.test_the_rate_limit_notifies_once)
 
 ### Requirement: An addressed post does not wake a cli session
-Because an addressed post carries `via`, it MUST be a chat event and not a local peer's message: for a session in `cli` mode it SHALL be stored, the post SHALL get ⌨️ instead of 📬, nobody SHALL be woken, and the [decision log](../../../../../docs/glossary.md#decision-log) SHALL say `mode-cli`; the session answers when its owner runs `/inbox`.
+Because an addressed post carries `via`, it MUST be a chat event and not a local peer's message: for a session in `cli` mode it SHALL be stored, the post SHALL get ⌨️ instead of 📬, nobody SHALL be woken, and the *[decision log](../../../../../docs/glossary.md#decision-log)* SHALL say `mode-cli`; the session answers when its *owner* runs `/inbox`.
 
 #### Scenario: a cli session is addressed
 - **WHEN** a person addresses an idle live session in `cli` mode
-- **THEN** the event is stored, the post has ⌨️, no wake is sent and the decision log has `mode-cli`
+- **THEN** the event is stored, the post has ⌨️, no wake is sent and the *decision log* has `mode-cli`
 Test: `tests/test_dispatch.py` (CliPeerWake.test_an_addressed_post_does_not_wake), `tests/test_address.py` (Route.test_a_cli_session_gets_the_keyboard_receipt)
 
 ### Requirement: The session answers through the relay into the same thread
-A session that is addressed SHALL answer with the relay into the thread of the addressed post, the post headed by the relay's signature `from session <name> · via relay <bot>`; the relay MUST post only into the owner's direct message and into a thread the bridge recorded as addressed to that session, and a post into the thread addressed to another session, or into any other channel thread, MUST be refused with exit code 3. The bridge SHALL record each addressed thread (the root, the session, the channel, the author) in its state directory, bounded to the newest 500 and 30 days.
+A session that is addressed SHALL answer with the relay into the thread of the addressed post, the post headed by the relay's signature `from session <name> · via relay <bot>`; the relay MUST post only into the *owner*'s direct message and into a thread the *bridge* recorded as addressed to that session, and a post into the thread addressed to another session, or into any other channel thread, MUST be refused with exit code 3. The *bridge* SHALL record each addressed thread (the root, the session, the channel, the author) in its state directory, bounded to the newest 500 and 30 days.
 A reply in a recorded thread without an address SHALL be delivered to the session of the record by the same checks, and a post in it that addresses another session SHALL be delivered to that session and MUST NOT rebind the thread.
-The receipts 📬, ⌨️ and 👀 of an addressed event SHALL be set by the relay bot that took the post.
+The receipts 📬, ⌨️ and 👀 of an addressed event SHALL be set by the relay *bot* that took the post.
 
 #### Scenario: the answer
 - **WHEN** session `build` calls `aimost post` while its turn began with a post addressed to it
@@ -116,6 +116,6 @@ Test: `tests/test_post.py` (Relay.test_a_session_cannot_post_into_a_thread_addre
 Test: `tests/test_link.py` (Relay.test_a_follow_up_reaches_the_bound_session_and_an_address_does_not_rebind)
 
 #### Scenario: the stand
-- **WHEN** the owner, a colleague and an outsider address a started session through the stand's relay bot
+- **WHEN** the *owner*, a colleague and an outsider address a started session through the stand's relay *bot*
 - **THEN** the receipts, the refusals and the answer in the thread are as above on a real server
 Test: `tests/test_address_it.py` (Stand) — skipped without the disposable stand
