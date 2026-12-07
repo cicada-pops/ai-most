@@ -117,13 +117,19 @@ Until it lands, treat a Codex role's read-only turn as weaker than a Claude Code
 
 ## 7. Known limits
 
-The repository has no `SECURITY.md` yet, so this list comes from reading the code, and the guards are hooks, not a sandbox.
+The guards are hooks, not a sandbox; the threat model in short is in `SECURITY.md`.
 
 - Read-only is judged by command names, arguments and a list of write patterns for interpreters.
   A name the owner adds to `peer-readonly` or `peer-tools` is trusted as it stands.
 - Scratch directories are writable, `/tmp` included, so a peer turn can leave files there.
 - A confirmation is bound to the role, the id and the time, to the named merge request for a merge, and to the listed `commands` for anything else.
-  It holds an honest session to the action the owner saw; it does not stop a session that forges the owner's press with its bot's token.
+  It holds an honest session to the action the owner saw.
+  Until `owner-word-forgery` is released it does not stop a session that fakes the owner's press with its bot's token; after it, a fake press needs the edge's token (see the same-machine exception below).
+- Files of the owner that the session can write are trusted as they stand: `peer-tools`, `peer-readonly`, `confirm-patterns`, `confirm-deny` and the marks `.chat` and `.peer`; a removed `.chat` switches the confirmation guard off.
+  A command the guard's patterns do not recognise, such as a direct call of the code host's merge API with `curl`, is not stopped.
+  Neither is protected while the session and the bridge share an operating-system user; the remedy is OS-level isolation.
+- Where the chat server or the edge runs on the same machine under reach of the session's user (for instance the user is in the `docker` group), a session can read the edge's token and forge a press; that is a consciously accepted risk, and the recommendation is to run agents in a sandbox or inside a container.
+  `aimost setup --check` is to warn about it (change `owner-word-forgery`).
 - A message of another session on the same machine does not set the peer mark.
 - The guards fail open: with no marks directory, a missing mark or an unreadable one, the call passes.
 - The Codex gaps of section 6.
