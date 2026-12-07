@@ -38,7 +38,7 @@
 
 ## 8. Documents
 - [x] `SECURITY.md` and `docs/authority.md` section 7: the swapped-context hole and the option-number hole are closed; `docs/authority.md` section 4 and its sequence diagram show the card by the edge; the backlog line of 2026-12-07 about edge cards goes.
-- [ ] At archive the deltas move into the canon; the version note says to update the bridge and the edge together.
+- [x] At archive the deltas move into the canon; the version note says to update the bridge and the edge together.
 - Verify: `AIMOST_IT=0 python3 -m unittest tests.test_openspec_shape tests.test_glossary tests.test_prose_lines` — green.
 
 ## 9. Whole suite

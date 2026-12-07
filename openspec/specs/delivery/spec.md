@@ -583,6 +583,7 @@ Test: `tests/test_trace.py` (Redact)
 - **WHEN** the current file reaches the cap
 - **THEN** it becomes the first rotated file, the next record starts a new one, and the total stays within three files of the cap
 Test: `tests/test_trace.py` (Rotation)
+
 ### Requirement: A [harness adapter](../../../docs/glossary.md#adapter) owns the way its sessions launch
 A harness [adapter](../../../docs/glossary.md#adapter) is named knowledge of one coding-agent harness: given a role name it returns the command that resumes that role's session (and the directory to run it in), and — only when the harness can say it — whether the session is live, which sessions of the harness are live, and how a live idle one is told to read its inbox.
 The interface names what the bridge needs from a harness as capabilities, each one optional function: the state of the role's session (`live`, `sessions`), delivery to a live idle session (`nudge`), bringing back a closed one (`wake`), finding which harness session the role is (`find`), and the hint of how the owner starts it by hand (`hint`); a function an adapter does not have is a shape of its harness, never a failure.
@@ -815,6 +816,7 @@ Test: `tests/test_wake_cli.py` (Refusals, Migration)
 - **WHEN** the registry file is still the line format (passing the shape gate above), and a role with unread events is listed in it
 - **THEN** the role wakes as today; the first `aimost wake add` migrates the file in place, keeping every entry's meaning, including a legacy `cmd`'s shell text under `sh -c`
 Test: `tests/test_wake_registry.py` (LegacyFormat)
+
 ### Requirement: The idle wake is sent through a local courier, not a model
 The dispatcher SHALL wake a live idle session by running `claude -p` against the courier, a [bridge](../../../docs/glossary.md#bridge)-side server that stands in for the model: it listens on the loopback interface only, in a thread of the dispatcher, on a random port written to a settings file of its own (mode 0600, one per dispatcher process, so a second process never rewrites the file of the running one) with a dummy key, and answers one scripted turn — load the `SendMessage` tool when the tool list lacks it, send the message the dispatcher asked for to the named session, and end with `done`, or with `error: …` when the tool result's `success` is not true.
 The harness process itself executes the tool, so the message carries the harness's own sender authentication.
@@ -1052,3 +1054,12 @@ Test: `tests/test_hooks.py` (GuardSeam.test_the_harness_flag_names_the_adapter)
 - **WHEN** the existing peer-guard, confirm-guard and turn-origin tests run against the bundled `claude` adapter's facts
 - **THEN** they pass unchanged
 Test: `tests/test_hooks.py` (PeerGuard, ConfirmGuard), `tests/test_turn_origin.py`
+
+### Requirement: An edge card is read as its requester's own post
+The *[bridge](../../../docs/glossary.md#bridge)* SHALL read a post of the *[edge account](../../../docs/glossary.md#edge-account)* that carries `aimost_card` with a `requester` among its own *bots* as that *[bot](../../../docs/glossary.md#bot)*'s own question or confirmation post — for answers, cancellations, redraws and the registry — and MUST NOT route it as a message to any role.
+A post of the *edge account* with `aimost_card` naming another *bot* SHALL be ignored, and a post of any other author that carries `aimost_card` SHALL be an ordinary post.
+
+#### Scenario: the edge's card in the owner's direct message
+- **WHEN** the *[edge](../../../docs/glossary.md#edge)* publishes a question *[card](../../../docs/glossary.md#card)* for the role's *bot* in the *[owner](../../../docs/glossary.md#owner)*'s direct message with that *bot*
+- **THEN** no inbox gets a `message` for it, and a press on it reaches the role as an `answer`
+Test: NEW — `tests/test_link.py` (EdgeCards.test_an_edge_card_is_not_a_message, EdgeCards.test_an_edge_card_of_another_bot_is_ignored)

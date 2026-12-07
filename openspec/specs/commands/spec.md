@@ -217,6 +217,7 @@ The dispatcher's wake message ends with the word `/inbox`; that word is guarante
 - **WHEN** a session woken by the dispatcher types `/inbox` on a machine where only the plugin was installed
 - **THEN** the command exists, resolves the session's own role and brings the unread events with one ack
 Test: `tests/test_plugin.py` — the shipped `commands/inbox.md` names the command and the exact `aimost inbox unread … --ack` line.
+
 ### Requirement: `/user invite` is an edge command that forms an admin request
 `/user invite <login> --email <address> --role member --channel <channel> [--channel …]` SHALL be an `edge` [command kind](../../../docs/glossary.md#command-kind) of the [trigger](../../../docs/glossary.md#trigger) `user`, open to `owner` and `person`, whose handler forms a `user-invite` admin request itself: the origin is the user the callback carried, the team is the team of the channel the command was typed in, and the answer to the caller says "recorded", the request's post id and that a confirmer has 15 minutes.
 Every flag SHALL be required except `--channel`; a flag given twice other than `--channel`, an unknown flag and a missing value SHALL be answered with the usage line and record nothing.
@@ -260,3 +261,18 @@ Test: `tests/test_link.py` (Trace.test_a_command_post_by_a_bot_is_not_run), `tes
 - **WHEN** the edge account writes a command post for a bot of the owner
 - **THEN** it is verified and run as before
 Test: `tests/test_link.py` (Trace.test_the_edges_own_command_post_runs, Trace.test_the_edges_bridge_command_runs_and_replies)
+
+### Requirement: `/agent card` carries a bot's card request to the edge
+The registry SHALL have `/agent card <request post id>`, an `edge` command open to `peer` only, so that a *[person](../../../docs/glossary.md#person)*'s `/agent help` does not list it; its handler is the *[card](../../../docs/glossary.md#card)* request of the *[edge](../../../docs/glossary.md#edge)* spec.
+The *[bridge](../../../docs/glossary.md#bridge)* SHALL call it with the role's *[bot](../../../docs/glossary.md#bot)* through the chat server's command API, naming the team, in the channel of the request post, and SHALL read the *card*'s id from the command's answer.
+No slash command is registered anew: the subcommand belongs to the existing `/agent`.
+
+#### Scenario: a person calls it
+- **WHEN** a person calls `/agent card <some post id>`
+- **THEN** refused as not open to them, no *card*
+Test: NEW — `tests/test_commands.py` (Registry.test_agent_card_is_for_bots_only)
+
+#### Scenario: a bot calls it from its direct message
+- **WHEN** a role's *bot* calls `/agent card <id>` in its direct message with the *[owner](../../../docs/glossary.md#owner)*, naming the team
+- **THEN** the chat server calls the *edge*, and the *bot* gets `card <post id>` back
+Test: NEW — `tests/test_edge_it.py` (EdgeCardsOnTheServer.test_a_bot_asks_and_the_edge_publishes)
