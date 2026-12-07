@@ -411,7 +411,8 @@ class Poster:
                 raise
             raise PostError(f"post {pid} not found or closed to bot {self.role}")
         meta = attest.card_of(old, self.edge_id())
-        if not (meta and meta["requester"] == self.me["id"]
+        legacy = not meta and self._own(old)      # a question the bot drew itself before the edge published cards
+        if not ((legacy or (meta and meta["requester"] == self.me["id"]))
                 and (not self.relay or (old.get("props") or {}).get("agent") == self.role)):
             raise PostError(f"post {pid} was not asked for by bot {self.role}" +
                             (f" (relay {self.relay} posts for many sessions — only this one's question)" if self.relay
@@ -427,6 +428,12 @@ class Poster:
             askstore.ask_record(self.role, {"q": q, "state": "answered"})
             raise PostError(f"question {q} is already fully answered — nothing to cancel")
         why = self.check(textcheck.Draft(why, plain=True)).message
+        if legacy:                                 # its presses count no more; closing it is the bot's own edit
+            patch = questions.cancelled_patch(old, why, by=self.role)
+            self.api("PUT", f"/posts/{pid}/patch", patch)
+            askstore.ask_record(self.role, {"q": q, "post": pid, "state": "cancelled",
+                                            "cancelled_at": patch["props"][P("cancelled")]["at"], "why": why})
+            return [f"question {q} cancelled ({self.conn['NAME']}, post {pid}): {why}"]
         try:
             cardreq.change(self.api, self.conn, old, {"kind": "close", "outcome": "cancelled", "why": why},
                            props=self._props())

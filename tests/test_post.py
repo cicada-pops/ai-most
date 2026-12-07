@@ -471,6 +471,26 @@ class EdgeAsks(ChatWorld, IsolatedTest):
         self.assertEqual([c["command"].split()[1] for c in self.commands_seen], ["card", "card"], "ask, then close")
         self.assertEqual(self.requests(), [])
 
+    def test_a_question_the_bot_drew_before_the_update_is_cancelled_by_the_bot(self):
+        q = "ask-0ld0ld01"
+        pid = self.chat.post(self.dm, self.bot, "❓ old question\n_Answered 0 of 1._",
+                             props={"aimost_question": q, "aimost_ask": {"parts": [{"title": "Old?", "options": ["yes", "no"]}]},
+                                    "attachments": [{"title": "1. Old?", "actions": [{"id": "p1o1", "name": "yes"}]}]})
+        askstore.ask_record("deployer", {"q": q, "post": pid, "state": "open"})
+        out = self.poster().cancel(q, "moot")
+        self.assertIn("cancelled", out[0])
+        got = self.chat.posts[pid]
+        self.assertTrue(got["message"].startswith("⏹ Question cancelled: moot"), got["message"])
+        self.assertEqual(self.buttons(got), {})
+        self.assertEqual(askstore.asks("deployer")[q]["state"], "cancelled")
+        self.assertEqual(self.commands_seen, [], "no card request for a card the edge never drew")
+
+    def test_another_bots_old_question_is_not_cancelled(self):
+        pid = self.chat.post(self.dm, self.rogue, "❓ q", props={"aimost_question": "ask-0ther001"})
+        with self.assertRaises(post.PostError) as e:
+            self.poster().cancel(pid, "moot")
+        self.assertEqual(e.exception.code, 3)
+
     def test_the_edge_down_refuses_a_question(self):
         self.edge_down()
         with self.assertRaises(post.PostError) as e:
