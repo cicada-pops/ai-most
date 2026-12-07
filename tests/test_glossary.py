@@ -3,7 +3,8 @@ owning-definition target exists, and every entry is actually linked from somewhe
 
 The archive is exempt: archived changes freeze wording and paths at close-out time.
 
-A change's prose files (proposal, design, each spec delta; not tasks.md) must link a glossary term at its first use."""
+A change's prose files (proposal, design, each spec delta; not tasks.md) must link a glossary term at its first use
+and set every later use in italics (``*edge*``), so that a term reads as a term and not as the everyday word."""
 import os
 import re
 import unittest
@@ -82,6 +83,82 @@ def first_use_misses(text, terms, exempt=EXEMPT_FIRST_USE):
     return sorted(misses, key=lambda m: m[1])
 
 
+def _italic(line, start, end):
+    """The span is wrapped in single ``*`` or ``_`` (italics; ``**bold**`` is not)."""
+    before = line[start - 1] if start > 0 else ""
+    before2 = line[start - 2] if start > 1 else ""
+    after = line[end] if end < len(line) else ""
+    after2 = line[end + 1] if end + 1 < len(line) else ""
+    return before != "" and before in "*_" and before2 != before and after == before and after2 != after
+
+
+GLOSSARY_LINK = re.compile(r"\[[^\]]*\]\([^)]*glossary\.md#[^)]+\)")
+
+
+def _term_pattern(term):
+    """A whole word, not a part of a hyphenated one (``co-owner`` is not a use of ``owner``)."""
+    return re.compile(r"(?<![\w-])%s(?:s|es)?(?![\w-])" % re.escape(term).replace(r"\ ", r"\s+"), re.I)
+
+
+def _italic_targets(text, terms, exempt):
+    """Terms whose plain uses must be italic: linked to the glossary in this file and not everyday English."""
+    return [t for t in sorted(terms, key=len, reverse=True)
+            if t.lower() not in exempt and "glossary.md#" + _anchor(t) + ")" in text]
+
+
+def italic_misses(text, terms, exempt=EXEMPT_FIRST_USE):
+    """[(what, line)] for a glossary link or a use of a linked term in prose that is not in italics."""
+    misses = []
+    raw = text.split("\n")
+    lines = _prose_only(text)
+    for i, line in enumerate(raw):
+        if lines[i] == "" and line.strip():
+            continue  # fence, heading or Test line
+        for m in GLOSSARY_LINK.finditer(line):
+            if not _italic(line, m.start(), m.end()):
+                misses.append((m.group(0), i + 1))
+    for term in _italic_targets(text, terms, exempt):
+        pat = _term_pattern(term)
+        for i, line in enumerate(lines):
+            for m in pat.finditer(line):
+                if not _italic(line, m.start(), m.end()):
+                    misses.append((term, i + 1))
+            lines[i] = pat.sub(lambda m: " " * len(m.group(0)), line)
+    return sorted(misses, key=lambda m: m[1])
+
+
+def italicize(text, terms, exempt=EXEMPT_FIRST_USE):
+    """``italic_misses`` fixed: glossary links and plain uses of linked terms wrapped in ``*``."""
+    targets = [(_term_pattern(t)) for t in _italic_targets(text, terms, exempt)]
+    out, fenced = [], False
+    token = re.compile(r"(`[^`]*`|\[[^\]]*\]\([^)]*\))")
+    for line in text.split("\n"):
+        if line.lstrip().startswith(("```", "~~~")):
+            fenced = not fenced
+        if fenced or line.lstrip().startswith(("```", "~~~", "#")) or re.match(r"\s*(?:[-*]\s+)?\**Test:", line):
+            out.append(line)
+            continue
+        parts = token.split(line)
+        for k, part in enumerate(parts):
+            if k % 2:
+                if GLOSSARY_LINK.fullmatch(part):
+                    parts[k] = "\0" + part + "\0"
+                continue
+            spans = []
+            for pat in targets:
+                for m in pat.finditer(part):
+                    if not any(a < m.end() and m.start() < b for a, b in spans):
+                        spans.append((m.start(), m.end()))
+            for a, b in sorted(spans, reverse=True):
+                part = part[:a] + "\0" + part[a:b] + "\0" + part[b:]
+            parts[k] = part
+        joined = "".join(parts)
+        # a span already in single italics keeps them; otherwise the marker becomes *
+        joined = re.sub(r"(?<![*_])([*_])\0([^\0]*)\0\1(?![*_])", r"\1\2\1", joined)
+        out.append(joined.replace("\0", "*"))
+    return "\n".join(out)
+
+
 def _change_prose_files():
     base = os.path.join(ROOT, "openspec", "changes")
     for dirpath, dirnames, filenames in os.walk(base):
@@ -157,6 +234,18 @@ class Glossary(unittest.TestCase):
         self.assertEqual(problems, [], "\n" + "\n".join(problems))
 
 
+    def test_terms_are_italic_in_open_changes(self):
+        terms = _glossary_terms(self.glossary)
+        problems = []
+        for path in sorted(_change_prose_files()):
+            with open(path, encoding="utf-8") as fh:
+                text = fh.read()
+            for what, line in italic_misses(text, terms):
+                problems.append("%s:%d: '%s' is not in italics" % (os.path.relpath(path, ROOT), line, what))
+        self.assertEqual(problems, [], "\n" + "\n".join(problems)
+                         + "\nfix: python3 tests/test_glossary.py --italicize <file>…")
+
+
 class FirstUse(unittest.TestCase):
     TERMS = ["edge", "edge account", "request card", "card", "owner"]
     LINK = "[edge](../docs/glossary.md#edge)"
@@ -201,5 +290,66 @@ class FirstUse(unittest.TestCase):
         self.assertEqual(found, ["openspec/changes/c/proposal.md", "openspec/changes/c/specs/x/spec.md"])
 
 
+class Italics(unittest.TestCase):
+    TERMS = ["edge", "edge account"]
+    LINK = "*[edge](../docs/glossary.md#edge)*"
+
+    def misses(self, text):
+        return italic_misses(text, self.TERMS)
+
+    def test_plain_use_fails(self):
+        self.assertEqual(self.misses("the %\nthe edge again\n".replace("%", self.LINK)), [("edge", 2)])
+
+    def test_plain_link_fails(self):
+        self.assertEqual(self.misses("the [edge](../docs/glossary.md#edge)\n"),
+                         [("[edge](../docs/glossary.md#edge)", 1)])
+
+    def test_italic_uses_pass(self):
+        self.assertEqual(self.misses("the %s\nthe *edge* and the _edges_\n" % self.LINK), [])
+
+    def test_bold_is_not_italic(self):
+        self.assertEqual(self.misses("the %s\nthe **edge**\n" % self.LINK), [("edge", 2)])
+
+    def test_unlinked_term_is_left_to_first_use_check(self):
+        self.assertEqual(self.misses("the edge\nthe edge\n"), [])
+
+    def test_longer_term_claims_its_words(self):
+        text = "*[edge account](../docs/glossary.md#edge-account)* %s\n*edge account* and *edge*\n" % self.LINK
+        self.assertEqual(self.misses(text), [])
+
+    def test_code_heading_and_test_line_are_not_prose(self):
+        text = "%s\n# The edge\n`edge` here\n```\nedge\n```\nTest: edge\n" % self.LINK
+        self.assertEqual(self.misses(text), [])
+
+    def test_exempt_term_is_skipped(self):
+        self.assertEqual(italic_misses("*[person](../docs/glossary.md#person)* a person\n", ["person"]), [])
+
+    def test_italicize_fixes_and_is_idempotent(self):
+        text = ("The [edge](../docs/glossary.md#edge) and the [edge account](../docs/glossary.md#edge-account).\n"
+                "- **WHEN** the edge account asks, the *edge* and edges answer; `edge` stays\n# The edge\n")
+        fixed = italicize(text, self.TERMS)
+        self.assertEqual(fixed, "The *[edge](../docs/glossary.md#edge)* and the *[edge account]"
+                                "(../docs/glossary.md#edge-account)*.\n- **WHEN** the *edge account* asks, the *edge* "
+                                "and *edges* answer; `edge` stays\n# The edge\n")
+        self.assertEqual(self.misses(fixed), [])
+        self.assertEqual(italicize(fixed, self.TERMS), fixed)
+
+    def test_hyphenated_word_is_not_a_use(self):
+        self.assertEqual(self.misses("%s\nan edge-side check and a co-edge\n" % self.LINK), [])
+
+
 if __name__ == "__main__":
-    unittest.main()
+    import sys
+    if sys.argv[1:2] == ["--italicize"]:
+        with open(GLOSSARY, encoding="utf-8") as fh:
+            _terms = _glossary_terms(fh.read())
+        for _path in sys.argv[2:]:
+            with open(_path, encoding="utf-8") as fh:
+                _old = fh.read()
+            _new = italicize(_old, _terms)
+            if _new != _old:
+                with open(_path, "w", encoding="utf-8") as fh:
+                    fh.write(_new)
+                print("italicized", _path)
+    else:
+        unittest.main()
