@@ -819,6 +819,23 @@ class EdgeCards(World):
         self.assertIn("changed by someone other than the edge", r["ephemeral_text"])
         self.assertEqual(len(self.records()), 1)
 
+    def test_a_done_mark_once_set_is_not_rewritten(self):
+        from aimost import edgecards
+        e = self.edge()
+        card = self.two_part_card(e)
+        ctx2 = self.part_ctx(card, 2)
+        marks = json.loads(json.dumps(self.mm.posts[card["id"]]["props"].get("aimost_answers") or {}))
+        marks["1"] = dict(self.DONE, option=1)
+        self.plugin_writes(card, marks)                                 # the plugin marks part 1 done
+        self.assertTrue(edgecards.unedited(e, self.mm.posts[card["id"]]))
+        marks = json.loads(json.dumps(marks))
+        marks["1"]["option"] = 2                                        # someone swaps the option of that done mark
+        self.plugin_writes(card, marks, edit_at=666666)
+        self.assertFalse(edgecards.unedited(e, self.mm.posts[card["id"]]))
+        code, r = e.handle_action({"user_id": "UA", "post_id": card["id"], "trigger_id": "T", "context": ctx2})
+        self.assertIn("changed by someone other than the edge", r["ephemeral_text"])
+        self.assertEqual(len(self.records()), 0)
+
     def hit_part(self, e, card, part, option):
         return e.handle_action({"user_id": "UA", "post_id": card["id"], "trigger_id": "T",
                                 "context": self.part_ctx(card, part, option)})

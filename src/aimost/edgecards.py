@@ -183,17 +183,12 @@ def remember_edit(edge: "Edge", post_id: str, edit_at: int, post: Optional[dict]
 
 
 def _only_done_marks_added(was: dict, now: dict) -> bool:
-    """``now`` differs from ``was`` only by entries a plugin marked ``done``: none removed, no answer the edge took altered."""
-    if any(k not in now for k in was):
+    """``now`` differs from ``was`` only by new entries a plugin marked ``done``: an entry once written — an answer the
+    edge took or an earlier ``done`` mark — is neither removed nor changed (a reader takes the option from the card when
+    the plugin's reply names only the person)."""
+    if any(k not in now or now[k] != v for k, v in was.items()):
         return False
-    for k, v in now.items():
-        if k in was and was[k] == v:
-            continue
-        if not (isinstance(v, dict) and v.get("done")):
-            return False
-        if k in was and not (isinstance(was[k], dict) and was[k].get("done")):
-            return False                      # a done mark does not rewrite another part's answer
-    return True
+    return all(isinstance(v, dict) and v.get("done") for k, v in now.items() if k not in was)
 
 
 def unedited(edge: "Edge", post: dict) -> bool:
@@ -207,8 +202,11 @@ def unedited(edge: "Edge", post: dict) -> bool:
         return True
     snap = d["snaps"].get(pid)
     now = _answers(post)
-    return bool(snap and snap.get("content") == _content_hash(post) and now != (snap.get("answers") or {})
-                and _only_done_marks_added(snap.get("answers") or {}, now))
+    ok = bool(snap and snap.get("content") == _content_hash(post) and now != (snap.get("answers") or {})
+              and _only_done_marks_added(snap.get("answers") or {}, now))
+    if ok:
+        remember_edit(edge, pid, at, post)   # the marks seen are now fixed: a later change of one is an edit
+    return ok
 
 
 def write(edge: "Edge", post_id: str, message: Optional[str], props: dict) -> dict:
