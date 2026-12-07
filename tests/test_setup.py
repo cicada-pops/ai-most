@@ -272,6 +272,19 @@ class GuardCheck(IsolatedTest):
         self.assertEqual(bad, 0, out)
         self.assertFalse([x for x in out if "peer-tools" in x], out)
 
+    def test_an_unreadable_api_plugins_is_named(self):
+        cfg = self.tmp / "config"
+        cfg.mkdir(exist_ok=True)
+        (cfg / "api-plugins").mkdir()
+        bad, out = self.lines()
+        self.assertEqual(bad, 1, out)
+        self.assertTrue(any("api-plugins" in x and str(cfg / "api-plugins") in x for x in out), out)
+        (cfg / "api-plugins").rmdir()
+        self.assertEqual(self.lines()[0], 0, "a missing file allows no plugin")
+        (cfg / "api-plugins").write_text("ai-playbooks\n")
+        bad, out = self.lines()
+        self.assertEqual(bad, 0, out)
+
 
 if __name__ == "__main__":
     unittest.main()

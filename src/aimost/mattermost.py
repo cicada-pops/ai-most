@@ -11,7 +11,7 @@ import os
 import urllib.error
 import urllib.request
 import uuid
-from typing import Callable, Optional
+from typing import Callable, Optional, Tuple
 
 from .connections import Connection
 
@@ -30,6 +30,31 @@ def api(conn: Connection, method: str, path: str, body: object = None, token: Op
         headers={"Authorization": "Bearer " + (token or conn.get("BOT_TOKEN", "")), "Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=_timeout()) as r:
         return json.loads(r.read() or b"null")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect is an answer, not a road: the bot's token goes only where the caller named."""
+
+    def redirect_request(self, *a, **k):
+        return None
+
+
+def raw(conn: Connection, method: str, path: str, body: Optional[bytes], content_type: str, token: str,
+        timeout: float) -> Tuple[int, bytes]:
+    """One request to ``<server><path>`` (not under ``/api/v4``: a plugin's routes are ``/plugins/<id>/…``); returns
+    ``(status, body)`` for any HTTP status. Raises ``URLError``/``OSError`` when there is no answer."""
+    headers = {"Authorization": "Bearer " + token}
+    if body is not None:
+        headers["Content-Type"] = content_type
+    req = urllib.request.Request(conn["URL"].rstrip("/") + path, method=method, data=body, headers=headers)
+    try:
+        with urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, e.read()
+        finally:
+            e.close()
 
 
 def upload(conn: Connection, channel_id: str, path: str, token: str) -> str:
