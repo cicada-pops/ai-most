@@ -16,3 +16,7 @@
 ## 3. Command registry print mode names a real team id
 - [x] `aimost commands register` without `--create` resolves the team id when `AIMOST_MM_TOKEN` + a url are set and says on stderr when the printed value is only the team name.
 - Verify: `python3 -m unittest tests.test_commands -v` (RegisterCli).
+
+## 4. Documents
+- [ ] The document that tells an owner how to connect Telegram mentions (README or `docs/`) describes the pairing and the re-check of access.
+- Verify: `AIMOST_IT=0 python3 -m unittest tests.test_glossary tests.test_prose_lines` — green.
