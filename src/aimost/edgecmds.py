@@ -29,7 +29,7 @@ import urllib.error
 import urllib.parse
 from typing import TYPE_CHECKING, List, Optional
 
-from . import heartbeat
+from . import edgecards, heartbeat
 from .commands import Call, Command, owned_bots, register
 from .names import P
 
@@ -665,6 +665,8 @@ register(Command("bot-token", "", "edge", "issue or revoke your bot's token or b
 register(Command("agent", "status", "edge", "state of your roles (or one), from the bridge heartbeat", "[role]",
                  handler=_status))
 register(Command("agent", "who", "edge", "your roles with state and unread count", handler=agent_who))
+register(Command("agent", "card", "edge", "a bot's request for the edge's own confirmation or question card",
+                 "<request post id>", who=("peer",), handler=lambda call: edgecards.serve(call), min_args=1))
 register(Command("agent", "waiting", "bridge", "the “Waiting for you” list"))
 register(Command("agent", "mute", "bridge", "mute the role in this thread", "<role>", role_arg=0))
 register(Command("agent", "follow", "bridge", "the role follows this thread again", "<role>", role_arg=0))

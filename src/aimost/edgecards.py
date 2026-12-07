@@ -1,0 +1,575 @@
+"""The edge draws the cards (spec: edge, "The edge publishes a card on its bot's request"; "No role's bot can change a card").
+
+A *card* is a confirmation or a question with buttons. It is a post of the edge account, because a button carries a hidden
+context that the chat server shows to nobody and the press callback does not say which button was pressed: whoever wrote the
+buttons decides what each of them means. A role's bot therefore never draws one. It posts a short *card request*
+(``aimost_card_request``: kind ``confirm`` | ``ask`` | ``close`` | ``redraw``) as itself and calls the existing slash command
+``/agent card <request post id>`` with the same bot; the chat server calls the edge, which reads the request from the server,
+checks it, draws the card, publishes it in the request's channel and thread and answers ``card <post id>``. A refused request
+is answered ``refused: <reason>``.
+
+What the edge checks of a request: the caller is a bot and the request post's author is that caller; the post is in the channel
+the command was called in, not deleted, at most 60 seconds old and not served before (the served ids are kept a day); the
+content passes the checks the bridge uses (``confirm_spec.check``, ``questions.check``), and the addressees are people the
+server knows, not bots. ``close`` and ``redraw`` act only on a card of the edge whose requester is the caller.
+
+A card's buttons are signed with a key only the edge holds (``EDGE_CARD_SECRET``, else derived from ``EDGE_MASTER``; never
+``EDGE_SECRET``, which a session can read) and carry the card's nonce, which ``aimost_card`` repeats. A press counts only on a
+post of the edge account whose ``edit_at`` is the one the edge's own last write left: every write the edge makes to its card
+goes through the posts API and its ``edit_at`` is kept (``<data dir>/edge-cards.json``). With the server's default permissions
+a bot cannot edit or delete another account's post; ``aimost setup --check`` fails on a bot that could.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import time
+import urllib.error
+from pathlib import Path
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
+
+from . import attest, confirm, confirm_spec, questions
+from .names import P
+
+if TYPE_CHECKING:  # pragma: no cover
+    from .commands import Call
+    from .edge import Edge
+
+REQUEST_MAX_AGE_MS = 60_000
+SERVED_KEEP_MS = 86_400_000
+EDITS_KEEP = 5000
+KINDS = ("confirm", "ask", "close", "redraw")
+DECLINE = "🚫 Decline"
+ASK_ABOUT = "❓"
+NOT_A_CARD = "This card was not drawn by the edge — your press does not count."
+EDITED = "This card was changed by someone other than the edge — your press does not count."
+ANSWERED = "This confirmation has already been answered."
+DECLINED_TEXT = "🚫 The question was declined — the answer is not taken. If it still matters, write in the thread."
+CARD_BUTTON_KINDS = (None, "confirm", "discuss", "decline", "ask-about")   # a button of a card (no kind — a part's button)
+
+
+class Refused(Exception):
+    """A request the edge does not serve; the text goes to the bot that asked."""
+
+
+# ── the edge-only key ────────────────────────────────────────────────────────────────────────────────────────────────────
+def card_key(edge: "Edge") -> str:
+    """The key that signs the buttons of cards: ``EDGE_CARD_SECRET``, else derived from ``EDGE_MASTER``. Never
+    ``EDGE_SECRET``: a session may read that one. "" — the edge has none, and draws no card."""
+    if edge.card_secret:
+        return edge.card_secret
+    if edge.master:
+        return hmac.new(edge.master.encode(), b"card", hashlib.sha256).hexdigest()
+    return ""
+
+
+def _canon(ctx: dict) -> bytes:
+    return ("card|" + json.dumps({k: v for k, v in ctx.items() if k != "csig"}, sort_keys=True, ensure_ascii=False,
+                                 separators=(",", ":"))).encode()
+
+
+def sign(edge: "Edge", ctx: dict) -> str:
+    return hmac.new(card_key(edge).encode(), _canon(ctx), hashlib.sha256).hexdigest()
+
+
+def seal(edge: "Edge", atts: List[dict], nonce: str) -> List[dict]:
+    """The attachments with each of the edge's own buttons carrying the card's nonce and a signature of its context. A
+    plugin's buttons (another URL) are left as the plugin gave them."""
+    for att in atts:
+        for a in att.get("actions") or []:
+            i = a.get("integration") or {}
+            if i.get("url") != edge.action_url:
+                continue
+            ctx = dict(i.get("context") or {}, card=nonce)
+            ctx["csig"] = sign(edge, ctx)
+            i["context"] = ctx
+    return atts
+
+
+def sealed(edge: "Edge", ctx: dict, meta: dict) -> bool:
+    """A button context the edge made for this card: its signature holds and it names the card's nonce."""
+    key = card_key(edge)
+    return bool(key and isinstance(ctx.get("csig"), str) and ctx.get("card") and ctx.get("card") == meta.get("nonce")
+                and hmac.compare_digest(ctx["csig"].encode(), sign(edge, ctx).encode()))
+
+
+# ── what the edge keeps: the requests it served and the last edit it made to each card ───────────────────────────────────
+def _file(edge: "Edge") -> Path:
+    return edge.data_dir / "edge-cards.json"
+
+
+def _load(edge: "Edge") -> dict:
+    try:
+        d = json.loads(_file(edge).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        d = {}
+    if not isinstance(d, dict):
+        d = {}
+    d.setdefault("served", {})
+    d.setdefault("edits", {})
+    return d
+
+
+def _save(edge: "Edge", d: dict) -> None:
+    now = int(time.time() * 1000)
+    d["served"] = {k: v for k, v in d["served"].items() if now - v < SERVED_KEEP_MS}
+    d["edits"] = dict(list(d["edits"].items())[-EDITS_KEEP:])
+    f = _file(edge)
+    f.parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(f"{f}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(d), encoding="utf-8")
+    os.replace(tmp, f)
+
+
+def remember_edit(edge: "Edge", post_id: str, edit_at: int) -> None:
+    d = _load(edge)
+    d["edits"].pop(post_id, None)
+    d["edits"][post_id] = int(edit_at or 0)
+    _save(edge, d)
+
+
+def unedited(edge: "Edge", post: dict) -> bool:
+    """The post's ``edit_at`` is the one the edge's own last write left (none written: the post was never edited)."""
+    return int(post.get("edit_at") or 0) == int(_load(edge)["edits"].get(post.get("id"), 0))
+
+
+def write(edge: "Edge", post_id: str, message: Optional[str], props: dict) -> dict:
+    """Every change to a card, through the posts API; the ``edit_at`` the server answers with is kept."""
+    body: dict = {"props": props}
+    if message is not None:
+        body["message"] = message
+    out = edge.api("PUT", f"/posts/{post_id}/patch", body) or {}
+    at = out.get("edit_at")
+    if not at:
+        at = (edge.api("GET", f"/posts/{post_id}") or {}).get("edit_at")
+    remember_edit(edge, post_id, at or 0)
+    return out
+
+
+# ── the request ──────────────────────────────────────────────────────────────────────────────────────────────────────────
+def _post(edge: "Edge", post_id: str, what: str) -> dict:
+    try:
+        return edge.api("GET", f"/posts/{post_id}") or {}
+    except urllib.error.HTTPError as e:
+        if e.code in (403, 404):
+            raise Refused(f"{what} not found")
+        raise
+
+
+def _people(edge: "Edge", logins, what: str, need: bool = False) -> List[str]:
+    out = []
+    for x in logins or []:
+        login = str(x).strip().lstrip("@")
+        if not login:
+            continue
+        try:
+            u = edge.api("GET", f"/users/username/{login}") or {}
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                raise Refused(f"{what} @{login} is not on the server")
+            raise
+        if u.get("is_bot"):
+            raise Refused(f"{what} @{login} is a bot — buttons are pressed by people")
+        out.append(login)
+    if need and not out:
+        raise Refused(f"no {what}")
+    return list(dict.fromkeys(out))
+
+
+def _label(req: dict, bot: dict) -> str:
+    a = (req.get("props") or {}).get("agent")
+    a = " ".join(a.split())[:64] if isinstance(a, str) else ""
+    return a or bot.get("username") or ""
+
+
+def _head(mention: List[str], bot: dict) -> str:
+    """The first line: who is told, and which bot asks — the chat shows the edge account as the author."""
+    return " ".join([f"@{u}" for u in mention] + [f"🗂 for @{bot.get('username') or '?'}"])
+
+
+def serve(call: "Call") -> str:
+    """``/agent card <request post id>`` → ``card <post id>`` or ``refused: <reason>``."""
+    try:
+        return "card " + _serve(call.edge, call)
+    except Refused as r:
+        call.edge.log(f"card: request {call.args[0] if call.args else '?'} refused: {r}")
+        return f"refused: {r}"
+
+
+def _serve(edge: "Edge", call: "Call") -> str:
+    if not card_key(edge):
+        raise Refused("the edge has no card key (EDGE_MASTER or EDGE_CARD_SECRET)")
+    rid = call.args[0]
+    req = _post(edge, rid, "the request")
+    if not call.caller.get("is_bot"):
+        raise Refused("a card is asked for by a bot")
+    if req.get("user_id") != call.user_id:
+        raise Refused("the request was written by another account than the caller")
+    if not call.channel_id or req.get("channel_id") != call.channel_id:
+        raise Refused("the request is not in the channel of the call")
+    if req.get("delete_at"):
+        raise Refused("the request is deleted")
+    if int(time.time() * 1000) - int(req.get("create_at") or 0) > REQUEST_MAX_AGE_MS:
+        raise Refused("the request is older than 60 seconds")
+    body = (req.get("props") or {}).get(attest.CARD_REQUEST)
+    if not isinstance(body, dict) or body.get("kind") not in KINDS:
+        raise Refused("the post is not a card request")
+    d = _load(edge)
+    if rid in d["served"]:
+        raise Refused("the request was served before")
+    d["served"][rid] = int(time.time() * 1000)
+    _save(edge, d)
+    bot = call.caller
+    if body["kind"] == "confirm":
+        return _confirm(edge, req, body, bot)
+    if body["kind"] == "ask":
+        return _ask(edge, req, body, bot)
+    return _change(edge, body, bot)
+
+
+def _publish(edge: "Edge", req: dict, message: str, props: dict) -> str:
+    post = {"channel_id": req["channel_id"], "message": message, "props": props}
+    if req.get("root_id"):
+        post["root_id"] = req["root_id"]
+    made = edge.api("POST", "/posts", post) or {}
+    remember_edit(edge, made["id"], made.get("edit_at") or 0)
+    return made["id"]
+
+
+def _meta(kind: str, ident: dict, bot: dict, req: dict, nonce: str, agent: str) -> dict:
+    return dict({"kind": kind, "requester": bot["id"], "request": req["id"], "agent": agent, "nonce": nonce,
+                 "at": int(time.time() * 1000)}, **ident)
+
+
+def _extra_buttons(edge: "Edge", ctx: dict, decline: bool, ask: bool) -> List[dict]:
+    acts = []
+    if decline:
+        acts.append({"id": "decline", "name": DECLINE, "type": "button",
+                     "integration": {"url": edge.action_url, "context": dict(ctx, kind="decline")}})
+    if ask:
+        acts.append({"id": "askabout", "name": ASK_ABOUT, "type": "button",
+                     "integration": {"url": edge.action_url, "context": dict(ctx, kind="ask-about")}})
+    return [{"text": "", "actions": acts}] if acts else []
+
+
+def _cards(v) -> List[dict]:
+    """The merge request lines the bridge's plugins gave, as strings only."""
+    out = []
+    for c in (v if isinstance(v, list) else [])[:confirm_spec.MRS_MAX]:
+        if isinstance(c, dict) and isinstance(c.get("ref"), str):
+            out.append({k: (str(c[k])[:300] if c.get(k) is not None else None) for k in
+                        ("ref", "url", "title", "state", "sha", "ci") if k in c})
+    return out
+
+
+def _confirm(edge: "Edge", req: dict, body: dict, bot: dict) -> str:
+    cid = body.get("id")
+    if not isinstance(cid, str) or not confirm.ID_RE.match(cid):
+        raise Refused("the confirmation id is eight hex digits")
+    spec, errs = confirm_spec.check(body.get("spec"))
+    if errs:
+        raise Refused("the description does not pass: " + "; ".join(errs[:3]))
+    to = _people(edge, body.get("to"), "who may press", need=True)
+    mention = _people(edge, body.get("mention"), "mentioned person")
+    agent, nonce = _label(req, bot), secrets.token_hex(8)
+    msg, atts = confirm.render_confirm_spec(cid, spec, _cards(body.get("cards")), agent, edge.action_url, {}, to=to)
+    ctx = {"kind": "confirm", "v": 2, "id": cid, "agent": agent, "to": to}
+    atts += _extra_buttons(edge, ctx, False, bool(body.get("ask_button")))
+    atts = seal(edge, atts, nonce)
+    props = {"attachments": atts, "agent": agent, P("confirm_request"): cid,
+             attest.CARD: _meta("confirm", {"id": cid}, bot, req, nonce, agent)}
+    return _publish(edge, req, _head(mention, bot) + "\n" + msg, props)
+
+
+def draw_question(edge: "Edge", q: str, spec: dict, answers: dict, agent: str, nonce: str, ask_button: bool,
+                  bot_name: str) -> Tuple[str, list]:
+    """The message and the sealed attachments of a question card, for the answers given so far."""
+    shown = {k: v for k, v in spec.items() if k != "mention"}
+    msg, atts = questions.render(q, shown, answers, agent, {}, edge.action_url)
+    if len(answers) < len(spec["parts"]):
+        atts += _extra_buttons(edge, {"q": q, "agent": agent, "to": spec.get("to")}, True, ask_button)
+    return _head(spec.get("mention") or [], {"username": bot_name}) + "\n" + msg, seal(edge, atts, nonce)
+
+
+def _ask(edge: "Edge", req: dict, body: dict, bot: dict) -> str:
+    q = body.get("q")
+    if not isinstance(q, str) or not q.startswith("ask-") or len(q) > 40 or any(c.isspace() for c in q):
+        raise Refused("the question id is ask-<hex>")
+    try:
+        spec = questions.check(questions.norm_rec(json.loads(json.dumps(body.get("spec")))))
+        for n, part in enumerate(spec["parts"], 1):
+            if part.get("actions"):
+                part["actions"] = questions.sink_actions(part["actions"], n)
+    except (questions.AskError, TypeError, ValueError, AttributeError, KeyError) as e:
+        raise Refused(f"the question does not pass: {e}"[:300])
+    spec["to"] = _people(edge, spec.get("to"), "addressee", need=True)
+    spec["mention"] = _people(edge, spec.get("mention"), "mentioned person")
+    agent, nonce = _label(req, bot), secrets.token_hex(8)
+    ask_button = bool(body.get("ask_button"))
+    msg, atts = draw_question(edge, q, spec, {}, agent, nonce, ask_button, bot.get("username") or "")
+    props = {"attachments": atts, "agent": agent, P("question"): q, P("ask"): spec,
+             attest.CARD: _meta("ask", {"q": q, "ask_button": ask_button}, bot, req, nonce, agent)}
+    relay = (req.get("props") or {}).get("relay")
+    if isinstance(relay, str) and relay:
+        props["relay"] = relay[:64]
+    return _publish(edge, req, msg, props)
+
+
+def _own_card(edge: "Edge", card_id, bot: dict) -> Tuple[dict, dict]:
+    """The edge's own card of this requester: (the post, its ``aimost_card``)."""
+    if not isinstance(card_id, str) or not card_id:
+        raise Refused("no card named")
+    post = _post(edge, card_id, "the card")
+    meta = attest.card_of(post, edge.me())
+    if not meta or meta["requester"] != bot["id"] or post.get("delete_at"):
+        raise Refused("not a card of the edge asked for by the caller")
+    return post, meta
+
+
+def _change(edge: "Edge", body: dict, bot: dict) -> str:
+    """``close`` (expired | cancelled) and ``redraw``: the edge writes its own card, nothing else is touched."""
+    post, meta = _own_card(edge, body.get("card"), bot)
+    props = dict(post.get("props") or {})
+    if body["kind"] == "close":
+        why = " ".join(str(body.get("why") or "").split())[:300]
+        outcome = body.get("outcome")
+        if outcome not in ("expired", "cancelled"):
+            raise Refused("close: the outcome is expired or cancelled")
+        if meta.get("kind") == "confirm":
+            if props.get(P("confirm")):
+                return post["id"]                          # pressed meanwhile: nothing to close
+            props["attachments"] = []
+            write(edge, post["id"], confirm.without_rule(post.get("message") or "") +
+                  ("\n\n⌛ expired without an answer" if outcome == "expired" else f"\n\n⏹ cancelled: {why}"), props)
+        else:
+            if props.get(P("cancelled")) or props.get(P("declined")):
+                return post["id"]
+            patch = questions.cancelled_patch(post, why or "cancelled", by=bot.get("username"))
+            write(edge, post["id"], patch["message"], patch["props"])
+        return post["id"]
+    if meta.get("kind") != "ask":
+        raise Refused("redraw: a question card")
+    spec = props.get(P("ask")) or {}
+    marks = props.get(P("answers")) or {}
+    answers = {k: {**({"option": m["option"]} if m.get("option") else {"text": m.get("text", "")}), "by": m["by"]}
+               for k, m in marks.items() if isinstance(m, dict) and m.get("by")}
+    msg, atts = draw_question(edge, meta["q"], spec, answers, meta.get("agent") or "", meta["nonce"],
+                              bool(meta.get("ask_button")), bot.get("username") or "")
+    props["attachments"] = atts
+    write(edge, post["id"], msg, props)
+    return post["id"]
+
+
+# ── a press on a card ────────────────────────────────────────────────────────────────────────────────────────────────────
+def press(edge: "Edge", body: dict):
+    """A button of a card: only the edge's own card, whose ``edit_at`` is the edge's last write, and a button the edge signed."""
+    from .edge import RETRY, gone_text
+    ctx = body.get("context") or {}
+    post_id = body.get("post_id")
+    if not post_id or not body.get("user_id"):
+        return 403, {"ephemeral_text": "aimost edge: foreign request"}
+    try:
+        post = edge.api("GET", f"/posts/{post_id}") or {}
+        me = edge.me()
+    except Exception as x:
+        edge.log(f"post {post_id}: not read ({type(x).__name__})")
+        return 200, {"ephemeral_text": RETRY}
+    meta = attest.card_of(post, me)
+    if not meta:
+        edge.log(f"press on {post_id}: not a card of the edge")
+        return 200, {"ephemeral_text": NOT_A_CARD}
+    if not sealed(edge, ctx, meta):
+        edge.log(f"press on {post_id}: the button is not one the edge signed for this card")
+        return 403, {"ephemeral_text": "aimost edge: foreign request"}
+    if not unedited(edge, post):
+        edge.log(f"press on {post_id}: the card was edited after the edge's last write — not recorded")
+        return 200, {"ephemeral_text": EDITED}
+    uid = body["user_id"]
+    user = edge.username(uid)
+    kind = ctx.get("kind")
+    props = dict(post.get("props") or {})
+    if kind == "confirm":
+        return _press_confirm(edge, post, props, ctx, uid, user)
+    if kind == "ask-about":
+        return _press_ask_about(edge, post, meta, ctx, body, user, ctx.get("to"))
+    spec = props.get(P("ask")) or {}
+    if not spec:
+        return 200, {"ephemeral_text": RETRY}
+    to = spec.get("to")
+    if to and user not in to:
+        verb = "decline it" if kind == "decline" else "answer it"
+        return 200, {"ephemeral_text": f"This question is for {', '.join('@' + x for x in to)}: only they may {verb}. "
+                                       "Write your opinion in the thread."}
+    if props.get(P("cancelled")):
+        return 200, {"ephemeral_text": gone_text(props[P("cancelled")])}
+    if props.get(P("declined")):
+        return 200, {"ephemeral_text": DECLINED_TEXT}
+    if kind == "discuss":
+        return _press_discuss(edge, post, props, uid, user)
+    if kind == "decline":
+        return _press_decline(edge, post, props, spec, meta, uid, user)
+    return _press_part(edge, post, props, spec, meta, ctx, body, uid, user)
+
+
+def _press_confirm(edge: "Edge", post: dict, props: dict, ctx: dict, uid: str, user: str):
+    from .edge import NOT_RECORDED
+    to = ctx.get("to")
+    if to and user not in to:
+        return 200, {"ephemeral_text": f"Confirmed by {' or '.join('@' + x for x in to)} — your press does not count. "
+                                       "Write your opinion in the thread."}
+    if props.get(P("confirm")):
+        return 200, {"ephemeral_text": ANSWERED}
+    rec = edge.record_press(post["id"], uid, user, "confirm", id=ctx["id"], answer=ctx["answer"])
+    if not rec:
+        return 200, {"ephemeral_text": NOT_RECORDED}
+    done = {"answer": ctx["answer"], "by": user, "user_id": uid, "id": ctx["id"], "at": rec["at"]}
+    props["attachments"], props[P("confirm")] = [], done
+    write(edge, post["id"], confirm.confirm_done(post.get("message") or "", done), props)
+    return 200, {}
+
+
+def _press_discuss(edge: "Edge", post: dict, props: dict, uid: str, user: str):
+    from .edge import NOT_RECORDED
+    dm = dict(props.get(P("discuss")) or {})
+    if uid in dm:
+        return 200, {"ephemeral_text": "The discussion is already open — in your DM with the session's bot."}
+    rec = edge.record_press(post["id"], uid, user, "discuss")
+    if not rec:
+        return 200, {"ephemeral_text": NOT_RECORDED}
+    dm[uid] = {"at": rec["at"], "by": user}
+    props[P("discuss")] = dm
+    write(edge, post["id"], None, props)
+    return 200, {"ephemeral_text": "💬 The discussion opens in your DM with the session's bot in a few seconds."}
+
+
+def _press_decline(edge: "Edge", post: dict, props: dict, spec: dict, meta: dict, uid: str, user: str):
+    from .edge import NOT_RECORDED
+    rec = edge.record_press(post["id"], uid, user, "answer", declined=True)
+    if not rec:
+        return 200, {"ephemeral_text": NOT_RECORDED}
+    props["attachments"] = []
+    props[P("declined")] = {"by": user, "user_id": uid, "at": rec["at"]}
+    shown = {k: v for k, v in spec.items() if k != "mention"}
+    head = post.get("message", "").split("\n", 1)[0]
+    write(edge, post["id"], f"{head}\n❓ {questions.title(shown) or meta.get('q')}\n\n🚫 declined — @{user}", props)
+    return 200, {}
+
+
+def _press_ask_about(edge: "Edge", post: dict, meta: dict, ctx: dict, body: dict, user: str, to):
+    if to and user not in to:
+        return 200, {"ephemeral_text": f"Only {', '.join('@' + x for x in to)} may ask about this card."}
+    from .edge import MOBILE_HINT
+    state = {k: v for k, v in ctx.items() if k not in ("secret", "sig", "csig")}
+    state.update(post_id=post["id"], kind="ask-about")
+    state["sig"] = edge.state_sig(state)
+    edge.api("POST", "/actions/dialogs/open", {
+        "trigger_id": body.get("trigger_id"), "url": edge.dialog_url,
+        "dialog": {"callback_id": "ask-about", "title": "Ask about this card", "submit_label": "Ask",
+                   "introduction_text": "Your question reaches the session as a question, not as an answer: the card "
+                                       "stays open.\n\n" + MOBILE_HINT,
+                   "state": json.dumps(state),
+                   "elements": [{"display_name": "Question", "name": "question", "type": "textarea",
+                                 "max_length": 2000}]}})
+    return 200, {"ephemeral_text": MOBILE_HINT}
+
+
+def _press_part(edge: "Edge", post: dict, props: dict, spec: dict, meta: dict, ctx: dict, body: dict, uid: str, user: str):
+    from .edge import MOBILE_HINT, NOT_RECORDED
+    try:
+        n = int(ctx["part"])
+        part = spec["parts"][n - 1]
+        if n < 1:
+            raise IndexError
+    except (KeyError, ValueError, IndexError, TypeError):
+        return 200, {"ephemeral_text": NOT_RECORDED}
+    if ctx.get("custom"):
+        state = {k: v for k, v in ctx.items() if k not in ("secret", "sig", "csig")}
+        state["post_id"] = post["id"]
+        state["sig"] = edge.state_sig(state)
+        edge.api("POST", "/actions/dialogs/open", {
+            "trigger_id": body.get("trigger_id"), "url": edge.dialog_url,
+            "dialog": {"callback_id": "custom", "title": f"{ctx['q']} · {part['title']}"[:24], "submit_label": "Answer",
+                       "introduction_text": (part["text"] + "\n\n" if part.get("text") else "") + MOBILE_HINT,
+                       "state": json.dumps(state),
+                       "elements": [{"display_name": "Answer", "name": "answer", "type": "textarea",
+                                     "max_length": 2000}]}})
+        return 200, {"ephemeral_text": MOBILE_HINT}
+    try:
+        m = int(ctx["option"])
+        if not 1 <= m <= len(part["options"]):
+            raise ValueError
+    except (KeyError, ValueError, TypeError):
+        return 200, {"ephemeral_text": NOT_RECORDED}
+    rec = edge.record_press(post["id"], uid, user, "answer", part=str(n), option=m)
+    if not rec:
+        return 200, {"ephemeral_text": NOT_RECORDED}
+    _answered(edge, post, props, spec, meta, str(n), {"option": m}, uid, user, rec)
+    return 200, {}
+
+
+def _answered(edge: "Edge", post: dict, props: dict, spec: dict, meta: dict, part: str, what: dict, uid: str, user: str,
+              rec: dict) -> None:
+    """The card shows the choice: the answers so far, the part redrawn, written by the edge through the posts API."""
+    marks = dict(props.get(P("answers")) or {})
+    marks[part] = dict(what, by=user, user_id=uid, at=rec["at"])
+    answers = {k: {**({"option": m["option"]} if m.get("option") else {"text": m.get("text", "")}), "by": m["by"]}
+               for k, m in marks.items() if isinstance(m, dict) and m.get("by")}
+    bot = edge.username(meta["requester"])
+    msg, atts = draw_question(edge, meta["q"], spec, answers, meta.get("agent") or "", meta["nonce"],
+                              bool(meta.get("ask_button")), bot)
+    props["attachments"], props[P("answers")] = atts, marks
+    write(edge, post["id"], msg, props)
+
+
+def dialog(edge: "Edge", st: dict, body: dict):
+    """The submission of a dialog the edge opened on a card: the typed answer of a part, or a question about the card."""
+    from .edge import NOT_RECORDED, RETRY, gone_text
+    post_id = st.get("post_id")
+    try:
+        post = edge.api("GET", f"/posts/{post_id}") or {}
+        me = edge.me()
+    except Exception as x:
+        edge.log(f"post {post_id}: not read ({type(x).__name__})")
+        return 200, {"errors": {"answer": RETRY}}
+    meta = attest.card_of(post, me)
+    if not meta or st.get("card") != meta.get("nonce"):
+        return 403, {}
+    props = dict(post.get("props") or {})
+    uid = body["user_id"]
+    user = edge.username(uid)
+    if not unedited(edge, post):
+        return 200, {"errors": {"answer": EDITED}}
+    sub = body.get("submission") or {}
+    if st.get("kind") == "ask-about":
+        to = (props.get(P("ask")) or {}).get("to") or st.get("to")
+        text = (sub.get("question") or "").strip()
+        if to and user not in to:
+            return 200, {"errors": {"question": f"only {', '.join('@' + x for x in to)} may ask about this card"}}
+        if not text:
+            return 200, {"errors": {"question": "empty question"}}
+        if not edge.record_press(post_id, uid, user, "question", text=text):
+            return 200, {"errors": {"question": NOT_RECORDED}}
+        return 200, {}
+    spec = props.get(P("ask")) or {}
+    if not spec:
+        return 200, {"errors": {"answer": RETRY}}
+    to = spec.get("to")
+    if to and user not in to:
+        return 200, {"errors": {"answer": f"the question is for {', '.join('@' + x for x in to)}"}}
+    if props.get(P("cancelled")):
+        return 200, {"errors": {"answer": gone_text(props[P("cancelled")])}}
+    if props.get(P("declined")):
+        return 200, {"errors": {"answer": DECLINED_TEXT}}
+    text = (sub.get("answer") or "").strip()
+    if not text:
+        return 200, {"errors": {"answer": "empty answer"}}
+    part = str(st["part"])
+    rec = edge.record_press(post_id, uid, user, "answer", part=part, text=text)
+    if not rec:
+        return 200, {"errors": {"answer": NOT_RECORDED}}
+    _answered(edge, post, props, spec, meta, part, {"text": text}, uid, user, rec)
+    return 200, {}

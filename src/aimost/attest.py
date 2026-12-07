@@ -18,6 +18,12 @@ A press record is the post's props ``aimost_press`` = {post, kind, user_id, by, 
 
 ``hash`` is the hash of the pressed post's text as the edge read it from the server at press time, ``author`` the id of that
 post's author — what the owner pressed on, not what a button says. Every reader goes through ``presses``.
+
+A *card* — a confirmation or a question with buttons — is a post of the edge account, never of a role's bot (spec: edge, "The
+edge publishes a card on its bot's request"): its props ``aimost_card`` = {kind ask|confirm, id | q, requester (the id of the
+bot that asked), request (the request post's id), agent, nonce, at}. A bot may change the props of its own posts but not those
+of another account, so what a card says about its buttons is the edge's. The record of a press on a card carries ``requester``
+too, and kind ``question`` (text) for the "❓" button; an ``answer`` record with ``declined: true`` and no option is a decline.
 """
 
 from __future__ import annotations
@@ -33,6 +39,8 @@ from . import mattermost, paths
 from .names import P
 
 PRESS = P("press")
+CARD = P("card")                    # props of a card the edge account published (below)
+CARD_REQUEST = P("card_request")    # props of the post a bot writes to ask the edge for a card
 _CACHE: Dict[tuple, str] = {}        # (connection, login, remembered id) → the id the server confirmed; this process only
 UNREACHABLE = "chat unreachable, retry later"
 TIMEOUT_S = 5.0
@@ -146,6 +154,21 @@ def is_press_post(post: dict, edge: str) -> bool:
     """A post that is a press record: it carries one and the edge account (its id) wrote it. The same shape from any other
     author is an ordinary post."""
     return bool(edge) and post.get("user_id") == edge and isinstance((post.get("props") or {}).get(PRESS), dict)
+
+
+def card_of(post: dict, edge: str) -> Optional[dict]:
+    """The ``aimost_card`` of a post when the edge account (its id) wrote it, else None: the same props on any other author's
+    post are an ordinary post's. A card names its requester; the readers check it against the bot they are."""
+    if not edge or post.get("user_id") != edge:
+        return None
+    card = (post.get("props") or {}).get(CARD)
+    return card if isinstance(card, dict) and isinstance(card.get("requester"), str) and card["requester"] else None
+
+
+def is_card(post: dict, edge: str, requester: str, kind: str = "") -> bool:
+    """A card of the edge account asked for by that bot (of this ``kind``, when one is given)."""
+    card = card_of(post, edge)
+    return bool(card and requester and card["requester"] == requester and (not kind or card.get("kind") == kind))
 
 
 def by_reader(conn: dict, token: str, timeout: float = TIMEOUT_S) -> Callable[..., object]:
