@@ -352,8 +352,7 @@ class Edge:
             if kind == "confirm":
                 body, rule = confirm.split_rule(message)
                 buttons = [[a.get("id"), a.get("name")] for att in (post.get("props") or {}).get("attachments") or []
-                           for a in att.get("actions") or [] if (a.get("integration") or {}).get("url") == self.action_url
-                           and a.get("id") in ("yes", "no")]
+                           for a in att.get("actions") or [] if a.get("id") in ("yes", "no")]   # not the "❓": the server hides the rest
                 fields = dict(fields, block=confirm.commands_list(body), rule=rule, buttons=buttons)
                 digest = attest.text_hash(body)
             else:

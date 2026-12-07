@@ -422,7 +422,8 @@ class PressRecords(World):
         e = self.edge()
         self.confirm_card()
         acts = [{"id": "yes", "name": "✅ Confirm", "type": "button", "style": "good", "integration": {"url": e.action_url}},
-                {"id": "no", "name": "❌ Cancel", "type": "button", "style": "danger", "integration": {"url": e.action_url}}]
+                {"id": "no", "name": "❌ Cancel", "type": "button", "style": "danger", "integration": {"url": e.action_url}},
+                {"id": "askabout", "name": "❓", "type": "button", "integration": {"url": e.action_url}}]
         self.mm.posts["CA"]["props"]["attachments"] = [{"actions": acts}]
         self.press(e, "CA", self.confirm_ctx(), user="UA")
         _, rec = self.rec()
