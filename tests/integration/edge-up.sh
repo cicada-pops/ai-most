@@ -50,12 +50,12 @@ EDGE_INVITE_OPEN_MAX=20     # a stand is reused: cards of a failed run stay open
 EDGE_INVITE_DAILY_MAX=100
 EOT
 # it.env is read by every test run: rewrite it in place (it may be a symlink), edge lines replaced, nothing else changed
-python3 - "$here/it.env" "$bid" "$master" "$secret" "$slash" "${AIMOST_IT_EDGE_PORT:-8068}" <<'PY'
+python3 - "$here/it.env" "$bid" "$master" "$secret" "$slash" "${AIMOST_IT_EDGE_PORT:-8068}" "$btok" <<'PY'
 import sys
-path, bid, master, secret, slash, port = sys.argv[1:]
+path, bid, master, secret, slash, port, btok = sys.argv[1:]
 keep = [ln for ln in open(path).read().splitlines() if not ln.startswith("AIMOST_IT_EDGE_")]
 keep += [f"AIMOST_IT_EDGE_URL=http://127.0.0.1:{port}", "AIMOST_IT_EDGE_PUBLIC=edge:8767", f"AIMOST_IT_EDGE_BOT_ID={bid}",
-         f"AIMOST_IT_EDGE_MASTER={master}", f"AIMOST_IT_EDGE_SECRET={secret}", f"AIMOST_IT_EDGE_SLASH_SECRET={slash}"]
+         f"AIMOST_IT_EDGE_TOKEN={btok}", f"AIMOST_IT_EDGE_LOGIN=edge", f"AIMOST_IT_EDGE_MASTER={master}", f"AIMOST_IT_EDGE_SECRET={secret}", f"AIMOST_IT_EDGE_SLASH_SECRET={slash}"]
 with open(path, "r+") as f:
     f.seek(0); f.write("\n".join(keep) + "\n"); f.truncate()
 PY

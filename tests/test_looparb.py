@@ -94,8 +94,24 @@ class Chain(unittest.TestCase):
         self.assertNotIn(P("loop_pause"), w.c.posts[root]["props"])
         x = {"user_id": w.a, "props": {}, "metadata": {"reactions": [{"user_id": w.ann}]}}
         self.assertTrue(looparb.Arbiter.touched(x, {w.a: {}}))
-        y = {"user_id": w.a, "props": {P("answers"): {"1": {"user_id": w.ann}}}}
-        self.assertTrue(looparb.Arbiter.touched(y, {w.a: {}}))
+        y = {"id": "Y", "user_id": w.a, "props": {P("answers"): {"1": {"user_id": w.ann}}}}
+        self.assertFalse(looparb.Arbiter.touched(y, {w.a: {}}), "a property a bot patched is no person taking part")
+        self.assertTrue(looparb.Arbiter.touched(y, {w.a: {}}, {"Y"}), "the edge's record of a person's press is")
+
+    def test_a_press_breaks_the_chain_only_through_the_edges_record(self):
+        for how in ("claim", "record"):
+            w = world()
+            root = ping_pong(w, w.ch, 8)
+            bots = sorted((x for x in w.c.posts.values() if x["root_id"] == root), key=lambda x: x["create_at"])
+            mid = bots[4]
+            if how == "claim":
+                mid["props"][P("answers")] = {"1": {"user_id": w.ann, "option": 1}}
+            else:
+                w.c.post(w.ch, w.c.edge, "🔒 press recorded", root=root,
+                         props={P("press"): {"post": mid["id"], "kind": "answer", "user_id": w.ann}})
+            w.arb.pass_()
+            paused = bool(w.c.posts[root]["props"].get(P("loop_pause")))
+            self.assertEqual(paused, how == "claim", how)
 
     def test_dms_and_free_channels_are_not_read(self):
         w = world(free="agents")
@@ -202,7 +218,8 @@ class Bridge(IsolatedTest):
         x.name, x.threads, x.roots = "t", {}, {}
         x.api = lambda method, path, body=None, who=None: w.c(method, path, body)
         x.user = lambda uid: w.c.users[uid]
-        x.ctx = types.SimpleNamespace(state=lambda s: self.tmp / f"t.{s}.json", link=lambda pid: f"/p/{pid}")
+        x.ctx = types.SimpleNamespace(state=lambda s: self.tmp / f"t.{s}.json", link=lambda pid: f"/p/{pid}",
+                                      edge_id=lambda: "EDGE")
         return x
 
     def test_a_bot_post_in_a_paused_thread_wakes_nobody(self):

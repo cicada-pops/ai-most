@@ -5,8 +5,9 @@ The bridge (``aimost link``) calls two things:
 
 * ``on_post(conn, post)`` — for every new version of a post written by one of the connection's bots: the edge leaves
   its marks in the post's props (``aimost_answers``, ``aimost_waiting_drop``, ``aimost_waiting_snooze``, ``aimost_discuss``)
-  and this module acts on them once. Marks on posts of other authors are ignored: props are written by the post's author,
-  and a colleague's agent could otherwise forge "the owner answered".
+  and a *press record* in the post's thread, authored by the edge account (``attest``). This module acts once on what the
+  records say and never on the props: the props are written by the post's author, a bot, which may put anything there
+  ("the owner answered"). A claim in the props with no record leaves one ``not-routed`` record, ``press-not-attested``.
 * ``tick(conn)`` — every loop: deadlines (``--ttl``), the pin, reminders. Cheap when nothing changed.
 
 ``backfill(conn, days)`` records into the registry open button questions asked past it (``aimost link backfill-asks``).
@@ -32,7 +33,7 @@ import urllib.error
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
-from . import askstore, connections, inbox, mattermost, paths, plugins, questions
+from . import askstore, attest, connections, inbox, mattermost, paths, plugins, questions, trace
 from .linkctx import Ctx, _ctx, context  # noqa: F401  (the per-connection context lives with the bridge)
 from .names import P
 
@@ -101,7 +102,7 @@ def cancel_in_place(ctx: Ctx, token: str, post: dict, why: str, by: str) -> int:
 
 # ── marks of the edge on a post ────────────────────────────────────────────────────────────────────────────────────────
 def on_post(conn: dict, post: dict, who: Optional[str] = None) -> None:
-    """Act on the edge's marks in a post's props. Only posts written by the connection's own bots count."""
+    """Act on the edge's presses on a post. Only posts written by the connection's own bots count."""
     props = post.get("props") or {}
     if not any(props.get(k) for k in MARK_PROPS):
         return
@@ -109,13 +110,64 @@ def on_post(conn: dict, post: dict, who: Optional[str] = None) -> None:
     if not ctx.bots or post.get("user_id") not in ctx.ids.values():
         return
     who = who or next((n for n, i in ctx.ids.items() if i == post.get("user_id")), None)
+    try:
+        recs = ctx.presses(post["id"], who)
+    except Exception as e:
+        log(f"[{ctx.name}] post {post.get('id', '')[:6]}: presses not read ({type(e).__name__}) — nothing counted")
+        return
     for key, fn in ((P("answers"), on_answers), (P("waiting_drop"), on_waiting_drop),
                     (P("waiting_snooze"), on_waiting_snooze), (P("discuss"), on_discuss)):
         if props.get(key):
             try:
-                fn(ctx, post, who)
+                fn(ctx, post, who, recs)
             except Exception as e:
                 log(f"[{ctx.name}] post {post.get('id', '')[:6]}: {key}: {e}")
+    unattested(ctx, post, recs)
+
+
+def _claimed(props: dict) -> Dict[str, set]:
+    """What the props claim, by the kind of press that would stand behind it (a ``done`` answer is the plugin's own)."""
+    ans = attest.claimed(props, P("answers"))
+    return {"answer": {k for k, a in ans.items() if not a.get("done")},
+            "waiting-drop": set(attest.claimed(props, P("waiting_drop"))),
+            "waiting-snooze": {str(m.get("key") or k) for k, m in attest.claimed(props, P("waiting_snooze")).items()},
+            "discuss": set((props.get(P("discuss")) or {}) if isinstance(props.get(P("discuss")), dict) else ())}
+
+
+def _recorded(recs: List[dict]) -> Dict[str, set]:
+    out: Dict[str, set] = {"answer": set(), "waiting-drop": set(), "waiting-snooze": set(), "discuss": set()}
+    for r in recs:
+        k = r.get("kind")
+        if k == "answer":
+            out[k].add(str(r.get("part")))
+        elif k == "waiting-drop":
+            out[k].add(str(r.get("q")))
+        elif k == "waiting-snooze":
+            out[k].add(str(r.get("key")))
+        elif k == "discuss":
+            out[k].add(str(r.get("user_id")))
+    return out
+
+
+def unattested(ctx: Ctx, post: dict, recs: List[dict]) -> None:
+    """A post whose props claim a press that the edge has no record of: one ``not-routed`` record (``press-not-attested``)
+    per post, no answer."""
+    props = post.get("props") or {}
+    have = _recorded(recs)
+    if not any(v - have[k] for k, v in _claimed(props).items()):
+        return
+    path = ctx.state("unattested")
+    seen = _jload(path, [])
+    if post["id"] in seen:
+        return
+    _jsave(path, (seen + [post["id"]])[-2000:])
+    asker = props.get("agent") or ""
+    trace.record("not-routed", src="link", role=asker or None, conn=ctx.name, post=post["id"],
+                 thread=post.get("root_id") or post["id"],
+                 why="the post's properties claim a button press that the edge has no record of — not counted",
+                 data={"rule": "press-not-attested"})
+    log(f"[{ctx.name}] post {post['id'][:6]}: a press is claimed in the properties and the edge has no record of it — "
+        "not counted")
 
 
 def _shown(parts: list, part: int, a: dict) -> str:
@@ -128,23 +180,58 @@ def _shown(parts: list, part: int, a: dict) -> str:
     return f"option {a.get('option')}"
 
 
-def on_answers(ctx: Ctx, p: dict, who: Optional[str]) -> None:
-    """Answers recorded by the edge (``aimost_answers`` {part: {option|text, by, user_id, at}}): once each, only from
-    those allowed — the addressees and the asking role's owners; a sink question — only the owner. An answer given after
-    the question was cancelled does not count. The answer goes to the asking session as an ``answer`` event."""
+def plugin_recorded(ctx: Ctx, asker: str, plugin: str, post_id: str, part: str) -> dict:
+    """What a sink's plugin says about the answer to the part of the post: ``{"user_id": …}`` and the option or text it
+    recorded when it names one; {} — it says no, errors, or does not answer in 5 s. The plugin is named by the answer's ``done`` mark, which a bot could write: the bridge asks the
+    plugin over the server (``GET /plugins/<id>/answer?post=<post id>&part=<n>`` → ``{"recorded": true, "user_id": …}``,
+    through ``aimost api``, so the plugin must be in ``<config>/api-plugins``)."""
+    from . import cli_api
+    try:
+        status, raw = cli_api.call(asker, ctx.name, "GET", f"/plugins/{plugin}/answer?post={post_id}&part={part}",
+                                   None, 5.0)
+        d = json.loads(raw.decode("utf-8", "replace"))
+    except (cli_api.Refused, OSError, ValueError):
+        return {}
+    if not (isinstance(d, dict) and status == 200 and d.get("recorded") is True and isinstance(d.get("user_id"), str)):
+        return {}
+    return {x: d[x] for x in ("user_id", "option", "text") if x in d}
+
+
+def asked_here(ctx: Ctx, p: dict) -> Optional[tuple]:
+    """(the asking role, the question id, the role's record of it) when a role of this connection asked a question in this
+    very post — by the role's own record (``askstore``), written when it asked — and the post's author is that role's bot
+    (or the relay's); None otherwise. The props of the post (``agent``, ``aimost_question``, ``sink``) name nobody."""
+    for role in askstore.ask_roles():
+        for q, r in askstore.asks(role).items():
+            if r.get("post") != p["id"] or r.get("via") != ctx.name:
+                continue
+            bots = {ctx.ids.get(connections.bot_role(ctx.c, role) or ""), ctx.ids.get(ctx.c.get("RELAY", "").strip())}
+            if p.get("user_id") in bots - {None}:
+                return role, q, r
+    return None
+
+
+def on_answers(ctx: Ctx, p: dict, who: Optional[str], recs: Optional[List[dict]] = None) -> None:
+    """Answers pressed or typed through the edge: its records (``attest``), once each, only from those allowed — the
+    addressees and the asking role's owners; a sink question — only the owner. A sink plugin that took the press itself
+    marks the answer ``done`` in the props; that counts only when the plugin, asked over the server, says it recorded the
+    answer for this post and part and names an allowed user. An answer given after the question was cancelled does not
+    count. The answer goes to the asking session as an ``answer`` event."""
+    recs = ctx.presses(p["id"], who) if recs is None else recs
     props = p.get("props") or {}
-    q = str(props.get(P("question")) or "")
-    asker = props.get("agent")
-    spec = props.get(P("ask")) or {}
-    if not asker:
+    asked = asked_here(ctx, p)
+    if not asked:
+        log(f"[{ctx.name}] post {p['id'][:6]}: no question of any role was asked in it — its properties are not proof")
         return
-    if not q.startswith("ask-"):
-        # a question an earlier bridge version posted for a plugin's side (its id, the spec under ``spec``): answered
-        # through the sink that claims the id
-        key = next((k for k, s in plugins.sinks(ctx.c).items() if getattr(s, "claims", None) and s.claims(q)), "")
-        if not key:
-            return
-        spec = dict(props.get(P("spec")) or {}, sink=key, ref=q)
+    asker, q, reg = asked
+    # the question is what the role itself recorded when it asked; the post's properties only draw it (parts, options)
+    spec = dict(props.get(P("ask")) or {}, to=reg.get("to") or [])
+    spec.pop("sink", None)
+    if reg.get("sink"):
+        spec["sink"] = reg["sink"]
+        spec["ref"] = reg.get("ref") or spec.get("ref") or ""
+    else:
+        spec.pop("ref", None)
     sink = spec.get("sink") or ""
     allowed = {ctx.owner} if sink else (ctx.owner_ids(asker) | ctx.ids_of(spec.get("to")))
     rec = askstore.asks(asker).get(q)
@@ -154,12 +241,24 @@ def on_answers(ctx: Ctx, p: dict, who: Optional[str]) -> None:
     answered = set(_jload(ap, []))
     parts = spec.get("parts") or []
     redraw = False
-    for part, a in sorted((props.get(P("answers")) or {}).items()):
+    # a one-part question is pressed on the text the role posted (the registry keeps its hash); a question of several parts
+    # is redrawn after each part, so no single text stands for it
+    one_text = reg.get("hash") if len(spec.get("parts") or []) == 1 else None
+    items = [(str(r.get("part")), {x: r[x] for x in ("option", "text", "by", "user_id", "at") if x in r}, "")
+             for r in recs if r.get("kind") == "answer" and (not one_text or r.get("hash") == one_text)]
+    if sink:
+        for part, c in sorted(attest.claimed(props, P("answers")).items()):
+            if c.get("done") and isinstance(c["done"], str) and part.isdigit():
+                said = plugin_recorded(ctx, asker, c["done"], p["id"], part)
+                if said:
+                    items.append((part, dict(c, **said), c["done"]))
+    items.sort(key=lambda x: (int(x[0]) if x[0].isdigit() else 0, x[1].get("at") or 0))
+    for part, a, done in items:
         k = f"{p['id']}:{part}:{a.get('at')}"
-        # ``done`` — the sink's own side took the press and recorded the answer (its plugin wrote the mark): nothing is
-        # passed to the sink, whoever pressed — that side checked the rights
-        done = str(a.get("done") or "") if sink else ""
-        if k in answered or not done and a.get("user_id") not in allowed or not a.get("user_id"):
+        # ``done`` — the sink's own side took the press and recorded the answer (its plugin said so over the server):
+        # nothing is passed to the sink; that side checked the rights, and the user it names must still be allowed
+        ok = (ctx.owner_ids(asker) | ctx.ids_of(spec.get("to"))) if done else allowed
+        if k in answered or a.get("user_id") not in ok:
             continue
         answered.add(k)
         _jsave(ap, sorted(answered)[-5000:])
@@ -189,8 +288,22 @@ def on_answers(ctx: Ctx, p: dict, who: Optional[str]) -> None:
     if redraw and not gone:
         _redraw(ctx, p, q, spec, who)
     if rec and rec.get("post") == p["id"] and rec.get("state", "open") == "open" and not gone \
-            and askstore.ask_state(p) == "answered":
+            and askstore.ask_state(p, answered=len({part for part, _, _ in items})) == "answered":
         askstore.ask_record(asker, {"q": q, "state": "answered"})
+
+
+def ask_state(ctx: Ctx, post: dict, who: Optional[str] = None, unread: str = "") -> str:
+    """``askstore.ask_state`` with the answered parts counted from the edge's records, not from the post's claim. When the
+    records cannot be read: raises, or answers ``unread`` if one is given."""
+    n = 0
+    if (post.get("props") or {}).get(P("answers")):
+        try:
+            n = len({str(r.get("part")) for r in ctx.presses(post["id"], who) if r.get("kind") == "answer"})
+        except Exception:
+            if unread:
+                return unread
+            raise
+    return askstore.ask_state(post, answered=n)
 
 
 def _redraw(ctx: Ctx, p: dict, q: str, spec: dict, who: Optional[str]) -> None:
@@ -227,13 +340,15 @@ def _to_sink(ctx: Ctx, sink: str, q: str, part: int, a: dict, title: str, p: dic
     return f"answer to {q} item {part} «{title}» → {sink}: {result}"
 
 
-def on_waiting_drop(ctx: Ctx, p: dict, who: Optional[str]) -> None:
-    """"not relevant" in the pin (``aimost_waiting_drop`` {ask id: {asker, user_id, at}}): the owner's press cancels the
-    question in place with the asking session's bot, the registry says cancelled, the session gets ``cancelled``."""
+def on_waiting_drop(ctx: Ctx, p: dict, who: Optional[str], recs: Optional[List[dict]] = None) -> None:
+    """"not relevant" in the pin (the edge's record: {q, asker, user_id, at}): the owner's press cancels the question in
+    place with the asking session's bot, the registry says cancelled, the session gets ``cancelled``."""
     props = p.get("props") or {}
     if not props.get(PIN_PROP):
         return
-    for q, m in sorted((props.get(P("waiting_drop")) or {}).items()):
+    recs = ctx.presses(p["id"], who) if recs is None else recs
+    marks = {str(r.get("q")): r for r in recs if r.get("kind") == "waiting-drop"}
+    for q, m in sorted(marks.items()):
         asker = m.get("asker") or ""
         if m.get("user_id") != ctx.owner or not asker:
             continue
@@ -257,13 +372,16 @@ def on_waiting_drop(ctx: Ctx, p: dict, who: Optional[str]) -> None:
         log(f"[{ctx.name}] {q} ({asker}): {why}")
 
 
-def on_waiting_snooze(ctx: Ctx, p: dict, who: Optional[str]) -> None:
-    """"snooze…" / "bring back…" in the pin (``aimost_waiting_snooze`` {key: {value, asker, user_id, at}}; value — 1d |
-    7d | forever | back:<key>): the owner's press goes into the snooze file once (its ``at`` is remembered), the asking
+def on_waiting_snooze(ctx: Ctx, p: dict, who: Optional[str], recs: Optional[List[dict]] = None) -> None:
+    """"snooze…" / "bring back…" in the pin (the edge's record: {key, value, asker, user_id, at}; value — 1d | 7d |
+    forever | back:<key>): the owner's press goes into the snooze file once (its ``at`` is remembered), the asking
     session gets ``snoozed``."""
     props = p.get("props") or {}
-    marks = props.get(P("waiting_snooze")) or {}
-    if not props.get(PIN_PROP) or not marks:
+    if not props.get(PIN_PROP):
+        return
+    recs = ctx.presses(p["id"], who) if recs is None else recs
+    marks = {str(r.get("key")): r for r in recs if r.get("kind") == "waiting-snooze"}
+    if not marks:
         return
     with SNOOZE_LOCK:
         _snooze_marks(ctx, marks)
@@ -308,14 +426,17 @@ def _snooze_marks(ctx: Ctx, marks: dict) -> None:
         _jsave(path, d)
 
 
-def on_discuss(ctx: Ctx, p: dict, who: Optional[str]) -> None:
-    """"💬 discuss in DM" (``aimost_discuss`` {user_id: {at, by}}): for an addressee or an owner of the asking role — a
-    thread "Discussion: …" in their DM with the session's bot, a line in the original thread, a ``discuss`` event. One
+def on_discuss(ctx: Ctx, p: dict, who: Optional[str], recs: Optional[List[dict]] = None) -> None:
+    """"💬 discuss in DM" (the edge's record, one per person pressing): for an addressee or an owner of the asking role —
+    a thread "Discussion: …" in their DM with the session's bot, a line in the original thread, a ``discuss`` event. One
     thread per person and post."""
     props = p.get("props") or {}
-    q, asker, spec = str(props.get(P("question")) or ""), props.get("agent"), props.get(P("ask")) or {}
-    if not q.startswith("ask-") or not asker or not connections.admitted(ctx.c, asker):
+    recs = ctx.presses(p["id"], who) if recs is None else recs
+    asked = asked_here(ctx, p)
+    if not asked or not connections.admitted(ctx.c, asked[0]):
         return
+    asker, q = asked[0], asked[1]
+    spec = dict(props.get(P("ask")) or {}, to=asked[2].get("to") or [])
     tok = connections.bot(ctx.c, asker)
     if not tok:
         return
@@ -326,7 +447,7 @@ def on_discuss(ctx: Ctx, p: dict, who: Optional[str]) -> None:
     def api(method, path, body=None):
         return mattermost.api(ctx.c, method, path, body, token=tok)
 
-    for uid in sorted(props.get(P("discuss")) or {}):
+    for uid in sorted({str(r.get("user_id")) for r in recs if r.get("kind") == "discuss"}):
         if uid not in allowed or (p["id"], uid) in done:
             continue
         user = ctx.user(uid)["username"]
@@ -363,7 +484,7 @@ def expire_asks(ctx: Ctx, now_ms: Optional[float] = None) -> None:
                 continue
             try:
                 post = mattermost.api(ctx.c, "GET", f"/posts/{r['post']}", token=tok)
-                st = "gone" if post.get("delete_at") else askstore.ask_state(post)
+                st = "gone" if post.get("delete_at") else ask_state(ctx, post, who)
                 if st == "open":
                     why = f"deadline {float(r['ttl']):g} h passed"
                     at = cancel_in_place(ctx, tok, post, why, by="aimost link")
@@ -642,7 +763,7 @@ def backfill(conn: dict, days: Optional[float] = None) -> int:
                 if pid in seen or not q.startswith("ask-") or p.get("user_id") != ctx.ids[bot]:
                     continue
                 seen.add(pid)
-                if q in known or p.get("delete_at") or askstore.ask_state(p) != "open" \
+                if q in known or p.get("delete_at") or ask_state(ctx, p, bot, unread="unread") != "open" \
                         or (p.get("create_at") or 0) >= start:
                     continue
                 ask = pr.get(P("ask")) or {}
@@ -654,7 +775,7 @@ def backfill(conn: dict, days: Optional[float] = None) -> int:
                     p = ctx.api("GET", f"/posts/{pid}", who=bot)
                 except Exception:
                     continue
-                if p.get("delete_at") or askstore.ask_state(p) != "open":
+                if p.get("delete_at") or ask_state(ctx, p, bot, unread="unread") != "open":
                     continue
                 to = ask.get("to") or ([conn.get("OWNER")] if ch.get("type") == "D" else [])
                 askstore.ask_record(who, {"q": q, "post": pid, "via": ctx.name, "thread": p.get("root_id") or pid,

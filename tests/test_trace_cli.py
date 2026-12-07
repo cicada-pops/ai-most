@@ -121,7 +121,8 @@ class Story(World):
         self.assertNotIn("wake", out.lower())
 
     def test_every_not_routed_code_is_named(self):
-        for rule in ("no-rule", "muted", "edge-paused", "loop-guard", "unknown-addressee"):
+        for rule in ("no-rule", "muted", "edge-paused", "loop-guard", "unknown-addressee", "command-not-from-edge",
+                     "press-not-attested"):
             self.rec("not-routed", role="alice", post=rule.ljust(26, "x"), data={"rule": rule})
             last = self.run_trace(rule.ljust(26, "x"))[1].strip().splitlines()[-1]
             self.assertIn(f"not delivered: {rule}", last)

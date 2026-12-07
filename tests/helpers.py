@@ -38,7 +38,8 @@ class IsolatedTest(unittest.TestCase):
         os.environ["AIMOST_STATE_DIR"] = str(self.tmp / "state")
         os.environ["AIMOST_CONFIG_DIR"] = str(self.tmp / "config")
         (self.tmp / "home").mkdir()
-        from aimost import trace
+        from aimost import attest, trace
+        attest.forget()        # what the server said about the edge account lives in the process: not across tests
         trace.reset()          # the log's once-an-hour failure memo and the loaded secrets are per test
 
     def tearDown(self) -> None:

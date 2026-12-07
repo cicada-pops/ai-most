@@ -370,7 +370,7 @@ class Real(IsolatedTest):
         self.assertIn("chat", posts[0].splitlines()[-1])
         # without the confirmation the turn's origin names the reason: the message of another session
         for f in (paths.marks_dir() / self.role).glob("*.json"):
-            confirm.spend(self.role, json.loads(f.read_text())["id"])
+            confirm.save(self.role, dict(json.loads(f.read_text()), used=True))     # used up: the request is over
         activity.waiting_notify(agents, now=now + 2000)   # past the repeat window
         posts = self.dm_posts()
         self.assertEqual(len(posts), 2, posts)            # newest first

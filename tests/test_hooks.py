@@ -13,6 +13,9 @@ import time
 import unittest
 from unittest import mock
 
+import urllib.error
+
+from attested import ChatWorld
 from fakes import SessionTest
 from helpers import SRC
 
@@ -160,7 +163,11 @@ class RoleName(HookTest):
 
 
 # ── peer guard ─────────────────────────────────────────────────────────────────────────────────────────────────────────
-class PeerGuard(HookTest):
+class PeerGuard(ChatWorld, HookTest):
+    def setUp(self):
+        super().setUp()
+        self.chat_world(self.ROLE)
+
     def bash(self, cmd, **kw):
         return self.hook("peer-guard", tool_name="Bash", tool_input={"command": cmd}, **kw)
 
@@ -252,19 +259,18 @@ class PeerGuard(HookTest):
 
     def test_owner_confirmation_one_action(self):
         self.peer_post()
-        confirm.save(self.ROLE, {"id": "c0ffee00", "at": time.time(), "used": False,
-                                 "commands": ["git push origin x"]})
+        self.confirmed("c0ffee00", commands=["git push origin x"])
         self.assertPasses("AIMOST_CONFIRM=c0ffee00 git push origin x")
         self.assertDenied("AIMOST_CONFIRM=c0ffee00 git push origin x")
-        confirm.save(self.ROLE, {"id": "c0ffee02", "at": time.time(), "used": False, "commands": ["git push origin x"]})
+        self.confirmed("c0ffee02", commands=["git push origin x"])
         self.assertDenied("AIMOST_CONFIRM=c0ffee02 git push origin x && git push origin y")
         self.assertDenied("AIMOST_CONFIRM=c0ffee02 git push origin y")
         self.assertFalse(confirm.peek(self.ROLE, "c0ffee02")["used"], "a refused command does not spend it")
         self.assertPasses("AIMOST_CONFIRM=c0ffee02 git  push origin x")
-        confirm.save(self.ROLE, {"id": "c0ffee03", "at": time.time(), "used": False})
+        self.confirmed("c0ffee03")
         self.assertDenied("AIMOST_CONFIRM=c0ffee03 git push origin x")
         self.assertFalse(confirm.peek(self.ROLE, "c0ffee03")["used"], "no commands — covers no command")
-        confirm.save(self.ROLE, {"id": "c0ffee01", "at": time.time(), "used": False, "merges": ["api!5"]})
+        self.confirmed("c0ffee01", merges=["api!5"])
         self.assertDenied("AIMOST_CONFIRM=c0ffee01 glab mr merge 6 -R g/api")
         self.assertPasses("AIMOST_CONFIRM=c0ffee01 glab mr merge 5 -R g/api")
 
@@ -373,8 +379,13 @@ class PeerGuard(HookTest):
 
 
 # ── confirm guard ──────────────────────────────────────────────────────────────────────────────────────────────────────
-class ConfirmGuard(HookTest):
+class ConfirmGuard(ChatWorld, HookTest):
     ROLE = "deployer"
+
+    def setUp(self):
+        super().setUp()
+        self.chat_world(self.ROLE)
+
     DEPLOY = 'ssh ops-1 "cd /src && ansible-playbook -i inv.ini --limit web-6 deploy-web.yml"'
 
     def guard(self, cmd, **kw):
@@ -404,13 +415,35 @@ class ConfirmGuard(HookTest):
 
     def test_confirmation_once_fresh_own(self):
         self.owner_message()
-        confirm.save(self.ROLE, {"id": "a1b2c3d4", "action": "deploy", "at": time.time(), "used": False,
-                                 "commands": [self.DEPLOY]})
+        self.confirmed("a1b2c3d4", commands=[self.DEPLOY])
         self.assertFalse(self.denied(self.guard(f"AIMOST_CONFIRM=a1b2c3d4 {self.DEPLOY}")))
         self.assertTrue(self.denied(self.guard(f"AIMOST_CONFIRM=a1b2c3d4 {self.DEPLOY}")))
-        confirm.save(self.ROLE, {"id": "01d01d00", "at": time.time() - 1000, "used": False, "commands": [self.DEPLOY]})
+        self.confirmed("01d01d00", commands=[self.DEPLOY], at=int((time.time() - 1000) * 1000),
+                       mark={"at": time.time() - 1000})
         self.assertTrue(self.denied(self.guard(f"AIMOST_CONFIRM=01d01d00 {self.DEPLOY}")))
         self.assertTrue(self.denied(self.guard(f"AIMOST_CONFIRM=ffffffff {self.DEPLOY}")))
+
+    def test_a_hand_written_mark_does_not_pass(self):
+        self.owner_message()
+        confirm.save(self.ROLE, {"id": "a1b2c3d4", "action": "deploy", "at": time.time(), "used": False,
+                                 "commands": [self.DEPLOY]})
+        r = self.guard(f"AIMOST_CONFIRM=a1b2c3d4 {self.DEPLOY}")
+        self.assertTrue(self.denied(r))
+        self.assertIn("no record of the owner's button press", r.stdout)
+        self.assertFalse(confirm.peek(self.ROLE, "a1b2c3d4")["used"])
+
+    def test_chat_unreachable_refuses_with_a_hint(self):
+        self.owner_message()
+        self.confirmed("a1b2c3d4", commands=[self.DEPLOY])
+
+        def down(method, path):
+            raise urllib.error.URLError("no route")
+        self.api_hook = down
+        r = self.guard(f"AIMOST_CONFIRM=a1b2c3d4 {self.DEPLOY}")
+        self.assertTrue(self.denied(r))
+        self.assertIn("chat unreachable, retry later", r.stdout)
+        self.api_hook = None
+        self.assertFalse(self.denied(self.guard(f"AIMOST_CONFIRM=a1b2c3d4 {self.DEPLOY}")), "the same mark, the server back")
 
     def test_user_patterns(self):
         self.owner_message()
@@ -441,25 +474,22 @@ class ConfirmGuard(HookTest):
 
     def test_a_merge_only_for_the_merge_requests_in_merges(self):
         self.owner_message()
-        rec = {"action": "close the review", "at": time.time(), "used": False, "mrs": ["api!46", "api!47"],
-               "merges": ["api!47"]}
-        confirm.save(self.ROLE, dict(rec, id="aaaa0001"))
+        self.confirmed("aaaa0001", merges=["api!47"], mark={"mrs": ["api!46", "api!47"]})
         r = self.guard("AIMOST_CONFIRM=aaaa0001 glab mr merge 46 --repo group/api --yes")
         self.assertTrue(self.denied(r), "api!46 is in the card, not in merges")
         self.assertIn("does not name api!46 in merges", r.stdout)
         self.assertFalse(confirm.peek(self.ROLE, "aaaa0001")["used"], "a refused merge does not spend it")
-        confirm.save(self.ROLE, dict(rec, id="aaaa0002"))
+        self.confirmed("aaaa0002", merges=["api!47"])
         self.assertFalse(self.denied(self.guard("AIMOST_CONFIRM=aaaa0002 glab mr merge 47 --repo group/api --yes")))
-        confirm.save(self.ROLE, dict(rec, id="aaaa0003"))
+        self.confirmed("aaaa0003", merges=["api!47"])
         self.assertTrue(self.denied(self.guard("AIMOST_CONFIRM=aaaa0003 glab mr merge 47")), "which one — cannot tell")
-        confirm.save(self.ROLE, dict(rec, id="aaaa0004", commands=[self.DEPLOY]))
+        self.confirmed("aaaa0004", merges=["api!47"], commands=[self.DEPLOY])
         self.assertFalse(self.denied(self.guard(f"AIMOST_CONFIRM=aaaa0004 {self.DEPLOY}")), "not a merge, but listed")
-        confirm.save(self.ROLE, {"id": "aaaa0005", "action": "x", "at": time.time(), "used": False, "merges": []})
+        self.confirmed("aaaa0005")
         self.assertTrue(self.denied(self.guard("AIMOST_CONFIRM=aaaa0005 gh pr merge 3 -R o/web")))
 
-    def listed(self, cid, commands, **kw):
-        confirm.save(self.ROLE, dict({"id": cid, "action": "x", "at": time.time(), "used": False, "commands": commands},
-                                     **kw))
+    def listed(self, cid, commands, age=0):
+        self.confirmed(cid, commands=commands, at=int((time.time() - age) * 1000), mark={"at": time.time() - age})
 
     def test_a_chain_does_not_pass_under_its_first_part(self):
         self.owner_message()
@@ -491,7 +521,7 @@ class ConfirmGuard(HookTest):
     def test_a_confirmation_without_commands_covers_no_other_dangerous_command(self):
         self.owner_message()
         self.listed("bbbb0003", [])
-        confirm.save(self.ROLE, {"id": "bbbb0004", "action": "x", "at": time.time(), "used": False})
+        self.confirmed("bbbb0004")
         for cid in ("bbbb0003", "bbbb0004"):
             r = self.guard(f"AIMOST_CONFIRM={cid} {self.DEPLOY}")
             self.assertTrue(self.denied(r), cid)
@@ -516,7 +546,7 @@ class ConfirmGuard(HookTest):
     def test_several_commands_end_with_the_window(self):
         self.owner_message()
         cmds = ["ansible-playbook a.yml", "ansible-playbook b.yml"]
-        self.listed("bbbb0006", cmds, at=time.time() - 1000)
+        self.listed("bbbb0006", cmds, age=1000)
         self.assertTrue(self.denied(self.guard(f"AIMOST_CONFIRM=bbbb0006 {cmds[0]}")))
 
     def test_a_record_with_commands_and_no_run_list_still_reads(self):
@@ -527,31 +557,29 @@ class ConfirmGuard(HookTest):
 
     def test_a_merge_string_does_not_open_a_chain(self):
         self.owner_message()
-        rec = {"action": "x", "at": time.time(), "used": False, "merges": ["web#5"], "commands": []}
         for i, cmd in enumerate(("rm -rf data && gh pr merge 5 -R o/web", "rm -rf data # gh pr merge 5 -R o/web",
                                  "gh pr merge 5 -R o/web && rm -rf data", "gh pr merge 5 -R o/web; rm -rf data",
                                  "gh pr merge 5 -R o/web $(rm -rf data)", "echo hi | gh pr merge 5 -R o/web")):
             cid = f"cccc000{i}"
-            confirm.save(self.ROLE, dict(rec, id=cid))
+            self.confirmed(cid, merges=["web#5"])
             self.assertTrue(self.denied(self.guard(f"AIMOST_CONFIRM={cid} {cmd}")), cmd)
             self.assertFalse(confirm.peek(self.ROLE, cid)["used"], cmd)
-        confirm.save(self.ROLE, {"id": "cccc0010", "action": "x", "at": time.time(), "used": False})
+        self.confirmed("cccc0010")
         self.assertTrue(self.denied(self.guard("AIMOST_CONFIRM=cccc0010 rm -rf data && gh pr merge 5 -R o/web")),
                         "a record without merges: a merge string covers nothing")
         self.assertTrue(self.denied(self.guard("AIMOST_CONFIRM=cccc0010 gh pr merge 5 -R o/web")),
                         "a record without merges covers no merge")
         self.assertFalse(confirm.peek(self.ROLE, "cccc0010")["used"])
-        confirm.save(self.ROLE, dict(rec, id="cccc0011"))
+        self.confirmed("cccc0011", merges=["web#5"])
         self.assertTrue(self.denied(self.guard("cd $(rm-data) && AIMOST_CONFIRM=cccc0011 gh pr merge 5 -R o/web")),
                         "a substitution in the leading cd is not a plain cd")
         self.assertFalse(confirm.peek(self.ROLE, "cccc0011")["used"])
 
     def test_a_single_merge_still_passes_with_a_cd(self):
         self.owner_message()
-        rec = {"action": "x", "at": time.time(), "used": False, "merges": ["web#5", "api!46"]}
-        confirm.save(self.ROLE, dict(rec, id="cccc0020"))
+        self.confirmed("cccc0020", merges=["web#5", "api!46"])
         self.assertFalse(self.denied(self.guard("AIMOST_CONFIRM=cccc0020 gh pr merge 5 -R o/web")))
-        confirm.save(self.ROLE, dict(rec, id="cccc0021"))
+        self.confirmed("cccc0021", merges=["web#5", "api!46"])
         self.assertFalse(self.denied(self.guard("cd /r && AIMOST_CONFIRM=cccc0021 glab mr merge 46 -R g/api")))
         self.assertTrue(confirm.peek(self.ROLE, "cccc0021")["used"])
 

@@ -364,6 +364,11 @@ def spend_confirmation(name: str, cid: str, cmd: str, m: "re.Match") -> Tuple[Op
             return why, f"the command already ran under confirmation {cid}, each listed command goes through once"
         return why, (f"the command is not one of its commands as a whole — a prefix or a chain does not match. Confirmation "
                      f"{cid} covers: " + " | ".join(f"`{c}`" for c in listed))
+    if why == confirm.UNREACHABLE:
+        return why, f"{confirm.UNREACHABLE}: the confirmation is checked against the chat server and it did not answer"
+    if why == "not attested":
+        return why, (f"confirmation {cid} has no record of the owner's button press on the chat server that checks out "
+                     "(who pressed, which post, the commands they saw) — a file or a post's properties are not proof")
     return why, f"confirmation {cid} is already used or older than 15 minutes"
 
 
@@ -410,6 +415,8 @@ def confirm_guard(inp: dict) -> Result:
         return deny(inp, f"🛡 aimost confirm-guard: session {name} has no confirmation {m.group(1)} — {CONFIRM_HOW}.")
     if why in ("not covered", "already run"):
         return deny(inp, f"🛡 aimost confirm-guard: {text}. {CONFIRM_HOW}.")
+    if why == confirm.UNREACHABLE:
+        return deny(inp, f"🛡 aimost confirm-guard: {text}.")
     if why:
         return deny(inp, f"🛡 aimost confirm-guard: {text} — a new one is needed: {CONFIRM_HOW}.")
     return PASS
@@ -932,8 +939,11 @@ def peer_guard(inp: dict) -> Result:
         why, text = spend_confirmation(name, m.group(1), cmd, m)
         if why in ("not covered", "already run"):
             return deny(inp, f"{pre}; {text}. {how}")
+        if why == confirm.UNREACHABLE:
+            return deny(inp, f"{pre}; {text}.")
         if why:
-            return deny(inp, f"{pre}; confirmation {m.group(1)} is missing, used or older than 15 minutes. {how}")
+            return deny(inp, f"{pre}; confirmation {m.group(1)} is missing, used, older than 15 minutes or not attested "
+                             f"by the chat server. {how}")
         return PASS
     why = read_only_reason(cmd, cwd)
     if why:

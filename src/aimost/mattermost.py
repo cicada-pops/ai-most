@@ -22,13 +22,15 @@ def _timeout() -> float:
     return float(os.environ.get("AIMOST_API_TIMEOUT", "20"))
 
 
-def api(conn: Connection, method: str, path: str, body: object = None, token: Optional[str] = None) -> object:
-    """``/api/v4`` call with a bot token; returns parsed JSON (None for an empty body). Raises HTTPError."""
+def api(conn: Connection, method: str, path: str, body: object = None, token: Optional[str] = None,
+        timeout: Optional[float] = None) -> object:
+    """``/api/v4`` call with a bot token; returns parsed JSON (None for an empty body). Raises HTTPError. ``timeout`` —
+    seconds for this call (default ``AIMOST_API_TIMEOUT``, 20)."""
     req = urllib.request.Request(
         conn["URL"].rstrip("/") + "/api/v4" + path, method=method,
         data=None if body is None else json.dumps(body, ensure_ascii=False).encode(),
         headers={"Authorization": "Bearer " + (token or conn.get("BOT_TOKEN", "")), "Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=_timeout()) as r:
+    with urllib.request.urlopen(req, timeout=_timeout() if timeout is None else timeout) as r:
         return json.loads(r.read() or b"null")
 
 

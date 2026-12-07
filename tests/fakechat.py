@@ -284,6 +284,9 @@ class Chat:
             return json.loads(json.dumps(x))
         if method == "GET" and m(rf"/posts/{I}/thread"):
             root = m(rf"/posts/{I}/thread").group(1)
+            if root not in self.posts:
+                raise err(path, 404)
+            root = self.posts[root]["root_id"] or root       # like the server: a reply's id gives the whole thread
             ps = {k: v for k, v in self.posts.items() if k == root or v["root_id"] == root}
             return {"order": sorted(ps, key=lambda k: ps[k]["create_at"]), "posts": json.loads(json.dumps(ps))}
         if method == "PUT" and m(rf"/posts/{I}/patch"):

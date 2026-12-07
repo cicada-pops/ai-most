@@ -34,6 +34,7 @@ import threading
 import time
 from typing import Dict, List, Optional
 
+from . import attest
 from .names import P
 
 MENTION_RE = re.compile(r"(?<![\w.])@([a-z0-9][a-z0-9._-]*[a-z0-9])")
@@ -163,19 +164,28 @@ class Arbiter:
         return out
 
     @staticmethod
-    def touched(x: dict, bots) -> bool:
-        """A person took part in a bot's post: an answer button, a confirmation, a reaction."""
-        pr = x.get("props") or {}
-        if any(isinstance(a, dict) and a.get("user_id") and a["user_id"] not in bots
-               for a in (pr.get(P("answers")) or {}).values()):
-            return True
-        c = pr.get(P("confirm")) or {}
-        if isinstance(c, dict) and c.get("user_id") and c["user_id"] not in bots:
+    def touched(x: dict, bots, pressed=frozenset()) -> bool:
+        """A person took part in a bot's post: an answer button or a confirmation (``pressed`` — the ids of the posts the
+        edge's own records name, pressed by a person; the post's properties are no proof, a bot may patch them), or a
+        reaction."""
+        if x.get("id") in pressed:
             return True
         return any(r.get("user_id") not in bots for r in (x.get("metadata") or {}).get("reactions") or [])
 
+    def pressed(self, posts: List[dict], bots) -> set:
+        """The posts of a thread a person pressed a button on, by the edge's records among them."""
+        me = self.edge.me()
+        out = set()
+        for x in posts:
+            rec = (x.get("props") or {}).get(attest.PRESS)
+            if x.get("user_id") == me and isinstance(rec, dict) and rec.get("user_id") not in bots:
+                out.add(rec.get("post"))
+        return out
+
     def chain(self, posts: List[dict], bots, chan_owner: Optional[str], after: int = 0) -> List[dict]:
         """The bot → bot chain at the end of a thread (posts by create_at, the root first) → the link posts."""
+        pressed = self.pressed(posts, bots)
+        posts = [x for x in posts if not attest.is_press_post(x, self.edge.me())]
         if len(posts) > self.tail + 1:
             posts = posts[:1] + posts[-self.tail:]
         by_name = {v["name"]: b for b, v in bots.items()}
@@ -191,7 +201,7 @@ class Arbiter:
             if p.get("type"):
                 continue
             named = {by_name[n] for n in set(MENTION_RE.findall(p.get("message") or "")) if n in by_name}
-            if a not in bots or (p.get("create_at", 0) <= after and i) or self.touched(p, bots):
+            if a not in bots or (p.get("create_at", 0) <= after and i) or self.touched(p, bots, pressed):
                 chain = []
             else:
                 prev = wrote.get(a, -1)
@@ -236,7 +246,7 @@ class Arbiter:
                 self.edge.log(f"loop: thread {root_id} — a mark the edge did not set, removed")
                 return
             if any(not p.get("type") and p.get("user_id") not in bots and p.get("create_at", 0) > mark.get("at", 0)
-                   for p in posts[1:]):
+                   and not attest.is_press_post(p, self.edge.me()) for p in posts[1:]):
                 return self.clear_one(me, root_id, "a person's post")
             if now * 1000 - mark.get("renewed", 0) >= self.renew * 1000:
                 m = dict(mark, renewed=int(now * 1000))

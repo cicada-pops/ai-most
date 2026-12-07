@@ -28,7 +28,7 @@ import urllib.error
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
-from . import askstore, connections, inbox, mattermost, paths, plugins, questions, textcheck
+from . import askstore, attest, connections, inbox, mattermost, paths, plugins, questions, textcheck
 from .names import P
 
 
@@ -375,7 +375,9 @@ class Poster:
         askstore.ask_record(self.role, {"q": qid, "post": p["id"], "via": self.conn["NAME"], "thread": root,
                                         "at": int(time.time() * 1000), "title": questions.title(spec), "ttl": ttl,
                                         "to": spec["to"], "blocking": blocking, "state": "open",
-                                        **({"sink": sink} if sink else {})})
+                                        "hash": attest.text_hash(p.get("message") or ""),
+                                        **({"sink": sink} if sink else {}),
+                                        **({"ref": ref} if ref else {})})
         if where["auto_thread"] and post.get("root_id"):
             self.warn(f"into the turn's thread {post['root_id']} (a new post — --new-thread)")
         return [f"posted ({self.conn['NAME']}, post {p['id']})",

@@ -27,3 +27,12 @@ The owner's decision (05.12) is that bots and the owner are separated so that a 
 - Affected code: `src/aimost/confirm.py` (`request`, `spend`), `src/aimost/waiting.py` (answers), `src/aimost/link.py` (`on_command` and the readers of presses), `src/aimost/prefixsuggest.py`, `src/aimost/looparb.py` (readers of presses), `src/aimost/edge.py` (the press record), the connection configuration (the edge account).
 - Affected docs: `SECURITY.md` (NEW), `docs/authority.md`, `docs/glossary.md`, `docs/backlog.md`.
 - Tests: `tests/test_link.py`, `tests/test_confirm.py`, `tests/test_waiting.py`, `tests/test_edge.py` (NEW cases first, red).
+
+## Upgrade note
+
+This change breaks three things together, and the bridge and the edge must be updated at the same time.
+- Each connection needs `EDGE_ACCOUNT=<login>` (the account the edge runs as); `aimost setup` resolves it once to an id.
+  Without it no press and no command post is accepted.
+- The edge posts a record for every press, so an edge of an older version and a bridge of this one (or the other way round) see no confirmation and no answer.
+- Confirmations and questions open at the upgrade expire as unanswered: their presses have no record, and the 15-minute window makes this short.
+  A confirmation that an earlier version saved is refused too: a mark has to name its record.

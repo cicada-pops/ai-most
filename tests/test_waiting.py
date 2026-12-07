@@ -12,11 +12,14 @@ import os
 import time
 import unittest
 import uuid
+from unittest import mock
 
+from attested import ChatWorld
 from helpers import IsolatedTest
+import itedge
 from itenv import IT, requires_mattermost
 
-from aimost import askstore, inbox, plugins, questions, waiting
+from aimost import askstore, attest, cli_api, inbox, plugins, questions, trace, waiting
 from aimost import mattermost as mm
 from aimost import post as postmod
 
@@ -115,7 +118,7 @@ class Real(IsolatedTest):
         self.env_file.write_text(
             f"URL={IT['AIMOST_IT_URL']}\nTEAM={IT['AIMOST_IT_TEAM']}\nOWNER=owner\nSESSIONS={self.asker},{self.pinner}\n"
             + (f"WAITING_POST={self.pinner}\n" if pin else "") + f"WAITING_DIGEST_AT={digest}\nEDGE_PUBLIC={IT.get('AIMOST_IT_EDGE_PUBLIC', 'edge:1')}\n"
-            f"EDGE_SECRET={IT.get('AIMOST_IT_EDGE_SECRET', 's')}\n" + extra)
+            f"EDGE_SECRET={IT.get('AIMOST_IT_EDGE_SECRET', 's')}\nEDGE_ACCOUNT={IT.get('AIMOST_IT_EDGE_LOGIN', 'edge')}\n" + extra)
         waiting._ctx.clear()
 
     @property
@@ -141,11 +144,19 @@ class Real(IsolatedTest):
         return self.owner("GET", f"/posts/{pid}")
 
     def mark(self, pid, key, value):
-        """Write a mark the way the edge would — the post's author (the asking bot) patches its props."""
+        """Write a mark the way the edge would — the post's author (the asking bot) patches its props — and, as the edge
+        account, the record of the press behind it in the post's thread (only that counts)."""
         p = self.post(pid)
         props = dict(p["props"])
         props[key] = value
+        itedge.records_for_mark(self.conn0, pid, key, value)
         self.as_bot("PUT", f"/posts/{pid}/patch", {"props": props})
+        return self.post(pid)
+
+    def claim(self, pid, key, value):
+        """The same mark with no record behind it: what a session does to its own post."""
+        p = self.post(pid)
+        self.as_bot("PUT", f"/posts/{pid}/patch", {"props": dict(p["props"], **{key: value})})
         return self.post(pid)
 
     def dm_id(self):
@@ -250,19 +261,20 @@ class Real(IsolatedTest):
         pin = self.pin()
         ctx = waiting.context(self.conn)
         at = int(time.time() * 1000)
-        pin["props"]["aimost_waiting_snooze"] = {q: {"value": "forever", "asker": self.asker,
-                                                    "user_id": IT["AIMOST_IT_USER_ID_COLLEAGUE"], "at": at}}
-        waiting.on_waiting_snooze(ctx, pin, None)
+        def press(user, value, name, when):
+            m = {name: {"value": value, "asker": self.asker, "user_id": user, "at": when}}
+            itedge.records_for_mark(self.conn0, pin["id"], "aimost_waiting_snooze", m)
+            return m
+        pin["props"]["aimost_waiting_snooze"] = press(IT["AIMOST_IT_USER_ID_COLLEAGUE"], "forever", q, at)
+        waiting.on_waiting_snooze(ctx, pin, self.pinner)
         self.assertEqual(askstore.snoozes("it"), {}, "only the owner snoozes")
-        pin["props"]["aimost_waiting_snooze"] = {q: {"value": "forever", "asker": self.asker,
-                                                    "user_id": IT["AIMOST_IT_USER_ID_OWNER"], "at": at}}
-        waiting.on_waiting_snooze(ctx, pin, None)
-        waiting.on_waiting_snooze(ctx, pin, None)
+        pin["props"]["aimost_waiting_snooze"] = press(IT["AIMOST_IT_USER_ID_OWNER"], "forever", q, at + 1)
+        waiting.on_waiting_snooze(ctx, pin, self.pinner)
+        waiting.on_waiting_snooze(ctx, pin, self.pinner)
         self.assertIsNone(askstore.snoozes("it", now_ms=at + 40 * 86400000)[q]["until"])
         self.assertEqual(len(self.events()), 1, "a mark is applied once")
-        pin["props"]["aimost_waiting_snooze"] = {"": {"value": "back:" + q, "user_id": IT["AIMOST_IT_USER_ID_OWNER"],
-                                                     "at": at + 5}}
-        waiting.on_waiting_snooze(ctx, pin, None)
+        pin["props"]["aimost_waiting_snooze"] = press(IT["AIMOST_IT_USER_ID_OWNER"], "back:" + q, "", at + 5)
+        waiting.on_waiting_snooze(ctx, pin, self.pinner)
         self.assertEqual(askstore.snoozes("it"), {})
 
     def test_redraw_does_not_lose_a_mark(self):
@@ -274,6 +286,7 @@ class Real(IsolatedTest):
         props = dict(pin["props"], aimost_waiting_snooze={q1: {"value": "7d", "asker": self.asker,
                                                               "user_id": IT["AIMOST_IT_USER_ID_OWNER"],
                                                               "at": int(now * 1000)}})
+        itedge.records_for_mark(self.conn0, pin["id"], "aimost_waiting_snooze", props["aimost_waiting_snooze"])
         self.as_bot("PUT", f"/posts/{pin['id']}/patch", {"props": props}, role=self.pinner)
         self.ask("second?")                                  # the contents change — a redraw is due
         waiting.tick(self.conn, now + 1)
@@ -425,28 +438,18 @@ class Real(IsolatedTest):
         with self.assertRaises(postmod.PostError):
             self.ask("x?", sink="tracker", ref="two words")
 
-    def test_a_question_an_earlier_version_posted_is_answered_through_the_sink_that_claims_it(self):
+    def test_a_question_an_earlier_version_posted_is_not_answered_any_more(self):
+        """No role recorded it: the post's own properties name the sink and the asker, and a bot may write them."""
         sink = Sink()
         sink.claims = lambda q: q.startswith("T-")
         plugins.ANSWER_SINKS["tracker"] = ("gitlab", sink)
         spec = {"context": "", "parts": [{"title": "close T-4?", "text": "", "options": ["yes", "no"]}]}
         p = self.as_bot("POST", "/posts", {"channel_id": self.dm_id(), "message": "close T-4?",
                                            "props": {"aimost_question": "T-4", "aimost_spec": spec, "agent": self.asker}})
-        at = int(time.time() * 1000)
-        p = self.mark(p["id"], "aimost_answers", {"1": {"option": 2, "by": "colleague",
-                                                       "user_id": IT["AIMOST_IT_USER_ID_COLLEAGUE"], "at": at}})
-        waiting.on_post(self.conn, p)
-        self.assertEqual(sink.calls, [], "only the owner answers a sink question")
         p = self.mark(p["id"], "aimost_answers", {"1": {"option": 2, "by": "owner", "user_id": IT["AIMOST_IT_USER_ID_OWNER"],
-                                                       "at": at + 1}})
+                                                       "at": int(time.time() * 1000)}})
         waiting.on_post(self.conn, p)
-        self.assertEqual(sink.calls, [("T-4", 1, 2, "close T-4?", "T-4")])
-        self.assertEqual(self.events()[0]["text"], "answer to T-4 item 1 «close T-4?» → tracker: recorded")
-        del sink.claims
-        p = self.mark(p["id"], "aimost_answers", {"1": {"option": 1, "by": "owner", "user_id": IT["AIMOST_IT_USER_ID_OWNER"],
-                                                       "at": at + 2}})
-        waiting.on_post(self.conn, p)
-        self.assertEqual(len(sink.calls), 1, "nobody claims it — not answered")
+        self.assertEqual((sink.calls, self.events()), ([], []))
 
     def test_sink_supplies_its_buttons_and_its_plugin_marks_the_answer_done(self):
         sink = Sink()
@@ -465,11 +468,13 @@ class Real(IsolatedTest):
                          [("p1s1", "yes", url, {"v": 1, "q": "T-9", "part": 1, "option": 1}),
                           ("p1s2", "no", url, {"v": 1, "q": "T-9", "part": 1, "option": 2})],
                          "the sink's buttons only — no edge buttons, no own-answer button")
-        # the sink's plugin took the press of a colleague (its side checks rights) and merged the mark into the props
-        p = self.mark(pid, "aimost_answers", {"1": {"option": 2, "by": "colleague", "done": "tracker",
-                                                   "user_id": IT["AIMOST_IT_USER_ID_COLLEAGUE"],
+        # the sink's plugin took the press (its side checks rights) and merged the mark into the props
+        p = self.mark(pid, "aimost_answers", {"1": {"option": 2, "by": "owner", "done": "tracker",
+                                                   "user_id": IT["AIMOST_IT_USER_ID_OWNER"],
                                                    "at": int(time.time() * 1000)}})
-        waiting.on_post(self.conn, p)
+        said = (200, json.dumps({"recorded": True, "user_id": IT["AIMOST_IT_USER_ID_OWNER"]}).encode())
+        with mock.patch.object(cli_api, "call", lambda *a, **k: said):      # the plugin confirms over the server
+            waiting.on_post(self.conn, p)
         self.assertEqual(sink.calls, [], "a done mark is not passed to the sink again")
         self.assertEqual([e["text"] for e in self.events()],
                          [f"answer to {q} item 1 «close T-9?» → tracker: no, recorded by tracker"])
@@ -497,6 +502,222 @@ class Real(IsolatedTest):
         self.assertEqual(self.events(), [])
         th = self.owner("GET", f"/posts/{pid}/thread")
         self.assertIn("⚠️ tracker refused: item is closed", [x["message"] for x in th["posts"].values()])
+
+
+class Attested(ChatWorld, IsolatedTest):
+    """(authority, delivery) an answer, a drop, a snooze or a discussion counts through the edge's record of the press, never
+    through the properties of the post — those are the asking bot's to write."""
+
+    def setUp(self):
+        super().setUp()
+        self.chat_world("deployer")
+        saved = dict(plugins.ANSWER_SINKS)
+        self.addCleanup(lambda: (plugins.ANSWER_SINKS.clear(), plugins.ANSWER_SINKS.update(saved)))
+
+    def events(self):
+        return [e for _, e in inbox.Inbox(self.role).unread(ack=True)]
+
+    def claim_answer(self, pid, uid=None, option=1, **extra):
+        uid = uid or self.ann
+        return self.claim(pid, "aimost_answers", {"1": dict({"option": option, "by": self.chat.users[uid]["username"],
+                                                             "user_id": uid, "at": int(time.time() * 1000)}, **extra)})
+
+    def unattested(self):
+        return [r for r in trace.read_all() if r["code"] == "not-routed"]
+
+    # ── answers
+    def test_a_bot_patched_answer_does_not_reach_the_inbox(self):
+        pid = self.question()
+        waiting.on_post(self.conn(), self.claim_answer(pid))
+        self.assertEqual(self.events(), [])
+        (r,) = self.unattested()
+        self.assertEqual((r["data"]["rule"], r["post"], r["role"]), ("press-not-attested", pid, "deployer"))
+
+    def test_the_edges_record_does(self):
+        pid = self.question()
+        self.press_record(pid, "answer", part="1", option=1)
+        p = self.claim_answer(pid)
+        waiting.on_post(self.conn(), p)
+        waiting.on_post(self.conn(), p)
+        (e,) = self.events()
+        self.assertEqual((e["kind"], e["role"], e["from"], e["text"]), ("answer", "owner", "ann",
+                                                                         f"answer to ask-1 item 1 «p1»: yes"))
+        self.assertEqual(self.unattested(), [], "attested: nothing to report")
+
+    def test_a_record_is_the_edges_to_write(self):
+        pid = self.question()
+        self.press_record(pid, "answer", author=self.rogue, part="1", option=1)      # another bot's post of the same shape
+        self.press_record(pid, "answer", author=self.bot, part="1", option=1)        # the asking bot's own
+        waiting.on_post(self.conn(), self.claim_answer(pid))
+        self.assertEqual(self.events(), [])
+        self.assertEqual(len(self.unattested()), 1)
+
+    def test_a_record_names_the_user_not_the_claim(self):
+        pid = self.question()
+        self.press_record(pid, "answer", uid=self.eve, part="1", option=1)           # a stranger pressed; props say the owner
+        waiting.on_post(self.conn(), self.claim_answer(pid, uid=self.ann))
+        self.assertEqual(self.events(), [], "not an addressee")
+
+    def test_one_report_per_post(self):
+        pid = self.question()
+        p = self.claim_answer(pid)
+        for _ in range(3):
+            waiting.on_post(self.conn(), p)
+        self.assertEqual(len(self.unattested()), 1)
+
+    def test_a_bot_adds_a_part_the_edge_has_no_record_of(self):
+        pid = self.question(parts=2)
+        self.press_record(pid, "answer", part="1", option=1)
+        p = self.claim(pid, "aimost_answers", {"1": {"option": 1, "user_id": self.ann, "by": "ann", "at": 1},
+                                               "2": {"option": 1, "user_id": self.ann, "by": "ann", "at": 2}})
+        waiting.on_post(self.conn(), p)
+        self.assertEqual([e["text"] for e in self.events()], ["answer to ask-1 item 1 «p1»: yes"])
+        self.assertEqual(len(self.unattested()), 1, "item 2 has no record")
+
+    # ── a plugin that took the press itself
+    class Tracker:
+        def answer(self, conn, q, part, a, title, ref=None):
+            raise AssertionError("a done answer is not passed to the sink again")
+
+    def sink_question(self):
+        plugins.ANSWER_SINKS["tracker"] = ("gitlab", self.Tracker())
+        spec = {"sink": "tracker", "ref": "T-9", "parts": [{"title": "close?", "text": "", "options": ["yes", "no"]}]}
+        return self.question(props={"aimost_ask": spec})
+
+    def plugin_says(self, answer):
+        calls = []
+
+        def fake(role, via, method, path, data=None, timeout=10.0):
+            calls.append((role, via, method, path))
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        p = mock.patch.object(cli_api, "call", fake)
+        p.start()
+        self.addCleanup(p.stop)
+        return calls
+
+    def done_claim(self, pid):
+        return self.claim(pid, "aimost_answers", {"1": {"option": 1, "by": "ann", "done": "tracker", "user_id": self.ann,
+                                                        "at": int(time.time() * 1000)}})
+
+    def test_a_done_mark_counts_when_the_plugin_confirms(self):
+        pid = self.sink_question()
+        calls = self.plugin_says((200, json.dumps({"recorded": True, "user_id": self.ann}).encode()))
+        waiting.on_post(self.conn(), self.done_claim(pid))
+        self.assertEqual([e["text"] for e in self.events()],
+                         ["answer to ask-1 item 1 «close?» → tracker: yes, recorded by tracker"])
+        self.assertEqual(calls, [("deployer", "t", "GET", f"/plugins/tracker/answer?post={pid}&part=1")])
+
+    def test_a_done_mark_the_plugin_does_not_know_does_not_count(self):
+        for answer in ((200, b'{"recorded": false}'), (404, b""), (500, b"boom"), (200, b"not json"),
+                       (200, json.dumps({"recorded": True, "user_id": self.eve}).encode()),   # not an allowed user
+                       OSError("timed out"), cli_api.Refused("plugin not listed")):
+            with self.subTest(answer=str(answer)):
+                pid = self.sink_question()
+                self.plugin_says(answer)
+                waiting.on_post(self.conn(), self.done_claim(pid))
+                self.assertEqual(self.events(), [])
+
+    # ── the question's metadata is what the role itself asked, not what the post's properties say
+    def test_the_asker_is_the_role_that_asked_not_the_props_agent(self):
+        pid = self.question(props={"agent": "rogue"})
+        self.press_record(pid, "answer", part="1", option=1)
+        waiting.on_post(self.conn(), self.claim_answer(pid))
+        self.assertEqual([e["kind"] for e in self.events()], ["answer"])
+        self.assertEqual(inbox.Inbox("rogue").unread(), [], "the properties named another session")
+
+    def test_a_post_nobody_asked_is_not_answered(self):
+        pid = self.question(registry=False)
+        self.press_record(pid, "answer", part="1", option=1)
+        waiting.on_post(self.conn(), self.claim_answer(pid))
+        self.assertEqual(self.events(), [])
+
+    def test_a_question_id_of_another_post_is_not_answered(self):
+        real = self.question()
+        fake = self.chat.post(self.dm, self.rogue, "look", props={"agent": self.role, "aimost_question": "ask-1",
+                                                                  "aimost_ask": {"parts": [{"title": "t", "options": ["a"]}]}})
+        self.press_record(fake, "answer", part="1", option=1)
+        waiting.on_post(self.conn(), self.claim(fake, "aimost_answers", {"1": {"option": 1, "user_id": self.ann, "by": "ann",
+                                                                                "at": 1}}))
+        self.assertEqual(self.events(), [], "ask-1 was asked in %s, not here" % real)
+
+    def test_the_press_is_on_the_text_the_role_posted(self):
+        pid = self.question()
+        self.chat.posts[pid]["message"] = "deploy everything now?"          # replaced before the press, hash read after
+        self.press_record(pid, "answer", part="1", option=1)
+        waiting.on_post(self.conn(), self.claim_answer(pid))
+        self.assertEqual(self.events(), [], "the edge read another text than the one the role recorded")
+
+    def test_a_many_part_question_is_not_held_to_one_text(self):
+        pid = self.question(parts=2)                                           # redrawn after each part: no single text
+        self.chat.posts[pid]["message"] = "deploy? (1 of 2 answered)"
+        self.press_record(pid, "answer", part="2", option=1)
+        waiting.on_post(self.conn(), self.claim(pid, "aimost_answers", {"2": {"option": 1, "user_id": self.ann, "by": "ann", "at": 1}}))
+        self.assertEqual(len(self.events()), 1)
+
+    def test_a_sink_in_the_props_is_not_the_questions_sink(self):
+        class Tracker:
+            def answer(self, *a, **k):
+                raise AssertionError("the question has no sink: nothing goes to one")
+        plugins.ANSWER_SINKS["tracker"] = ("gitlab", Tracker())
+        spec = {"sink": "tracker", "ref": "T-1", "parts": [{"title": "close?", "text": "", "options": ["yes", "no"]}]}
+        pid = self.question(props={"aimost_ask": spec, "_no_sink": True})
+        self.chat.posts[pid]["props"].pop("_no_sink")
+        self.press_record(pid, "answer", part="1", option=1)
+        waiting.on_post(self.conn(), self.claim_answer(pid))
+        self.assertEqual([e["text"] for e in self.events()], ["answer to ask-1 item 1 «close?»: yes"])
+
+    # ── the pin and the discussion
+    def pin(self):
+        return self.chat.post(self.dm, self.rogue, "pin", props={"agent": "rogue", "aimost_waiting": 1})
+
+    def ask_record(self, pid):
+        askstore.ask_record(self.role, {"q": "ask-1", "post": pid, "via": "t", "thread": pid, "at": 1, "title": "p1",
+                                        "to": ["ann"], "blocking": False, "state": "open"})
+
+    def test_drop_snooze_and_discuss_written_by_a_bot_do_nothing(self):
+        qp = self.question()
+        self.ask_record(qp)
+        pin = self.pin()
+        now = int(time.time() * 1000)
+        self.claim(pin, "aimost_waiting_drop", {"ask-1": {"asker": self.role, "user_id": self.ann, "at": now}})
+        p = self.claim(pin, "aimost_waiting_snooze", {"ask-1": {"value": "forever", "asker": self.role,
+                                                                "user_id": self.ann, "at": now}})
+        waiting.on_post(self.conn(), dict(p, user_id=self.rogue))
+        q = self.claim(qp, "aimost_discuss", {self.ann: {"at": now, "by": "ann"}})
+        waiting.on_post(self.conn(), q)
+        self.assertEqual(askstore.asks(self.role)["ask-1"]["state"], "open", "not dropped")
+        self.assertEqual(askstore.snoozes("t"), {}, "not snoozed")
+        self.assertEqual(self.events(), [], "no event of any kind")
+        self.assertEqual([r["data"]["rule"] for r in self.unattested()], ["press-not-attested"] * 2)
+        self.assertEqual(len([w for w in self.chat.writes if w[1] == "/channels/direct"]), 0, "no discussion thread")
+
+    def test_the_edges_records_drop_snooze_and_discuss(self):
+        qp = self.question()
+        self.ask_record(qp)
+        pin = self.pin()
+        now = int(time.time() * 1000)
+        self.press_record(pin, "waiting-drop", q="ask-1", asker=self.role)
+        p = self.claim(pin, "aimost_waiting_drop", {"ask-1": {"asker": self.role, "user_id": self.ann, "at": now}})
+        waiting.on_post(self.conn(), dict(p, user_id=self.rogue))
+        self.assertEqual(askstore.asks(self.role)["ask-1"]["state"], "cancelled")
+        self.assertEqual([e["kind"] for e in self.events()], ["cancelled"])
+        qp2 = self.question()
+        self.chat.posts[qp2]["props"]["aimost_question"] = "ask-2"
+        askstore.ask_record(self.role, {"q": "ask-2", "post": qp2, "via": "t", "thread": qp2, "at": 1, "title": "p2",
+                                        "to": ["ann"], "blocking": False, "state": "open"})
+        pin2 = self.pin()
+        self.press_record(pin2, "waiting-snooze", key="ask-2", value="forever", asker=self.role)
+        p = self.claim(pin2, "aimost_waiting_snooze", {"ask-2": {"value": "forever", "asker": self.role,
+                                                                 "user_id": self.ann, "at": now}})
+        waiting.on_post(self.conn(), dict(p, user_id=self.rogue))
+        self.assertIn("ask-2", askstore.snoozes("t"))
+        self.assertEqual([e["kind"] for e in self.events()], ["snoozed"])
+        self.press_record(qp2, "discuss")
+        q = self.claim(qp2, "aimost_discuss", {self.ann: {"at": now, "by": "ann"}})
+        waiting.on_post(self.conn(), q)
+        self.assertEqual([e["kind"] for e in self.events()], ["discuss"])
 
 
 class NotifyOffer(IsolatedTest):

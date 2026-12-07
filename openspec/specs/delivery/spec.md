@@ -517,8 +517,8 @@ Test: `tests/test_setup.py` (GuardCheck.test_bundled_adapters_are_guarded)
 
 ### Requirement: Every delivery decision leaves one record in the decision log
 The [bridge](../../../docs/glossary.md#bridge) SHALL write one record of the [decision log](../../../docs/glossary.md#decision-log) for every decision it, the inbox, the dispatcher or a delivery hook takes about a post, naming the decision by a reason code, the role, the connection, the post id and thread id where the decision concerns a post, and the inbox line number where an event exists.
-The codes are: `routed` (a post reached a role's inbox, with the rule that matched), `not-routed` (with `no-rule`, `muted`, `edge-paused`, `loop-guard` or `unknown-addressee` as the reason), `excluded-role` (once per bridge start for a role the connection's `EXCLUDE` names), `event-written` (with the line number and whether the event is held), `held` and `released` (working hours), `peer-deferred` (a peer's post not handed over in an owner's turn), `wake-sent` (the kind, the adapter and the result — `ok`, `failed` or `timeout`), `wake-skipped` (with `mode-cli`, `cli-no-live`, `busy`, `waiting`, `served`, `relaunch-off`, `relaunch-warn`, `nobody`, `adapter-error`, `silent` or `unknown-fields` as the reason), `wake-verdict` (`read` or `not-read` with the seconds) and `read` (the line range an acknowledgement moved the cursor over, and who read).
-A post that nobody could have expected to reach a role — talk between people, a bot's post that does not mention the role — SHALL leave no record.
+The codes are: `routed` (a post reached a role's inbox, with the rule that matched), `not-routed` (with `no-rule`, `muted`, `edge-paused`, `loop-guard`, `unknown-addressee`, `command-not-from-edge` or `press-not-attested` as the reason), `excluded-role` (once per bridge start for a role the connection's `EXCLUDE` names), `event-written` (with the line number and whether the event is held), `held` and `released` (working hours), `peer-deferred` (a peer's post not handed over in an owner's turn), `wake-sent` (the kind, the adapter and the result — `ok`, `failed` or `timeout`), `wake-skipped` (with `mode-cli`, `cli-no-live`, `busy`, `waiting`, `served`, `relaunch-off`, `relaunch-warn`, `nobody`, `adapter-error`, `silent` or `unknown-fields` as the reason), `wake-verdict` (`read` or `not-read` with the seconds) and `read` (the line range an acknowledgement moved the cursor over, and who read).
+A post that nobody could have expected to reach a role — talk between people, a bot's post that does not mention the role — SHALL leave no record; a command post refused for its author (`command-not-from-edge`) and a question or confirmation post whose properties claim a press that has no record of the edge (`press-not-attested`, once per post) are not such posts and leave one.
 A skipped wake SHALL be recorded once per role and batch of unread events, not once per [dispatcher pass](../../../docs/glossary.md#dispatcher-pass).
 A record SHALL carry a schema version, a time and a one-line reason in words, and MUST NOT carry the text of a message beyond a preview of at most 80 characters taken after redaction.
 
@@ -537,6 +537,11 @@ Test: `tests/test_link.py` (Trace.test_people_talk_leaves_nothing, Trace.test_un
 - **WHEN** the loop guard stops the seventh agent post in a row of a thread
 - **THEN** a `not-routed` record with `loop-guard` names the post and the thread, and a post stopped by the edge's pause mark leaves `edge-paused`
 Test: `tests/test_link.py` (Trace.test_loop_guard_and_edge_pause)
+
+#### Scenario: a bot writes a press into its own question
+- **WHEN** a session patches its own question post so that its properties claim an answer, and the edge has no record of a press on it
+- **THEN** no `answer` event reaches the inbox, and one `not-routed` record `press-not-attested` names the post
+Test: `tests/test_waiting.py` (Attested.test_a_bot_patched_answer_does_not_reach_the_inbox, Attested.test_one_report_per_post)
 
 #### Scenario: a post held for the working hours, then released
 - **WHEN** a colleague's post arrives outside a role's `HOURS`, and the hours open later

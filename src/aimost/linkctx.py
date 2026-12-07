@@ -15,7 +15,7 @@ import urllib.error
 from pathlib import Path
 from typing import Dict, Optional
 
-from . import connections, mattermost, paths
+from . import attest, connections, mattermost, paths
 
 
 def _wanted(conn: dict) -> set:
@@ -66,6 +66,31 @@ class Ctx:
         self.owner = self._find_owner() if self.bots and conn.get("OWNER") else None
         self.owner_login = self.user(self.owner).get("username") or conn.get("OWNER", "") if self.owner else ""
         self._owner_ids: Dict[str, set] = {}
+        self.edge = self._find_edge()
+
+    def _find_edge(self) -> str:
+        """The edge account's id (``EDGE_ACCOUNT``, resolved once and remembered next to the owner's), "" — none: no press
+        and no command post is attested then. A server that does not answer now costs this start the id, not the bridge."""
+        if not self.bots or not self.c.get("EDGE_ACCOUNT"):
+            return ""
+        try:
+            return attest.resolve_edge(self.c, self.api)
+        except Exception as e:
+            sys.stderr.write(f"aimost link: [{self.name}] EDGE_ACCOUNT not resolved ({type(e).__name__}) — presses and "
+                             "command posts are not attested until it is\n")
+            sys.stderr.flush()
+            return ""
+
+    def edge_id(self) -> str:
+        """The edge account's id; asked again when an earlier start could not resolve it."""
+        if not self.edge:
+            self.edge = self._find_edge()
+        return self.edge
+
+    def presses(self, post_id: str, who: Optional[str] = None) -> list:
+        """The attested presses of a post (``attest``), read from the server now."""
+        self.edge_id()
+        return attest.presses(lambda m, p, b=None: self.api(m, p, b, who=who), self.edge, post_id)
 
     def _person_by_login(self, login: str) -> Optional[dict]:
         try:

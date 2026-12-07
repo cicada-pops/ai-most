@@ -107,7 +107,9 @@ Seen on a live installation: the edge account is a bot with the system administr
 
 ### Q3. Can the edge post a record into any thread it must?
 Decided: yes for a direct message with a role's bot, where the edge is not a member: the edge account's role lets it post there (seen on a live installation).
-Not verified: a thread in a channel the edge is not a member of; read by the integration test on a stand (task 1).
+Verified on 07.12 on the disposable stand (Mattermost 12.1.0; there the edge account is a human system administrator): its record was posted into the thread of a channel it is not a member of, and into a direct message it is not a member of, and the author of a command post is the edge account (`test_edge_it`, `RealEdge.test_a_person_presses_a_button`, `ConfirmThroughEdge.test_owner_confirms`, `RealEdge.test_session_command_becomes_a_signed_post`).
+Verified by the CI integration job on pull request 172 (the same tests, green).
+Not verified: an edge account that is a bot on the stand (the stand's is a person); the live installation's bot-with-administrator account was seen to post into a direct message only.
 
 ### Q4. Do reactions expose the user in the API the bridge uses?
 Decided: yes.
@@ -119,8 +121,8 @@ Decided 07.12: yes; the edge's record carries the pressing user's id, and the br
 ### Q6. What does `spend` do while the server is unreachable?
 Decided 07.12: refuses after about 5 seconds, with the hint "chat unreachable, retry later" (D5).
 Verified in code: a hook already holds the role bot's token; today no hook calls the network synchronously, and `spend` would be the first, only for a command that matched a dangerous pattern.
-Not verified: whether the network is open to a hook under a harness sandbox.
-To be checked by hand (task 1).
+Implemented: `spend` reads the server with a total budget of about 5 seconds and refuses with "chat unreachable, retry later" (`tests/test_confirm.py`, `SpendChecksTheServer.test_the_server_does_not_answer`; `tests/test_hooks.py`, `ConfirmGuard.test_chat_unreachable_refuses_with_a_hint`).
+Not verified on a sandboxed harness; this machine runs hooks unsandboxed.
 
 ### Q7. What happens to confirmations and questions already open at the upgrade?
 Decided 07.12: they expire as unanswered; the 15-minute window makes this short, and the version note says so.
@@ -129,10 +131,30 @@ Records written before `confirm-binds-command` (the change that made a confirmat
 ### Q8. Where does the ledger live?
 Decided 07.12: a file in the bridge's state keyed by record id and command (D5); it stops a reset of the marks file, not a same-user session that edits the ledger (D6).
 The edge cannot keep it: it does not know when a command runs on the owner's machine.
-Not verified: whether the hook that runs `spend` can reach the bridge's state path in every installation.
+Implemented: `<state>/confirm-ledger/<role>.json`, written by `spend` under the lock of the mark's file before the command runs.
+Not verified on a sandboxed harness; this machine runs hooks unsandboxed.
 
 ### Q9. Is a typed answer a confirmation?
 Decided 07.12: no. The canon says a dangerous action needs a button, so a confirmation counts only through the edge's record of a press; a typed `yes` or a reaction counts as the owner's word for a question that allows free text, and never for a confirmation, and a `yes` said in a thread for another question counts for nothing.
 
 ### Q10. What is the route of the plugin check of D7?
-Open: the proposal fixes the shape (`GET /plugins/<id>/…`, the plugin id taken from the `done` value) and leaves the exact path and body to the first plugin that implements it.
+Decided with the implementation: `GET /plugins/<id>/answer?post=<post id>&part=<n>` answers `{"recorded": true, "user_id": "<id>"}` (and may add `option` or `text`, which the bridge then takes instead of the mark's); the call goes through `aimost api`, so the plugin id must also be a line of `<config>/api-plugins`, and it has a 5-second timeout.
+The allowed set for a `done` answer is the asking role's owners and the question's addressees, as for any other answer.
+
+## Addendum after the security review (07.12)
+
+- The edge account's id is not trusted from the state file: the server must say the id belongs to the `EDGE_ACCOUNT` login (kept in memory only).
+- A record is a press record only when the edge account wrote it; the same shape from another author is an ordinary post.
+- Question metadata (the asker, the question id, the sink, the addressees) is what the asking role recorded in its own registry, found by the post's id; the post's properties name nobody.
+  A question an earlier version posted has no such record and is no longer answered.
+- A "no" earlier than the "yes" settles the confirmation; the commands are a list, one code block per command.
+- Not closed: the contexts of a card's buttons are hidden from every reader (checked on the stand with an administrator's token), so the edge cannot read which answer the pressed button carries.
+  What it can do, it does: it refuses a card its bot edited (`edit_at`), and the record carries the visible buttons, which the bridge compares with what it posted.
+  A card made dishonest from the start stays possible; the remedy is a card authored by the edge account (backlog).
+
+## Addendum, third round (07.12)
+
+- A press by a person who is not allowed does not settle a confirmation; only an allowed presser's "no" does.
+- A one-part question is counted only for a press on the text the role posted (its hash is in the role's record); several parts are not checked, and the docs say so.
+- `aimost setup --check` refuses an `EDGE_ACCOUNT` that is a role's bot, and warns when the edge answers from the machine.
+- One button on a confirmation card is not done here: the next change has the edge account publish the cards, which closes the swapped context for good.
