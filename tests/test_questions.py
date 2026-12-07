@@ -43,6 +43,20 @@ class Spec(IsolatedTest):
             self.assertEqual(e.exception.code, 4)
         q.from_args(["x" * 300, "a", "b"])
 
+    def test_path_is_not_a_question(self):
+        f = self.tmp / "retell.md"
+        f.write_text("Deploy now?")
+        for t in ("/tmp/l17-retell.md", "~/q.md", "./q.md", "../q.md", str(f), f" {f} "):
+            with self.assertRaises(q.AskError) as e:
+                q.from_args([t, "a", "b"])
+            self.assertEqual(e.exception.code, 4, t)
+            self.assertIn("file path", str(e.exception))
+        spec = {"parts": [{"title": "/tmp/q.md", "options": ["a", "b"]}]}
+        with self.assertRaises(q.AskError):
+            q.check(spec)
+        for t in ("Deploy now?", "Merge /tmp/x.md into the docs?", "Release?", "1/2 done — go on?"):
+            q.from_args([t, "a", "b"])
+
 
 class OptionLength(IsolatedTest):
     """A button is a short label (spec: questions, "A button is a short label…")."""

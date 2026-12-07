@@ -14,6 +14,7 @@ the server's request limit.
 from __future__ import annotations
 
 import json
+import os
 import secrets
 import time
 from typing import Dict, List, Optional, Tuple
@@ -97,6 +98,15 @@ def _check_options(options: list, item: int = 0) -> None:
         "thread first.", 4)
 
 
+def looks_like_path(title: str) -> bool:
+    """One word that names a file — ``/tmp/q.md``, ``~/x``, ``./x`` or an existing file: an agent meant "read the
+    question from there", and the person would see the path as the question."""
+    t = title.strip()
+    if not t or any(c.isspace() for c in t):
+        return False
+    return t.startswith(("/", "~/", "./", "../")) or os.path.isfile(os.path.expanduser(t))
+
+
 def check(spec: dict) -> dict:
     parts = spec.get("parts")
     if not isinstance(parts, list) or not parts:
@@ -108,6 +118,11 @@ def check(spec: dict) -> dict:
         t = part.get("title") or ""
         if not t.strip():
             raise AskError(f"--ask: item {k} has no question (title)")
+        if looks_like_path(t):
+            raise AskError(
+                f"--ask: question{f' {k}' if len(parts) > 1 else ''} is a file path ({t.strip()!r}), not a question: "
+                "the question text goes into the argument itself, the bridge does not read files there. Context — a "
+                "separate post (`aimost post --file x.md`) or the text/context fields of a .json spec.", 4)
         if len(t) > TITLE_MAX or "\n" in t.strip():
             raise AskError(
                 f"--ask: question{f' {k}' if len(parts) > 1 else ''} — {len(t)} characters"
