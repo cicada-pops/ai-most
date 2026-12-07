@@ -395,10 +395,12 @@ class EdgeCard(ChatWorld, IsolatedTest):
 
     def run_request(self, timeout=5, **kw):
         out = {}
+        self.read = threading.Event()     # the bridge has read its card: a press before that would be compared with a later card
 
         def go():
             try:
-                out["id"] = confirm.request("deployer", SPEC, via="t", timeout=timeout, **kw)
+                out["id"] = confirm.request("deployer", SPEC, via="t", timeout=timeout,
+                                            log=lambda m: m.startswith("waiting for") and self.read.set(), **kw)
             except confirm.ConfirmError as e:
                 out["code"], out["why"] = e.code, str(e)
             except Exception as e:                 # surfaced by the assertions
@@ -408,6 +410,8 @@ class EdgeCard(ChatWorld, IsolatedTest):
         return t, out
 
     def wait_card(self):
+        if getattr(self, "read", None) is not None:
+            self.read.wait(20)
         for _ in range(300):
             if self.cards():
                 return self.cards()[0]
