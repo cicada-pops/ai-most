@@ -76,7 +76,7 @@ The button is off unless the setting turns it on.
 #### Scenario: the setting is off
 - **WHEN** a connection has no `ASK_BUTTON` setting, and its role asks a question
 - **THEN** the *edge*'s *card* has no "❓" button
-Test: NEW — `tests/test_post.py` (Asks.test_the_question_button_follows_the_setting)
+Test: NEW — `tests/test_post.py` (EdgeAsks.test_the_question_button_follows_the_setting)
 
 #### Scenario: the owner asks before confirming
 - **WHEN** a connection sets `ASK_BUTTON=on`, and the *owner* presses "❓" on its confirmation *card* and writes "which hosts?"

@@ -6,12 +6,17 @@ The actions it covers SHALL be those of the record, which carries the command bl
 A mark whose confirmation has an earlier "no" record MUST be refused for good, and the commands the *owner* saw are a list with one entry per command, so a command of two lines is not two commands.
 A record on a *card* a *bot* drew MUST NOT count, whatever it says.
 A mark without a record, with a record that does not check, or while the server cannot be reached MUST be refused; with the server unreachable the refusal comes after about 5 seconds and says "chat unreachable, retry later".
-A `done` mark on an answer, written by a plugin on the server, SHALL count only after the *bridge* asks that plugin over the server whether it recorded the answer; "no", an error or no reply does not count.
+A `done` mark on an answer, written by a plugin on the server, SHALL count only after the *bridge* asks that plugin over the server whether it recorded the answer; "no", an error or no reply does not count, and neither does a reply that names a question (`q`, the plugin's own id of it, such as `<plan>/Q-<n>`) other than the `ref` the *[bridge](../../../../../docs/glossary.md#bridge)* holds for that question in its registry; a reply without `q` is taken as before.
 
 #### Scenario: a bot writes a done mark
 - **WHEN** a session writes a `done` mark on an answer, and the plugin it names did not record that answer
 - **THEN** the answer does not count and no `answer` event reaches the inbox
 Test: `tests/test_waiting.py` (Attested.test_a_done_mark_the_plugin_does_not_know_does_not_count, Attested.test_a_done_mark_counts_when_the_plugin_confirms)
+
+#### Scenario: a plugin answers for another question
+- **WHEN** a session writes a `done` mark on an answer, and the plugin replies that it recorded an answer for a question other than the one the registry holds for this post
+- **THEN** the answer does not count and no `answer` event reaches the inbox
+Test: `tests/test_waiting.py` (EdgeCard.test_a_plugin_reply_for_another_question_does_not_count, EdgeCard.test_a_plugin_reply_for_this_question_counts, EdgeCard.test_a_plugin_reply_without_q_still_counts)
 
 #### Scenario: a spent confirmation set back to unused
 - **WHEN** a confirmation was spent and the session rewrites its marks file with `used: false`

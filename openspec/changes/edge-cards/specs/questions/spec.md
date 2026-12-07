@@ -9,7 +9,7 @@ The free-text dialog SHALL stay as it is, recorded by the *edge* on its *card*.
 #### Scenario: a question of two parts
 - **WHEN** a role asks a question of two parts, and the *[owner](../../../../../docs/glossary.md#owner)* answers the first with a button and the second in the dialog
 - **THEN** the *edge*'s *card* shows both answers, and the session gets two `answer` events, the second with the retelling demand
-Test: NEW — `tests/test_post.py` (Asks.test_a_question_goes_through_the_edge), `tests/test_waiting.py` (EdgeCard.test_two_parts_on_the_edge_card)
+Test: NEW — `tests/test_post.py` (EdgeAsks.test_a_question_goes_through_the_edge), `tests/test_waiting.py` (EdgeCard.test_two_parts_on_the_edge_card)
 
 #### Scenario: a press on a question card a bot drew
 - **WHEN** a session posts a question *card* with its own *bot* and the *owner* presses a button
@@ -19,12 +19,12 @@ Test: NEW — `tests/test_waiting.py` (EdgeCard.test_a_bot_drawn_question_is_not
 #### Scenario: the session cancels its question
 - **WHEN** the session runs `aimost post --cancel <ask-id> "<why>"`
 - **THEN** the *edge* closes its *card* in place with "⏹ Question cancelled: <why>", and a later press does not reach the inbox
-Test: NEW — `tests/test_post.py` (Asks.test_cancel_goes_through_the_edge)
+Test: NEW — `tests/test_post.py` (EdgeAsks.test_cancel_goes_through_the_edge)
 
 #### Scenario: the edge does not answer
 - **WHEN** a role asks a question, and the command `/agent card` fails
 - **THEN** `aimost post --ask` exits with code 3, the request post is deleted, and no question is in the thread, neither as a *card* nor as text
-Test: NEW — `tests/test_post.py` (Asks.test_the_edge_down_refuses_a_question)
+Test: NEW — `tests/test_post.py` (EdgeAsks.test_the_edge_down_refuses_a_question)
 
 ### Requirement: The owner declines a question
 Every question *card* SHALL carry a "🚫 Decline" button, whatever `ASK_BUTTON` says; those who may answer the question MAY press it, and a press by anyone else MUST NOT count.
