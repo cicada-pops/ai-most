@@ -21,7 +21,7 @@ Test: `tests/test_address.py` (Grammar.test_a_mention_elsewhere_or_of_another_lo
 Test: `tests/test_address.py` (Grammar.test_a_name_followed_by_punctuation_is_bad)
 
 ### Requirement: An address puts the body into the session's inbox under the real author
-For an address, the bridge SHALL put the body into the inbox of the named session as a `message` event whose `from` is the chat login of the post's author, whose sender role is computed from that author (the connection owner and the session's co-owners are `owner`, another bot is `peer`, anyone else is `person`), and which carries `via`, the channel, the thread and the post as for any chat event.
+For an address, the bridge SHALL put the body into the inbox of the named session as a `message` event whose `from` is the chat login of the post's author, whose sender role is computed from that author (the connection [owner](../../../../../docs/glossary.md#owner) and the session's co-owners are `owner`, another [bot](../../../../../docs/glossary.md#bot) is `peer`, anyone else is `person`), and which carries `via`, the channel, the thread and the post as for any chat event.
 Nothing in the text of the post MUST be able to set `from`, the role or the thread of the event.
 The event SHALL be written before anything asks whether the session is live, and the bridge MUST NOT ask: a session that is closed, busy or in the wake list is addressed the same way and the dispatcher wakes it as for any event.
 The working hours hold the event of anyone but the owner as for any chat post.
@@ -88,7 +88,7 @@ Test: `tests/test_link.py` (Relay.test_the_loop_guard_stops_an_addressed_thread)
 Test: `tests/test_address.py` (Route.test_the_rate_limit_notifies_once)
 
 ### Requirement: An addressed post does not wake a cli session
-Because an addressed post carries `via`, it MUST be a chat event and not a local peer's message: for a session in `cli` mode it SHALL be stored, the post SHALL get ⌨️ instead of 📬, nobody SHALL be woken, and the decision log SHALL say `mode-cli`; the session answers when its owner runs `/inbox`.
+Because an addressed post carries `via`, it MUST be a chat event and not a local peer's message: for a session in `cli` mode it SHALL be stored, the post SHALL get ⌨️ instead of 📬, nobody SHALL be woken, and the [decision log](../../../../../docs/glossary.md#decision-log) SHALL say `mode-cli`; the session answers when its owner runs `/inbox`.
 
 #### Scenario: a cli session is addressed
 - **WHEN** a person addresses an idle live session in `cli` mode
