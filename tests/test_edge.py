@@ -669,6 +669,89 @@ class EdgeCards(World):
                          "the edge's own last write does not stop the next press")
         self.assertEqual(len(self.records()), 2)
 
+    def sink_spec(self, url, ctx=None):
+        spec = json.loads(json.dumps(SPEC2))
+        spec["to"] = ["alice"]
+        spec["parts"][0]["actions"] = [{"name": "No, stop", "type": "button",
+                                        "integration": {"url": url, "context": ctx or {"part": 2, "option": 1}}}]
+        return spec
+
+    def test_a_plugin_button_pointing_at_the_edge_is_refused(self):
+        e = self.edge()
+        for n, url in enumerate(("http://edge:1/action", "http://edge:1/action/", "http://EDGE:1/Action", "edge:1/action",
+                                 "http://edge:1/other", "HTTP://Edge:1")):
+            self.request(self.ask_payload(spec=self.sink_spec(url), to=["alice"]), rid=f"R{n}")
+            self.refused(self.serve(e, f"R{n}"), "edge")
+        self.assertEqual(self.mm.requests("POST", r"^/posts$"), [], "no card")
+
+    def test_no_plugin_button_carries_the_edges_signature(self):
+        e = self.edge()
+        card = self.card(e, self.ask_payload(spec=self.sink_spec("http://plugin:9/press"), to=["alice"]))
+        plugin = [a for att in card["props"]["attachments"] for a in att.get("actions") or []
+                  if a["integration"]["url"] == "http://plugin:9/press"]
+        self.assertEqual(len(plugin), 1)
+        self.assertEqual(plugin[0]["integration"]["context"], {"part": 2, "option": 1}, "left as the plugin gave it")
+        card = self.card(e, self.ask_payload(spec=self.sink_spec("http://plugin:9/press", {"csig": "x", "card": "y"}),
+                                             to=["alice"]), rid="R2")
+        ctx = [a for att in card["props"]["attachments"] for a in att.get("actions") or []
+               if a["integration"]["url"] == "http://plugin:9/press"][0]["integration"]["context"]
+        self.assertNotEqual(ctx.get("csig"), edgecards.sign(e, dict(ctx, card=card["props"]["aimost_card"]["nonce"])))
+
+    def test_close_and_redraw_need_a_card_nobody_edited(self):
+        e = self.edge()
+        card = self.card(e, self.ask_payload())
+        self.mm.posts[card["id"]]["edit_at"] = 999999
+        for n, body in enumerate(({"kind": "redraw"}, {"kind": "close", "outcome": "cancelled", "why": "x"})):
+            self.request(dict(body, card=card["id"]), rid=f"R{n}")
+            self.refused(self.serve(e, f"R{n}"), "edit")
+
+    def test_redraw_signs_only_what_the_edge_published(self):
+        e = self.edge()
+        card = self.card(e, self.ask_payload())
+        self.mm.posts[card["id"]]["props"]["aimost_ask"]["parts"][0]["options"] = ["go", "stop"]   # a changed spec
+        self.request({"kind": "redraw", "card": card["id"]}, rid="R2")
+        self.refused(self.serve(e, "R2"), "spec")
+
+    def test_redraw_after_decline_or_cancel_draws_no_buttons(self):
+        e = self.edge()
+        card = self.card(e, self.ask_payload())
+        self.hit(e, card, "🚫 Decline", user="UB")
+        self.request({"kind": "redraw", "card": card["id"]}, rid="R2")
+        self.refused(self.serve(e, "R2"), "closed")
+        self.assertEqual(self.buttons(self.mm.posts[card["id"]]), {})
+        card = self.card(e, self.ask_payload(), rid="R3")
+        self.request({"kind": "close", "card": card["id"], "outcome": "cancelled", "why": "moot"}, rid="R4")
+        self.serve(e, "R4")
+        self.request({"kind": "redraw", "card": card["id"]}, rid="R5")
+        self.refused(self.serve(e, "R5"), "closed")
+        self.assertEqual(self.buttons(self.mm.posts[card["id"]]), {})
+
+    def test_the_edge_without_a_card_key_does_not_start(self):
+        err = self.edge(EDGE_MASTER=None, EDGE_SECRET="s3").check()
+        self.assertIn("EDGE_CARD_SECRET", err or "")
+        self.assertIsNone(self.edge(EDGE_MASTER=None, EDGE_SECRET="s3", EDGE_CARD_SECRET="c4rd").check())
+        self.assertIsNone(self.edge(EDGE_SECRET="s3").check())
+        from aimost import install
+        text = (install.DATA / "config" / "edge.env.example").read_text()
+        self.assertIn("EDGE_CARD_SECRET", text)
+
+    def test_the_connection_template_does_not_say_edge_secret_signs_cards(self):
+        from aimost import install
+        text = (install.DATA / "config" / "connection.env.example").read_text()
+        self.assertNotIn("signs question and confirmation buttons", text)
+
+    def test_a_dialog_of_a_card_is_signed_with_the_card_key_not_edge_secret(self):
+        import hashlib
+        import hmac
+        e = self.edge(EDGE_MASTER=None, EDGE_SECRET="s3", EDGE_CARD_SECRET="c4rd")
+        st = {"post_id": "CA", "q": "ask-1"}
+        body = json.dumps(st, sort_keys=True, ensure_ascii=False)
+        by_secret = hmac.new(b"s3", ("dialog|" + body).encode(), hashlib.sha256).hexdigest()
+        self.assertNotEqual(e.state_sig(st), by_secret, "a session can read EDGE_SECRET")
+
+    def test_no_dead_constant(self):
+        self.assertFalse(hasattr(edgecards, "CARD_BUTTON_KINDS"))
+
     def test_a_question_card_has_decline_and_the_ask_button_follows_the_request(self):
         e = self.edge()
         card = self.card(e, self.ask_payload())
