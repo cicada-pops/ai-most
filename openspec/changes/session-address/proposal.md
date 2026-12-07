@@ -2,19 +2,19 @@
 
 ## Why
 
-A session without a bot of its own can speak to the owner only: the relay bot carries its questions and posts into the owner's direct message, and reads nothing else there but the owner's replies in those threads.
+A session without a [bot](../../../docs/glossary.md#bot) of its own can speak to the [owner](../../../docs/glossary.md#owner) only: the relay bot carries its questions and posts into the owner's direct message, and reads nothing else there but the owner's replies in those threads.
 So a person who is in a channel, or a colleague who is not the owner, cannot hand such a session a task or a question from the chat, and the owner cannot do it from a channel either.
 A bot per session is the other way, and it costs an admin request each; many sessions are short-lived and do not deserve one.
 
 The wish is an address in the post: `@<relay>:<session> <text>`, with a fallback `@<relay> <session> <text>` that does not depend on the colon.
 The address must be read by code, not by a model: a model that reads the post and decides whom to forward it to can be talked into forwarding anywhere, with anyone's name on it.
-Code reads one word, checks it against the sessions that exist, and puts the body into that session's inbox under the real author of the post, so everything that already guards an inbox event keeps guarding this one: the peer guard, the loop guard, the working hours, the receipts and the decision log.
+Code reads one word, checks it against the sessions that exist, and puts the body into that session's inbox under the real author of the post, so everything that already guards an inbox event keeps guarding this one: the peer guard, the loop guard, the working hours, the receipts and the [decision log](../../../docs/glossary.md#decision-log).
 
 ## What changes
 
 - A new capability `address`: a post that starts with the relay's mention followed by a session name is an address.
   The grammar is one pure function: the relay's mention at the start of the post, then a colon or whitespace, then the session name, then the body; the colon is optional, so a mention completed by the client with a space works as it is.
-- The bridge puts the body into the named session's inbox as a `message` event whose `from` is the chat login of the post's author and whose role is computed from that identity, never from the text, with `via`, the channel, the thread and the post as for any chat event.
+- The [bridge](../../../docs/glossary.md#bridge) puts the body into the named session's inbox as a `message` event whose `from` is the chat login of the post's author and whose role is computed from that identity, never from the text, with `via`, the channel, the thread and the post as for any chat event.
 - An allow-list setting `ADDRESS_ALLOW=<session pattern>:<login>[+<login>],…` says who besides the owner may address which sessions; empty means the owner only.
 - A session that is unknown to the bridge, or that the author may not address, is refused in the same thread, in one reply that is the same for both cases and names, for an author who may address some session, only the sessions that author may address; an author who may address none gets a reply without any name.
 - Receipts as for any chat post: 📬 delivered, ⌨️ when the session is in `cli` mode, 👀 when the session has read the event, ⚠️ on a refusal.

@@ -4,8 +4,8 @@
 
 The Telegram extension SHALL permit any active human Mattermost user to link or unlink a private Telegram chat without an agent role.
 A pairing link SHALL expire after five minutes and SHALL be redeemable at most once.
-The edge SHALL accept authenticated personal mention events and SHALL forward only a generic message and post URL to a subscribed recipient whose channel access is still valid.
-The observer SHALL omit bot and webhook posts.
+The [edge](../../../../../docs/glossary.md#edge) SHALL accept authenticated personal mention events and SHALL forward only a generic message and post URL to a subscribed recipient whose channel access is still valid.
+The observer SHALL omit [bot](../../../../../docs/glossary.md#bot) and webhook posts.
 Pending deliveries SHALL survive edge restarts and respect temporary Telegram errors and HTTP 429 retry delays.
 
 #### Scenario: An employee with no agent is mentioned

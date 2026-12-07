@@ -2,7 +2,7 @@
 
 ### Requirement: A command registry
 Commands SHALL be declared in a registry: name, subcommand, arguments, help line, kind, and who may call (`owner` / `peer` / `person`, by default `owner`).
-At the edge the caller is the `owner` of a bot it is the `owner_id` of, a `peer` when it is a bot, otherwise a `person`; the bridge checks again with co-owners.
+At the [edge](../../../../../docs/glossary.md#edge) the caller is the `owner` of a [bot](../../../../../docs/glossary.md#bot) it is the `owner_id` of, a `peer` when it is a bot, otherwise a `person`; the [bridge](../../../../../docs/glossary.md#bridge) checks again with co-[owners](../../../../../docs/glossary.md#owner).
 Built-in commands and plugin commands (see extensions) SHALL use the same registry.
 `aimost commands register` SHALL print (or, with an admin token, create) the Mattermost slash commands with keyed URLs; printed bodies SHALL carry the resolved team id when a Mattermost token is available, and SHALL say on stderr when the team id is only the team name.
 `/<command> help` SHALL list only the subcommands the caller may use.

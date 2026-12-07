@@ -4,7 +4,7 @@
 
 ### D1. The grammar is one pure function, and the colon is optional
 
-The bridge reads the raw text of the post, not the chat server's parse of mentions, so it can accept the forms it chooses.
+The [bridge](../../../docs/glossary.md#bridge) reads the raw text of the post, not the chat server's parse of mentions, so it can accept the forms it chooses.
 A post is an address when, after leading whitespace, it starts with `@` and the relay's login (compared without regard to case), then either a colon or whitespace, then optional whitespace, then a session name, then whitespace or the end of the text.
 The session name is the longest run of the characters a role name may have (`A-Za-z0-9._-`, at most 80, the rule of `inbox.valid_name`); the name is compared with the inbox names exactly.
 The body is the rest of the text with the surrounding whitespace removed, in its own lines as written; files and attachments are appended as for any chat post.
@@ -24,20 +24,20 @@ An address that is quoted, fenced or in the middle of a post is text.
 
 ### D2. The order of the checks
 
-The address is read by code in `on_relay`, before the relay's old rule (a reply in a thread of a relay post in the owner's direct message), and a post that is not an address falls through to that rule and to the thread rule (D5), unchanged.
+The address is read by code in `on_relay`, before the relay's old rule (a reply in a thread of a relay post in the [owner](../../../docs/glossary.md#owner)'s direct message), and a post that is not an address falls through to that rule and to the thread rule (D5), unchanged.
 For an address the bridge takes these steps, and the first that fails ends the post:
 
 1. The author is the post's `user_id`; the bridge's own posts and system, webhook and progress posts are already skipped.
-   Everything later uses the login and the role computed from that id (`Link.role(uid, session)`: the connection owner and the session's co-owners are `owner`, other bots `peer`, anyone else `person`), never a word of the text.
+   Everything later uses the login and the role computed from that id (`Link.role(uid, session)`: the connection owner and the session's co-owners are `owner`, other [bots](../../../docs/glossary.md#bot) `peer`, anyone else `person`), never a word of the text.
 2. Parse (D1): `bad-address` when the name is missing or malformed, `empty` when there is no body and no file.
 3. The author may address something at all (the owner, or a login in any entry of `ADDRESS_ALLOW`); otherwise `not-allowed`.
 4. The session is known (D3) and the author may address it; otherwise `unknown-session`, the same reply for an unknown and for a forbidden one.
 5. The author's rate (D6); otherwise `rate-limited`.
 6. The thread's loop guard (`Link.loop_guard`), as for any chat post.
 7. `Link.put` writes the event into the inbox: held outside the working hours for anyone but the owner, as for any chat post.
-8. The receipt (📬, or ⌨️ for a `cli` session) and the decision log record `routed` with the rule `address`, and the thread record (D5).
+8. The receipt (📬, or ⌨️ for a `cli` session) and the [decision log](../../../docs/glossary.md#decision-log) record `routed` with the rule `address`, and the thread record (D5).
 
-The inbox is written at step 7 and the bridge asks nothing of liveness anywhere: whether the session runs, is idle or is closed is the dispatcher's concern after the event exists, as for every chat event.
+The inbox is written at step 7 and the bridge asks nothing of [liveness](../../../docs/glossary.md#liveness) anywhere: whether the session runs, is idle or is closed is the dispatcher's concern after the event exists, as for every chat event.
 A refusal at steps 2 to 6 puts nothing in any inbox, replies in the thread (D3) and sets ⚠️ on the post.
 
 ### D3. What a refusal says

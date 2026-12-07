@@ -2,12 +2,12 @@
 
 ## Why
 
-The existing Telegram notify channel delivers the waiting questions of a connection's owner only.
+The existing Telegram notify channel delivers the waiting questions of a connection's [owner](../../../docs/glossary.md#owner) only.
 A person with no agent role who is personally mentioned in a channel gets nothing — and away from the keyboard the mention is missed exactly like a waiting question was before the notify channel existed.
 
 ## What changes
 
-- The `telegram` extension gains opt-in personal mentions: `/telegram connect|status|disconnect` callable by a `person` at the edge; a one-time pairing link (five minutes, single use) binds the caller's private Telegram chat to their Mattermost user.
+- The `telegram` extension gains opt-in personal mentions: `/telegram connect|status|disconnect` callable by a `person` at the [edge](../../../docs/glossary.md#edge); a one-time pairing link (five minutes, single use) binds the caller's private Telegram chat to their Mattermost user.
   No agent role is required.
 - A new edge route `/telegram/mention` accepts HMAC-signed events (recipient, channel, post, timestamp) handed off by a Mattermost-side observer.
   Delivery goes only to a subscribed recipient whose channel access is still valid, is re-checked at send time, carries only a generic notice and the post link, and persists through edge restarts in an outbox respecting Telegram retry delays.
