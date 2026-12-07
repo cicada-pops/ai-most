@@ -150,7 +150,7 @@ class Inbox:
 
     # ── writing ────────────────────────────────────────────────────────────────────────────────────────────────────
     def put(self, text: str, *, sender: str = "", kind: str = "message", via: str = "", role: str = "",
-            channel: str = "", thread: str = "", post: str = "", held: bool = False) -> Event:
+            channel: str = "", thread: str = "", post: str = "", held: bool = False, declined: bool = False) -> Event:
         if not text:
             raise InboxError("empty text")
         e: Event = {"at": now_iso(), "from": sender, "kind": kind or "message", "text": text}
@@ -159,6 +159,8 @@ class Inbox:
                 e[k] = v
         if held:
             e["held"] = True
+        if declined:
+            e["declined"] = True        # an ``answer`` of the owner's "🚫 Decline": no option, the question is closed
         with self._locked():
             with open(self._f(".jsonl"), "a", encoding="utf-8") as f:
                 f.write(json.dumps(e, ensure_ascii=False, separators=(",", ":")) + "\n")

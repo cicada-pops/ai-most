@@ -37,7 +37,7 @@ class World(IsolatedTest):
         self.pub = c.channel(self.team, "town", "O", {self.ann, self.bob})
         self.priv = c.channel(self.team, "secret", "P", {self.ann, self.bob})
         self.dm = c.channel(self.team, "a__b", "D", {self.ann, self.bob})
-        self.env = {"EDGE_BOT_TOKEN": "t" * 26, "EDGE_SECRET": SEC[:-1] + "x", "EDGE_ADMIN_SECRET": ADM, "EDGE_ADMIN_CONFIRMERS": self.ann,
+        self.env = {"EDGE_BOT_TOKEN": "t" * 26, "EDGE_CARD_SECRET": "c" * 40, "EDGE_SECRET": SEC[:-1] + "x", "EDGE_ADMIN_SECRET": ADM, "EDGE_ADMIN_CONFIRMERS": self.ann,
                     "EDGE_ADMIN_CMD_TOKEN": TOK, "EDGE_ADMIN_LOG_CHANNEL": self.log, "EDGE_ADMIN_REQUESTER": self.req_bot,
                     "EDGE_ADMIN_STATE": str(self.tmp / "state"), "EDGE_OWNER": "ann", "EDGE_PUBLIC": "edge:1"}
         self.lines = []

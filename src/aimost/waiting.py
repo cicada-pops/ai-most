@@ -3,9 +3,10 @@ snoozes, "not relevant", discussions in a DM, deadlines and the registry backfil
 
 The bridge (``aimost link``) calls two things:
 
-* ``on_post(conn, post)`` — for every new version of a post written by one of the connection's bots: the edge leaves
-  its marks in the post's props (``aimost_answers``, ``aimost_waiting_drop``, ``aimost_waiting_snooze``, ``aimost_discuss``)
-  and a *press record* in the post's thread, authored by the edge account (``attest``). This module acts once on what the
+* ``on_post(conn, post)`` — for every new version of a post written by one of the connection's bots, or of a *card* the edge
+  account drew at one of their requests (``attest.card_of``): the edge leaves its marks in the post's props
+  (``aimost_answers``, ``aimost_declined``, ``aimost_waiting_drop``, ``aimost_waiting_snooze``, ``aimost_discuss``) and a
+  *press record* in the post's thread, authored by the edge account (``attest``). This module acts once on what the
   records say and never on the props: the props are written by the post's author, a bot, which may put anything there
   ("the owner answered"). A claim in the props with no record leaves one ``not-routed`` record, ``press-not-attested``.
 * ``tick(conn)`` — every loop: deadlines (``--ttl``), the pin, reminders. Cheap when nothing changed.
@@ -33,11 +34,11 @@ import urllib.error
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
-from . import askstore, attest, connections, inbox, mattermost, paths, plugins, questions, trace
+from . import askstore, attest, cardreq, connections, inbox, mattermost, paths, plugins, questions, trace
 from .linkctx import Ctx, _ctx, context  # noqa: F401  (the per-connection context lives with the bridge)
 from .names import P
 
-MARK_PROPS = (P("answers"), P("waiting_drop"), P("waiting_snooze"), P("discuss"))
+MARK_PROPS = (P("answers"), P("declined"), P("waiting_drop"), P("waiting_snooze"), P("discuss"))
 PIN_PROP = P("waiting")
 CHAT_SECTION = "Chat questions"
 READBACK = (f"\n{inbox.FREE_TEXT_MARK} — before acting, retell it in the thread by its consequences: what changes, what "
@@ -94,34 +95,57 @@ def put_event(to_role: str, text: str, **kw) -> None:
         log(f"{to_role}: event not written: {e}")
 
 
-def cancel_in_place(ctx: Ctx, token: str, post: dict, why: str, by: str) -> int:
-    patch = questions.cancelled_patch(post, why, by=by)
-    mattermost.api(ctx.c, "PUT", f"/posts/{post['id']}/patch", patch, token=token)
-    return patch["props"][P("cancelled")]["at"]
+def cancel_in_place(ctx: Ctx, who: str, post: dict, why: str) -> int:
+    """Cancel the card of a question of role ``who``: the edge closes its own card on that bot's request (``cardreq``) —
+    no bot edits a card. → the time the edge wrote on it."""
+    cardreq.change(lambda m, p, b=None: ctx.api(m, p, b, who=who), ctx.c, post,
+                   {"kind": "close", "outcome": "cancelled", "why": why}, props={"agent": who})
+    got = ctx.api("GET", f"/posts/{post['id']}", who=who)
+    return int(((got.get("props") or {}).get(P("cancelled")) or {}).get("at") or _now_ms())
+
+
+def own_card(ctx: Ctx, post: dict) -> Optional[str]:
+    """The role whose bot asked for this card of the edge account, None — not a card of this connection's bots."""
+    card = attest.card_of(post, ctx.edge_id())
+    return next((n for n, i in ctx.ids.items() if i == card["requester"]), None) if card else None
 
 
 # ── marks of the edge on a post ────────────────────────────────────────────────────────────────────────────────────────
-def on_post(conn: dict, post: dict, who: Optional[str] = None) -> None:
-    """Act on the edge's presses on a post. Only posts written by the connection's own bots count."""
+def on_post(conn: dict, post: dict, who: Optional[str] = None, force: bool = False) -> None:
+    """Act on the edge's presses on a post. Only posts written by the connection's own bots, and cards the edge drew at
+    their request, count; ``force`` — look at the records although the props show no mark (a question about a card leaves
+    only a record)."""
     props = post.get("props") or {}
-    if not any(props.get(k) for k in MARK_PROPS):
+    if not force and not any(props.get(k) for k in MARK_PROPS):
         return
     ctx = context(conn)
-    if not ctx.bots or post.get("user_id") not in ctx.ids.values():
+    if not ctx.bots:
         return
-    who = who or next((n for n, i in ctx.ids.items() if i == post.get("user_id")), None)
+    if attest.card_of(post, ctx.edge_id()):
+        mine = own_card(ctx, post)
+        if not mine:
+            return
+        who = who or mine
+    elif post.get("user_id") not in ctx.ids.values():
+        return
+    else:
+        who = who or next((n for n, i in ctx.ids.items() if i == post.get("user_id")), None)
     try:
         recs = ctx.presses(post["id"], who)
     except Exception as e:
         log(f"[{ctx.name}] post {post.get('id', '')[:6]}: presses not read ({type(e).__name__}) — nothing counted")
         return
-    for key, fn in ((P("answers"), on_answers), (P("waiting_drop"), on_waiting_drop),
-                    (P("waiting_snooze"), on_waiting_snooze), (P("discuss"), on_discuss)):
-        if props.get(key):
+    for keys, fn in (((P("answers"), P("declined")), on_answers), ((P("waiting_drop"),), on_waiting_drop),
+                     ((P("waiting_snooze"),), on_waiting_snooze), ((P("discuss"),), on_discuss)):
+        if any(props.get(k) for k in keys):
             try:
                 fn(ctx, post, who, recs)
             except Exception as e:
-                log(f"[{ctx.name}] post {post.get('id', '')[:6]}: {key}: {e}")
+                log(f"[{ctx.name}] post {post.get('id', '')[:6]}: {keys[0]}: {e}")
+    try:
+        on_questions(ctx, post, who, recs)
+    except Exception as e:
+        log(f"[{ctx.name}] post {post.get('id', '')[:6]}: questions about the card: {e}")
     unattested(ctx, post, recs)
 
 
@@ -180,11 +204,14 @@ def _shown(parts: list, part: int, a: dict) -> str:
     return f"option {a.get('option')}"
 
 
-def plugin_recorded(ctx: Ctx, asker: str, plugin: str, post_id: str, part: str) -> dict:
+def plugin_recorded(ctx: Ctx, asker: str, plugin: str, post_id: str, part: str, ref: str = "") -> dict:
     """What a sink's plugin says about the answer to the part of the post: ``{"user_id": …}`` and the option or text it
-    recorded when it names one; {} — it says no, errors, or does not answer in 5 s. The plugin is named by the answer's ``done`` mark, which a bot could write: the bridge asks the
-    plugin over the server (``GET /plugins/<id>/answer?post=<post id>&part=<n>`` → ``{"recorded": true, "user_id": …}``,
-    through ``aimost api``, so the plugin must be in ``<config>/api-plugins``)."""
+    recorded when it names one; {} — it says no, errors, does not answer in 5 s, or names another question. The plugin is
+    named by the answer's ``done`` mark, which a bot could write: the bridge asks the plugin over the server
+    (``GET /plugins/<id>/answer?post=<post id>&part=<n>`` → ``{"recorded": true, "user_id": …, "option": …, "q": …}``,
+    through ``aimost api``, so the plugin must be in ``<config>/api-plugins``). A reply that carries ``q`` — the question it
+    recorded the answer for, as the plugin knows it (``<plan>/Q-<n>``) — counts only when that is this question's ``ref`` in
+    the registry; a reply without ``q`` is taken as before."""
     from . import cli_api
     try:
         status, raw = cli_api.call(asker, ctx.name, "GET", f"/plugins/{plugin}/answer?post={post_id}&part={part}",
@@ -194,19 +221,26 @@ def plugin_recorded(ctx: Ctx, asker: str, plugin: str, post_id: str, part: str) 
         return {}
     if not (isinstance(d, dict) and status == 200 and d.get("recorded") is True and isinstance(d.get("user_id"), str)):
         return {}
+    if "q" in d and d["q"] != ref:
+        log(f"[{ctx.name}] {plugin}: its answer is for {str(d['q'])[:60]!r}, not for this question — not counted")
+        return {}
     return {x: d[x] for x in ("user_id", "option", "text") if x in d}
 
 
 def asked_here(ctx: Ctx, p: dict) -> Optional[tuple]:
     """(the asking role, the question id, the role's record of it) when a role of this connection asked a question in this
-    very post — by the role's own record (``askstore``), written when it asked — and the post's author is that role's bot
-    (or the relay's); None otherwise. The props of the post (``agent``, ``aimost_question``, ``sink``) name nobody."""
+    very post — by the role's own record (``askstore``), written when it asked — and the post is a question card of the edge
+    account whose requester is that role's bot (or the relay's); None otherwise. A question card a bot drew is none, and the
+    props of the post (``agent``, ``aimost_question``, ``sink``) name nobody."""
+    card = attest.card_of(p, ctx.edge_id())
+    if not card or card.get("kind") != "ask":
+        return None
     for role in askstore.ask_roles():
         for q, r in askstore.asks(role).items():
-            if r.get("post") != p["id"] or r.get("via") != ctx.name:
+            if r.get("post") != p["id"] or r.get("via") != ctx.name or card.get("q") != q:
                 continue
             bots = {ctx.ids.get(connections.bot_role(ctx.c, role) or ""), ctx.ids.get(ctx.c.get("RELAY", "").strip())}
-            if p.get("user_id") in bots - {None}:
+            if card["requester"] in bots - {None}:
                 return role, q, r
     return None
 
@@ -215,8 +249,10 @@ def on_answers(ctx: Ctx, p: dict, who: Optional[str], recs: Optional[List[dict]]
     """Answers pressed or typed through the edge: its records (``attest``), once each, only from those allowed — the
     addressees and the asking role's owners; a sink question — only the owner. A sink plugin that took the press itself
     marks the answer ``done`` in the props; that counts only when the plugin, asked over the server, says it recorded the
-    answer for this post and part and names an allowed user. An answer given after the question was cancelled does not
-    count. The answer goes to the asking session as an ``answer`` event."""
+    answer for this post and part and names an allowed user. An answer given after the question was cancelled or declined
+    does not count. The owner's "🚫 Decline" (an ``answer`` record with ``declined`` and no option) closes the question: one
+    ``answer`` event marked ``declined``, no option, and the registry says so. The answer goes to the asking session as an
+    ``answer`` event."""
     recs = ctx.presses(p["id"], who) if recs is None else recs
     props = p.get("props") or {}
     asked = asked_here(ctx, p)
@@ -237,6 +273,9 @@ def on_answers(ctx: Ctx, p: dict, who: Optional[str], recs: Optional[List[dict]]
     rec = askstore.asks(asker).get(q)
     gone = [((props.get(P("cancelled")) or {}).get("at")), (rec or {}).get("cancelled_at")]
     gone = min([x for x in gone if x], default=None)
+    # a decline by someone allowed to answer closes the question from its record on: what was recorded after it does not count
+    declines = [r for r in recs if r.get("kind") == "answer" and r.get("declined") and r.get("user_id") in allowed]
+    first_decline = min(declines, key=lambda r: (r["record_at"], r["record"]), default=None)
     ap = ctx.state("answered")
     answered = set(_jload(ap, []))
     parts = spec.get("parts") or []
@@ -244,12 +283,13 @@ def on_answers(ctx: Ctx, p: dict, who: Optional[str], recs: Optional[List[dict]]
     # a one-part question is pressed on the text the role posted (the registry keeps its hash); a question of several parts
     # is redrawn after each part, so no single text stands for it
     one_text = reg.get("hash") if len(spec.get("parts") or []) == 1 else None
-    items = [(str(r.get("part")), {x: r[x] for x in ("option", "text", "by", "user_id", "at") if x in r}, "")
-             for r in recs if r.get("kind") == "answer" and (not one_text or r.get("hash") == one_text)]
+    items = [(str(r.get("part")), {x: r[x] for x in ("option", "text", "by", "user_id", "at", "record_at") if x in r}, "")
+             for r in recs if r.get("kind") == "answer" and not r.get("declined")
+             and (not one_text or r.get("hash") == one_text)]
     if sink:
         for part, c in sorted(attest.claimed(props, P("answers")).items()):
             if c.get("done") and isinstance(c["done"], str) and part.isdigit():
-                said = plugin_recorded(ctx, asker, c["done"], p["id"], part)
+                said = plugin_recorded(ctx, asker, c["done"], p["id"], part, spec.get("ref") or "")
                 if said:
                     items.append((part, dict(c, **said), c["done"]))
     items.sort(key=lambda x: (int(x[0]) if x[0].isdigit() else 0, x[1].get("at") or 0))
@@ -264,6 +304,9 @@ def on_answers(ctx: Ctx, p: dict, who: Optional[str], recs: Optional[List[dict]]
         _jsave(ap, sorted(answered)[-5000:])
         if gone and (a.get("at") or 0) >= gone:
             log(f"[{ctx.name}] {q} item {part}: the question was cancelled — the answer does not count")
+            continue
+        if first_decline and a.get("record_at", 0) >= first_decline["record_at"]:
+            log(f"[{ctx.name}] {q} item {part}: the question was declined — the answer does not count")
             continue
         n = int(part)
         title = parts[n - 1].get("title", "") if 0 < n <= len(parts) else ""
@@ -285,6 +328,20 @@ def on_answers(ctx: Ctx, p: dict, who: Optional[str], recs: Optional[List[dict]]
         if connections.admitted(ctx.c, asker):
             put_event(asker, text, sender=by, kind="answer", via=ctx.name, role=role, thread=thread)
         log(f"[{ctx.name}] {q} item {part} → {asker}")
+    if first_decline and not gone:
+        k = f"{p['id']}:declined:{first_decline['record']}"
+        if k not in answered:
+            answered.add(k)
+            _jsave(ap, sorted(answered)[-5000:])
+            by = ctx.user(first_decline["user_id"])["username"]
+            title = " ".join(questions.title(spec).split()) or q
+            if connections.admitted(ctx.c, asker):
+                put_event(asker, f"question {q} «{title}» declined by @{by} — there is no answer to wait for",
+                          sender=by, kind="answer", via=ctx.name, declined=True, thread=p.get("root_id") or p["id"],
+                          role="owner" if first_decline["user_id"] in ctx.owner_ids(asker) else "person")
+            askstore.ask_record(asker, {"q": q, "state": "declined", "declined_at": first_decline["record_at"]})
+            log(f"[{ctx.name}] {q} → {asker}: declined by @{by}")
+        return
     if redraw and not gone:
         _redraw(ctx, p, q, spec, who)
     if rec and rec.get("post") == p["id"] and rec.get("state", "open") == "open" and not gone \
@@ -298,7 +355,8 @@ def ask_state(ctx: Ctx, post: dict, who: Optional[str] = None, unread: str = "")
     n = 0
     if (post.get("props") or {}).get(P("answers")):
         try:
-            n = len({str(r.get("part")) for r in ctx.presses(post["id"], who) if r.get("kind") == "answer"})
+            n = len({str(r.get("part")) for r in ctx.presses(post["id"], who)
+                     if r.get("kind") == "answer" and not r.get("declined")})
         except Exception:
             if unread:
                 return unread
@@ -307,15 +365,11 @@ def ask_state(ctx: Ctx, post: dict, who: Optional[str] = None, unread: str = "")
 
 
 def _redraw(ctx: Ctx, p: dict, q: str, spec: dict, who: Optional[str]) -> None:
-    """A question whose answer marks a sink's plugin wrote: drawn again — the chosen answer instead of the buttons. The
-    patch keeps the post's props (a patch replaces them whole)."""
-    props = p.get("props") or {}
-    answers = {k: {**({"option": m["option"]} if m.get("option") else {"text": m.get("text", "")}), "by": m["by"]}
-               for k, m in (props.get(P("answers")) or {}).items() if m.get("by")}
-    msg, atts = questions.render(q, spec, answers, props.get("agent"), questions.client_auth(ctx.c),
-                                 questions.action_url(ctx.c))
+    """A question whose answer marks a sink's plugin wrote: the edge draws its card again — the chosen answer instead of the
+    buttons — on the asking bot's request."""
     try:
-        ctx.api("PUT", f"/posts/{p['id']}/patch", {"message": msg, "props": {**props, "attachments": atts}}, who=who)
+        cardreq.change(lambda m, path, b=None: ctx.api(m, path, b, who=who), ctx.c, p, {"kind": "redraw"},
+                       props={"agent": who})
     except Exception as e:
         log(f"[{ctx.name}] {q}: not redrawn: {e}")
 
@@ -355,13 +409,12 @@ def on_waiting_drop(ctx: Ctx, p: dict, who: Optional[str], recs: Optional[List[d
         rec = askstore.asks(asker).get(q)
         if not rec or rec.get("state", "open") != "open" or rec.get("via") != ctx.name:
             continue
-        tok = connections.bot(ctx.c, asker)
-        if not tok:
+        if asker not in ctx.bots:
             continue
         why = f"dropped by @{ctx.c.get('OWNER')} from Waiting for you"
         try:
-            post = mattermost.api(ctx.c, "GET", f"/posts/{rec['post']}", token=tok)
-            at = cancel_in_place(ctx, tok, post, why, by=ctx.c.get("OWNER", ""))
+            post = ctx.api("GET", f"/posts/{rec['post']}", who=asker)
+            at = cancel_in_place(ctx, asker, post, why)
         except Exception as e:
             log(f"[{ctx.name}] {q}: not relevant — not cancelled ({e})")
             continue
@@ -469,6 +522,37 @@ def on_discuss(ctx: Ctx, p: dict, who: Optional[str], recs: Optional[List[dict]]
         log(f"[{ctx.name}] {q}: discussion in DM with @{user} → {asker}")
 
 
+def on_questions(ctx: Ctx, p: dict, who: Optional[str], recs: Optional[List[dict]] = None) -> None:
+    """The "❓" button of a card (the edge's record of kind ``question``, one per submitted text): a ``question`` event with the
+    text, the card and the thread into the asking session's inbox, with the presser's weight — the owner and the role's
+    co-owners weigh as the owner, a confirmer or an addressee as a person; anyone else is not told. It is not an answer or
+    a confirmation: no reader of presses counts it, and the card stays open. Once per record."""
+    recs = ctx.presses(p["id"], who) if recs is None else recs
+    todo = [r for r in recs if r.get("kind") == "question" and isinstance(r.get("text"), str) and r["text"].strip()]
+    if not todo:
+        return
+    card = attest.card_of(p, ctx.edge_id()) or {}
+    asked = asked_here(ctx, p) if card.get("kind") == "ask" else None
+    asker = asked[0] if asked else (who if card.get("kind") == "confirm" else None)
+    if not asker or not connections.admitted(ctx.c, asker):
+        return
+    props = p.get("props") or {}
+    to = asked[2].get("to") if asked else (props.get(P("ask")) or {}).get("to")
+    allowed = ctx.owner_ids(asker) | (ctx.ids_of(to) if asked else ctx.ids_of(connections.confirmers(ctx.c, asker)))
+    sp = ctx.state("questions")
+    done = set(_jload(sp, []))
+    thread = p.get("root_id") or p["id"]
+    for r in todo:
+        if r["record"] in done or r.get("user_id") not in allowed:
+            continue
+        done.add(r["record"])
+        _jsave(sp, sorted(done)[-5000:])
+        by = ctx.user(r["user_id"])["username"]
+        put_event(asker, r["text"].strip(), sender=by, kind="question", via=ctx.name, thread=thread, post=p["id"],
+                  role="owner" if r["user_id"] in ctx.owner_ids(asker) else "person")
+        log(f"[{ctx.name}] a question about card {p['id'][:6]} from @{by} → {asker}")
+
+
 # ── deadlines ──────────────────────────────────────────────────────────────────────────────────────────────────────────
 def expire_asks(ctx: Ctx, now_ms: Optional[float] = None) -> None:
     """``--ttl <hours>``: unanswered by the deadline — cancelled with "deadline N h passed". Only this connection's
@@ -479,15 +563,14 @@ def expire_asks(ctx: Ctx, now_ms: Optional[float] = None) -> None:
             if r.get("state", "open") != "open" or r.get("via") != ctx.name or not r.get("ttl") \
                     or now < (r.get("at") or 0) + float(r["ttl"]) * 3600 * 1000:
                 continue
-            tok = connections.bot(ctx.c, who)
-            if not tok:
+            if who not in ctx.bots:
                 continue
             try:
-                post = mattermost.api(ctx.c, "GET", f"/posts/{r['post']}", token=tok)
+                post = ctx.api("GET", f"/posts/{r['post']}", who=who)
                 st = "gone" if post.get("delete_at") else ask_state(ctx, post, who)
                 if st == "open":
                     why = f"deadline {float(r['ttl']):g} h passed"
-                    at = cancel_in_place(ctx, tok, post, why, by="aimost link")
+                    at = cancel_in_place(ctx, who, post, why)
                     askstore.ask_record(who, {"q": q, "state": "cancelled", "cancelled_at": at, "why": why})
                     log(f"[{ctx.name}] {q} ({who}): {why} — cancelled")
                 else:
@@ -760,7 +843,9 @@ def backfill(conn: dict, days: Optional[float] = None) -> int:
                 p = r["posts"][pid]
                 pr = p.get("props") or {}
                 q = str(pr.get(P("question")) or "")
-                if pid in seen or not q.startswith("ask-") or p.get("user_id") != ctx.ids[bot]:
+                card = attest.card_of(p, ctx.edge_id())
+                if pid in seen or not q.startswith("ask-") or not card or card.get("kind") != "ask" \
+                        or card["requester"] != ctx.ids[bot]:
                     continue
                 seen.add(pid)
                 if q in known or p.get("delete_at") or ask_state(ctx, p, bot, unread="unread") != "open" \

@@ -10,10 +10,11 @@ import os
 import unittest
 import uuid
 
+from attested import ChatWorld
 from helpers import IsolatedTest
 from itenv import IT, requires_mattermost
 
-from aimost import askstore, cli_post, mattermost as mm, paths, post, questions
+from aimost import askstore, attest, cli_post, mattermost as mm, paths, post, questions
 
 def owner_call(method, path, body=None, token=None):
     return mm.api({"URL": IT["AIMOST_IT_URL"]}, method, path, body, token=token or IT["AIMOST_IT_TOKEN_OWNER"])
@@ -45,7 +46,8 @@ class World(IsolatedTest):
         (c / "connections").mkdir(parents=True)
         (c / "connections" / "it.env").write_text(
             f"URL={IT['AIMOST_IT_URL']}\nOWNER=owner\nTEAM=it\nSESSIONS=deployer,devops,probe,other\nRELAY=relay\n"
-            f"EDGE_PUBLIC=edge.test:8767\nEDGE_SECRET=sec\nEDGE_KEY_ID=k1\n{self.conn_extra}")
+            f"EDGE_PUBLIC=edge.test:8767\nEDGE_SECRET=sec\nEDGE_KEY_ID=k1\n"
+            f"EDGE_ACCOUNT={IT.get('AIMOST_IT_EDGE_LOGIN', 'edge')}\n{self.conn_extra}")
         (c / "bots" / "it").mkdir(parents=True)
         for b in ("deployer", "devops", "relay"):
             (c / "bots" / "it" / b).write_text(IT[f"AIMOST_IT_BOT_{b.upper()}"])
@@ -284,7 +286,7 @@ class Asks(World):
         p = self.get(self.post_id(out))
         self.assertEqual(p["props"]["aimost_ask"]["to"], ["owner", "colleague"])
         self.assertTrue(p["props"]["aimost_ask"]["discuss"])
-        self.assertEqual(p["message"].split("\n")[:3], ["@owner @colleague", "❓ 1. Merge?", "2. Notify?"])
+        self.assertEqual(p["message"].split("\n")[:3], ["@owner @colleague 🗂 for @deployer", "❓ 1. Merge?", "2. Notify?"])
 
     def test_bot_addressee_and_non_member(self):
         ch = new_channel()
@@ -336,9 +338,7 @@ class Asks(World):
     def test_answered_or_deleted_leaves_the_list(self):
         out = self.ok("--ask", "Done?", "yes", "no")
         qid, pid = out.split("question ")[1].split()[0], self.post_id(out)
-        p = self.get(pid)
-        props = dict(p["props"], aimost_answers={"1": {"option": 1, "by": "owner"}})
-        bot_call("deployer", "PUT", f"/posts/{pid}/patch", {"props": props})
+        owner_call("POST", f"/posts/{pid}/actions/p1o1", {})        # the owner presses "yes": the edge answers on its card
         self.assertNotIn(qid, self.ok("--open-asks"))
         self.assertEqual(askstore.asks("deployer")[qid]["state"], "answered")
 
@@ -378,7 +378,8 @@ class Relay(World):
     def test_relay_ask_signed(self):
         out = self.ok("--ask", "Go?", "yes", "no")
         p = self.get(self.post_id(out))
-        self.assertTrue(p["message"].startswith("❓ from session probe · via relay relay"))
+        self.assertEqual(p["message"].split("\n")[0], "🗂 for @relay", "the first line names the bot that asked")
+        self.assertTrue(p["message"].split("\n")[1].startswith("❓ from session probe · via relay relay"))
         self.assertTrue(p["props"]["attachments"][0]["actions"])
 
     def test_own_bot_wins(self):
@@ -408,3 +409,68 @@ class Conclude(World):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EdgeAsks(ChatWorld, IsolatedTest):
+    """(questions: "A question card is published by the edge") ``Poster.ask`` asks the edge for the card, ``cancel`` asks it to
+    close it, and with the edge down nothing is posted; offline, on the in-memory chat with a real ``Edge`` behind
+    ``/commands/execute``."""
+
+    SPEC = {"context": "c", "parts": [{"title": "deploy now?", "text": "", "options": ["yes", "no"]}]}
+
+    def setUp(self):
+        super().setUp()
+        self.chat_world("deployer", env="EDGE_ACCOUNT=edge\nEDGE_PUBLIC=edge:1\n")
+        self.start_edge()
+
+    def poster(self):
+        return post.Poster("deployer", via="t", warn=lambda m: None)
+
+    def ask(self, **kw):
+        out = self.poster().ask(json.loads(json.dumps(self.SPEC)), **kw)
+        return out, out[1].split()[1]
+
+    def test_a_question_goes_through_the_edge(self):
+        out, q = self.ask()
+        (card,) = self.cards()
+        self.assertEqual(out[0], f"posted (t, post {card['id']})")
+        self.assertEqual((card["props"]["aimost_card"]["q"], card["props"]["aimost_card"]["requester"]), (q, self.bot))
+        self.assertEqual(card["props"]["aimost_question"], q)
+        rec = askstore.asks("deployer")[q]
+        self.assertEqual((rec["post"], rec["state"], rec["hash"]), (card["id"], "open", attest.text_hash(card["message"])),
+                         "the registry holds the card's id and the text the edge drew")
+        self.assertEqual(self.requests(), [], "the request post is gone")
+        self.assertIn("🚫 Decline", self.buttons(card))
+        self.assertEqual([p for p in self.chat.posts.values() if p["user_id"] == self.bot and q in str(p["props"])], [],
+                         "the bot drew no question of its own")
+
+    def test_the_question_button_follows_the_setting(self):
+        self.ask()
+        self.assertNotIn("❓", self.buttons(self.cards()[0]), "off unless the connection says so")
+        env = self.tmp / "config" / "connections" / "t.env"
+        env.write_text(env.read_text() + "ASK_BUTTON=on\n")
+        self.chat.posts.clear()
+        self.ask()
+        self.assertIn("❓", self.buttons(self.cards()[0]))
+
+    def test_cancel_goes_through_the_edge(self):
+        out, q = self.ask()
+        (card,) = self.cards()
+        self.poster().cancel(q, "moot")
+        got = self.chat.posts[card["id"]]
+        self.assertTrue(got["message"].startswith("⏹ Question cancelled: moot"), got["message"])
+        self.assertEqual(self.buttons(got), {})
+        self.assertEqual(askstore.asks("deployer")[q]["state"], "cancelled")
+        self.assertEqual([c["command"].split()[1] for c in self.commands_seen], ["card", "card"], "ask, then close")
+        self.assertEqual(self.requests(), [])
+
+    def test_the_edge_down_refuses_a_question(self):
+        self.edge_down()
+        with self.assertRaises(post.PostError) as e:
+            self.ask()
+        self.assertEqual(e.exception.code, 3)
+        self.assertIn("the edge did not answer", str(e.exception))
+        self.assertEqual(self.requests(), [], "the request post is deleted")
+        self.assertEqual([p for p in self.chat.posts.values() if p["user_id"] == self.bot], [],
+                         "no question in the thread, neither as a card nor as text")
+        self.assertEqual(askstore.asks("deployer"), {})

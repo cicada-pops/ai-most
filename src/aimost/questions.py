@@ -153,9 +153,10 @@ def _shown(part: dict, a: dict) -> str:
 
 
 def render(q: str, spec: dict, answers: Dict[str, dict], agent: Optional[str], auth: dict,
-           url: str) -> Tuple[str, List[dict]]:
+           url: str, tag: bool = True) -> Tuple[str, List[dict]]:
     """A question post: (message, attachments). Per item — the chosen answer or the buttons. ``answers`` —
-    ``{"<item>": {option | text, by}}``; ``auth`` signs the buttons; ``url`` — the edge action URL."""
+    ``{"<item>": {option | text, by}}``; ``auth`` signs the buttons; ``url`` — the edge action URL; ``tag=False`` — the
+    addressees' mention line is left to the caller (the edge's first line carries it), the questions stay in the text."""
     atts = []
     parts = spec["parts"]
     for n, part in enumerate(parts, 1):
@@ -188,11 +189,12 @@ def render(q: str, spec: dict, answers: Dict[str, dict], agent: Optional[str], a
         # addressees: mentioned in the first line and the question itself in the post body — a mention inside an
         # attachment card notifies nobody; someone already mentioned in the text is not repeated
         said = context + " " + " ".join(p.get("title") or "" for p in parts)
-        tag = [u for u in spec["mention"] if not mentioned(said, u)]
+        names = [u for u in spec["mention"] if not mentioned(said, u)]
         titles = [(t if len(t) <= TITLE_MAX else t[:TITLE_MAX - 1] + "…") for t in
                   (" ".join(p["title"].split()) for p in parts)]
         ask = titles[0] if len(titles) == 1 else "\n".join(f"{n}. {t}" for n, t in enumerate(titles, 1))
-        head = ("".join(" @" + u for u in tag)[1:] + "\n" if tag else "") + "❓ " + (context + "\n" if context else "") + ask
+        head = ("".join(" @" + u for u in names)[1:] + "\n" if names and tag else "") + "❓ " + \
+            (context + "\n" if context else "") + ask
     return head + f"\n_Answered {len(answers)} of {len(parts)}._", atts
 
 

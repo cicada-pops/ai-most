@@ -19,7 +19,7 @@ from helpers import IsolatedTest
 import itedge
 from itenv import IT, requires_mattermost
 
-from aimost import askstore, attest, cli_api, inbox, plugins, questions, trace, waiting
+from aimost import askstore, attest, cli_api, confirm, inbox, plugins, questions, trace, waiting
 from aimost import mattermost as mm
 from aimost import post as postmod
 
@@ -150,13 +150,13 @@ class Real(IsolatedTest):
         props = dict(p["props"])
         props[key] = value
         itedge.records_for_mark(self.conn0, pid, key, value)
-        self.as_bot("PUT", f"/posts/{pid}/patch", {"props": props})
+        self.owner("PUT", f"/posts/{pid}/patch", {"props": props})      # the edge's write; a bot may not patch a card
         return self.post(pid)
 
     def claim(self, pid, key, value):
         """The same mark with no record behind it: what a session does to its own post."""
         p = self.post(pid)
-        self.as_bot("PUT", f"/posts/{pid}/patch", {"props": dict(p["props"], **{key: value})})
+        self.owner("PUT", f"/posts/{pid}/patch", {"props": dict(p["props"], **{key: value})})   # no record behind it
         return self.post(pid)
 
     def dm_id(self):
@@ -479,7 +479,7 @@ class Real(IsolatedTest):
         self.assertEqual([e["text"] for e in self.events()],
                          [f"answer to {q} item 1 «close T-9?» → tracker: no, recorded by tracker"])
         p = self.post(pid)
-        self.assertTrue(p["message"].startswith("✅"), p["message"])
+        self.assertTrue(p["message"].split("\n")[1].startswith("✅"), p["message"])
         self.assertNotIn("actions", p["props"]["attachments"][0], "drawn again: the answer instead of the buttons")
         self.assertEqual((p["props"]["aimost_question"], p["props"]["agent"]), (q, self.asker), "props kept")
         waiting.on_post(self.conn, p)
@@ -511,6 +511,7 @@ class Attested(ChatWorld, IsolatedTest):
     def setUp(self):
         super().setUp()
         self.chat_world("deployer")
+        self.start_edge()                      # a card is closed by the edge, on the bot's request
         saved = dict(plugins.ANSWER_SINKS)
         self.addCleanup(lambda: (plugins.ANSWER_SINKS.clear(), plugins.ANSWER_SINKS.update(saved)))
 
@@ -718,6 +719,179 @@ class Attested(ChatWorld, IsolatedTest):
         q = self.claim(qp2, "aimost_discuss", {self.ann: {"at": now, "by": "ann"}})
         waiting.on_post(self.conn(), q)
         self.assertEqual([e["kind"] for e in self.events()], ["discuss"])
+
+
+class EdgeCard(ChatWorld, IsolatedTest):
+    """(questions: "A question card is published by the edge") an answer counts only on the edge's card whose requester is the
+    asking bot; the edge redraws and closes its own card on the bridge's request."""
+
+    def setUp(self):
+        super().setUp()
+        self.chat_world("deployer", env="EDGE_ACCOUNT=edge\nEDGE_PUBLIC=edge:1\n")
+        saved = dict(plugins.ANSWER_SINKS)
+        self.addCleanup(lambda: (plugins.ANSWER_SINKS.clear(), plugins.ANSWER_SINKS.update(saved)))
+
+    def events(self):
+        return [e for _, e in inbox.Inbox(self.role).unread(ack=True)]
+
+    def seen(self, pid, mark=None):
+        """The bridge sees a new version of the card: the edge's marks are in its props next to its records."""
+        if mark:
+            self.claim(pid, *mark)
+        waiting.on_post(self.conn(), json.loads(json.dumps(self.chat.posts[pid])))
+
+    ANSWER = ("aimost_answers", {"1": {"option": 1, "by": "ann", "user_id": "x", "at": 1}})
+
+    def test_a_bot_drawn_question_is_not_answered(self):
+        pid = self.question()                                    # the role's bot drew it itself
+        self.press_record(pid, "answer", part="1", option=1)
+        self.seen(pid)
+        self.assertEqual(self.events(), [], "a press on a card a bot drew never reaches the inbox")
+
+    def test_an_edge_card_is_answered(self):
+        pid = self.question(card=True)
+        self.press_record(pid, "answer", part="1", option=1)
+        self.seen(pid, self.ANSWER)
+        (e,) = self.events()
+        self.assertEqual((e["kind"], e["from"], e["text"]), ("answer", "ann", "answer to ask-1 item 1 «p1»: yes"))
+
+    def test_a_card_of_another_requester_is_not_the_roles(self):
+        pid = self.question(card=True)
+        self.chat.posts[pid]["props"]["aimost_card"]["requester"] = self.rogue
+        self.press_record(pid, "answer", part="1", option=1)
+        self.seen(pid)
+        self.assertEqual(self.events(), [])
+
+    def test_two_parts_on_the_edge_card(self):
+        pid = self.question(parts=2, card=True)
+        self.press_record(pid, "answer", part="1", option=1)
+        self.press_record(pid, "answer", part="2", text="after 18:00")
+        self.seen(pid, ("aimost_answers", {"1": {"option": 1, "by": "ann", "user_id": "x", "at": 1},
+                                           "2": {"text": "after 18:00", "by": "ann", "user_id": "x", "at": 2}}))
+        first, second = self.events()
+        self.assertEqual(first["text"], "answer to ask-1 item 1 «p1»: yes")
+        self.assertEqual(second["text"], "answer to ask-1 item 2 «p2»: after 18:00" + waiting.READBACK,
+                         "the typed answer carries the demand to retell it")
+        self.assertEqual(askstore.asks(self.role)["ask-1"]["state"], "answered")
+
+    def test_a_decline_closes_the_question(self):
+        pid = self.question(parts=2, card=True)
+        self.press_record(pid, "answer", part="1", option=1)
+        self.press_record(pid, "answer", declined=True, created=int(time.time() * 1000) + 5)
+        self.seen(pid, ("aimost_declined", {"by": "ann", "user_id": "x", "at": 1}))
+        first, declined = self.events()
+        self.assertEqual((first["kind"], declined["kind"], declined.get("declined")), ("answer", "answer", True))
+        self.assertNotIn("option", declined)
+        self.assertEqual(askstore.asks(self.role)["ask-1"]["state"], "declined", "closed in the registry")
+        ctx = waiting.context(self.conn())
+        self.assertEqual(waiting.waiting_rows(ctx), [], "out of the pin and of the reminders")
+        self.press_record(pid, "answer", part="2", option=2, created=int(time.time() * 1000) + 50)
+        self.seen(pid, ("aimost_answers", {"2": {"option": 2, "by": "ann", "user_id": "x", "at": 2}}))
+        self.assertEqual(self.events(), [], "a later press does not reach the inbox")
+
+    def test_a_non_addressee_decline_does_not_close(self):
+        pid = self.question(card=True, to=["ann"])
+        self.press_record(pid, "answer", uid=self.eve, declined=True)
+        self.seen(pid)
+        self.assertEqual(self.events(), [])
+        self.assertEqual(askstore.asks(self.role)["ask-1"]["state"], "open")
+
+    def test_the_deadline_goes_through_the_edge(self):
+        self.start_edge()
+        out = postmod.Poster("deployer", via="t", warn=lambda m: None).ask(
+            {"context": "", "parts": [{"title": "deploy now?", "text": "", "options": ["yes", "no"]}]}, ttl=1.0)
+        q = out[1].split()[1]
+        (card,) = self.cards()
+        waiting.expire_asks(waiting.context(self.conn()), now_ms=time.time() * 1000 + 2 * 3600 * 1000)
+        got = self.chat.posts[card["id"]]
+        self.assertTrue(got["message"].startswith("⏹ Question cancelled: deadline 1 h passed"), got["message"])
+        self.assertEqual(askstore.asks("deployer")[q]["state"], "cancelled")
+        self.assertEqual(self.requests(), [])
+
+    def test_a_sink_answer_is_redrawn_by_the_edge(self):
+        self.start_edge()
+        plugins.ANSWER_SINKS["tracker"] = ("gitlab", Sink())
+        poster = postmod.Poster("deployer", via="t", warn=lambda m: None)
+        poster.ask({"context": "", "parts": [{"title": "close?", "text": "", "options": ["yes", "no"]}]},
+                   sink="tracker", ref="T-9")
+        (card,) = self.cards()
+        self.chat.posts[card["id"]]["props"]["aimost_answers"] = {"1": {"option": 1, "by": "ann", "done": "tracker",
+                                                                         "user_id": self.ann, "at": int(time.time() * 1000)}}
+        with mock.patch.object(cli_api, "call", lambda *a, **k: (200, json.dumps(
+                {"recorded": True, "user_id": self.ann, "option": 1, "q": "T-9"}).encode())):
+            self.seen(card["id"])
+        got = self.chat.posts[card["id"]]
+        self.assertEqual(self.buttons(got), {}, "the edge redrew its card: the chosen answer instead of the buttons")
+        self.assertIn("yes", got["message"] + str(got["props"]["attachments"]))
+        self.assertEqual(self.chat.posts[card["id"]]["props"]["aimost_card"]["requester"], self.bot)
+        self.assertEqual([c["command"].split()[1] for c in self.commands_seen][-1], "card")
+
+    # ── a plugin that took the press itself: its reply names the question it recorded
+    def sink_card(self, ref="T-9"):
+        plugins.ANSWER_SINKS["tracker"] = ("gitlab", Sink())
+        spec = {"sink": "tracker", "ref": ref, "parts": [{"title": "close?", "text": "", "options": ["yes", "no"]}]}
+        pid = self.question(props={"aimost_ask": spec}, card=True, ref=ref)
+        return self.claim(pid, "aimost_answers", {"1": {"option": 1, "by": "ann", "done": "tracker", "user_id": self.ann,
+                                                        "at": int(time.time() * 1000)}})
+
+    def test_a_plugin_reply_for_another_question_does_not_count(self):
+        for reply in ({"recorded": True, "user_id": self.ann, "option": 1, "q": "T-8"},       # another question's ref
+                      {"recorded": True, "user_id": self.ann, "option": 1, "q": ""}):
+            with self.subTest(reply=reply):
+                p = self.sink_card()
+                with mock.patch.object(cli_api, "call", lambda *a, **k: (200, json.dumps(reply).encode())):
+                    waiting.on_post(self.conn(), p)
+                self.assertEqual(self.events(), [])
+
+    def test_a_plugin_reply_for_this_question_counts(self):
+        p = self.sink_card()
+        reply = {"recorded": True, "user_id": self.ann, "option": 1, "q": "T-9"}
+        with mock.patch.object(cli_api, "call", lambda *a, **k: (200, json.dumps(reply).encode())):
+            waiting.on_post(self.conn(), p)
+        self.assertEqual([e["text"] for e in self.events()],
+                         ["answer to ask-1 item 1 «close?» → tracker: yes, recorded by tracker"])
+
+    def test_a_plugin_reply_without_q_still_counts(self):
+        p = self.sink_card()
+        reply = {"recorded": True, "user_id": self.ann}
+        with mock.patch.object(cli_api, "call", lambda *a, **k: (200, json.dumps(reply).encode())):
+            waiting.on_post(self.conn(), p)
+        self.assertEqual(len(self.events()), 1, "a plugin that does not name the question is taken as before")
+
+
+class QuestionButton(ChatWorld, IsolatedTest):
+    """(edge: "The ❓ button asks about a card") a question text is a ``question`` event, never an answer."""
+
+    def setUp(self):
+        super().setUp()
+        self.chat_world("deployer", env="EDGE_ACCOUNT=edge\nEDGE_PUBLIC=edge:1\n")
+
+    def events(self):
+        return [e for _, e in inbox.Inbox(self.role).unread(ack=True)]
+
+    def test_a_question_is_not_an_answer(self):
+        pid = self.question(parts=2, card=True)
+        self.press_record(pid, "question", text="which hosts?")
+        waiting.on_post(self.conn(), json.loads(json.dumps(self.chat.posts[pid])), force=True)
+        (e,) = self.events()
+        self.assertEqual((e["kind"], e["from"], e["text"], e["role"], e["post"]), ("question", "ann", "which hosts?",
+                                                                                     "owner", pid))
+        self.assertEqual(askstore.asks(self.role)["ask-1"]["state"], "open", "the card stays open")
+        waiting.on_post(self.conn(), json.loads(json.dumps(self.chat.posts[pid])), force=True)
+        self.assertEqual(self.events(), [], "once")
+
+    def test_a_stranger_may_not_ask(self):
+        pid = self.question(card=True)
+        self.press_record(pid, "question", uid=self.eve, text="which hosts?")
+        waiting.on_post(self.conn(), json.loads(json.dumps(self.chat.posts[pid])), force=True)
+        self.assertEqual(self.events(), [])
+
+    def test_a_question_on_a_confirmation_card_reaches_the_session(self):
+        c = self.confirmed("a1b2c3d4", commands=["x"], card=True, save=False)
+        self.press_record(c["post"], "question", text="which hosts?")
+        waiting.on_post(self.conn(), json.loads(json.dumps(self.chat.posts[c["post"]])), force=True)
+        (e,) = self.events()
+        self.assertEqual((e["kind"], e["text"]), ("question", "which hosts?"))
 
 
 class NotifyOffer(IsolatedTest):

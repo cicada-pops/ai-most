@@ -28,7 +28,7 @@ import urllib.error
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-from . import botadmin, connections, mattermost, paths, questions
+from . import botadmin, cardreq, connections, mattermost, paths, questions
 from .names import P
 
 SINK = "aimost:prefix-rename"
@@ -162,14 +162,21 @@ def post_card(link, old: str, new: str, dry: Optional[Tuple[str, List[dict], str
     props = {"agent": role}
     qid = ""
     if refusal:
-        message = body
+        post = link.api("POST", "/posts", {"channel_id": cid, "message": body, "props": props}, who=role)
     else:
+        # the card with the buttons is the edge's, not the bot's: the bot asks for it (spec: edge, "The edge publishes a
+        # card on its bot's request"); with the edge not answering nothing is offered now — the next check asks again
         spec = questions.check({"context": body, "parts": [{"title": QUESTION, "text": "", "options": [RENAME, NOT_NOW]}],
                                 "to": [ctx.owner_login], "sink": SINK, "discuss": False})
         qid = questions.new_id()
-        message, atts = questions.render(qid, spec, {}, role, questions.client_auth(link.c), questions.action_url(link.c))
-        props.update({"attachments": atts, P("question"): qid, P("ask"): spec})
-    post = link.api("POST", "/posts", {"channel_id": cid, "message": message, "props": props}, who=role)
+        payload = {"kind": "ask", "q": qid, "spec": spec, "to": spec["to"], "mention": [],
+                   "ask_button": cardreq.ask_button(link.c)}
+        try:
+            post = cardreq.ask(lambda m, path, b=None: link.api(m, path, b, who=role), link.c, ctx.edge_id(),
+                               service_id, cid, payload, props=props)
+        except cardreq.EdgeDown as e:
+            log(f"[{link.name}] the prefix rename ({old} → {new}) not offered: {e}")
+            return
     _save(link.name, {"old": old, "new": new, "pairs": pairs, "fp": fingerprint(old, new, pairs), "q": qid,
                       "post": post["id"], "channel": cid, "role": role, "answer": "", "refusal": refusal,
                       "at": int(time.time())})

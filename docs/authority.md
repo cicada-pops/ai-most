@@ -72,8 +72,10 @@ A turn that starts from the owner's chat message has the mark `<role>.chat`, and
 
 The session asks with `aimost confirm --spec <action.json>`.
 The spec says what the action is, why and at whose request, the steps, what stays the same and how to undo it; a spec with a missing field is refused before anything is posted.
-The bot posts a card with ✅ and ❌ and waits.
-The [edge](glossary.md#edge) records the press as a post of its own account in the card's thread, with the pressing user's id taken from the chat server's callback, and the bridge, which reads that record from the server, writes a mark with a fresh id that names the record.
+The bot posts a short [card](glossary.md#card) request and calls the slash command `/agent card` with its own bot; the [edge](glossary.md#edge) reads the request from the chat server and publishes the card itself, with ✅ and ❌ that it wrote.
+The card is a post of the [edge account](glossary.md#edge-account), never of the bot, and its first line names the bot that asks; the bridge takes it as its own only when its author is the edge account, it answers this request and it names this bot, then deletes the request and waits.
+With the edge down, the confirmation is refused with exit code 3 before anything is shown to the owner.
+The edge records the press as a post of its own account in the card's thread, with the pressing user's id taken from the chat server's callback, and the bridge, which reads that record from the server, writes a mark with a fresh id that names the record.
 A property of the card, a typed "yes" and a reaction never confirm: only the edge's record of a button press does.
 The session repeats the command with `AIMOST_CONFIRM=<id>` in front, and before the command runs the hook reads the record from the server again.
 The card shows the `commands` of the spec in a code block, so the owner sees what will run.
@@ -82,14 +84,17 @@ A prefix or a chain does not match: `deploy.sh prod && rm -rf data` is not `depl
 A command that does not match is refused and the confirmation stays unspent, so the session can correct itself within the 15 minutes; a confirmation without `commands` covers no such command.
 Each listed command goes through once, in any order, and the confirmation is spent when the last one has run: an action of four steps is one "yes".
 A second run of a listed command, or any use after 15 minutes, is refused; what has run is kept per command in a ledger of the bridge's state, so setting the mark's file back to unused does not give a command a second run.
-The hook checks the mark against the server: the record's author is the edge account, the pressing user is allowed, the id matches, the record is at most 15 minutes old, the post it names was written by the role's bot and still has the text the edge read, and the commands and merges in the mark's file are exactly what the card showed.
+The hook checks the mark against the server: the record's author is the edge account, the pressing user is allowed, the id matches, the record is at most 15 minutes old, the card it names is a post of the edge account that names the role's bot as its requester and still has the text the edge read, and the commands and merges in the mark's file are exactly what the card showed.
 A mark written by hand has no such record and is refused; with the chat server unreachable the command is refused after about five seconds with "chat unreachable, retry later".
 
 A merge is stricter: `glab mr merge` and `gh pr merge` pass on `merges` only when the command is exactly one merge (optionally after `cd <dir> &&`) and the confirmation names that merge request in its `merges` field.
 A merge string inside a chain or a comment does not count, and a confirmation with no `merges` covers no merge; such a command is compared with `commands` like any other.
 A "yes" to closing a review whose card shows a merge request does not cover merging it.
 
-The card shows each command in a code block of its own, and the edge copies them as a list, so a command of two lines is not two commands; a "no" on a confirmation settles it for good, and the edge records no press on a card its bot edited.
+The card shows each command in a code block of its own, and the edge copies them as a list, so a command of two lines is not two commands; a "no" on a confirmation settles it for good, and the edge records no press on a card a bot drew or one that was edited after the edge's own last write.
+The buttons of a card are the edge's, so "❌ Cancel" is "no" whatever the session wrote in its request.
+`aimost setup --check` fails when a role's bot holds the right to edit or delete other people's posts (`edit_others_posts`, `delete_others_posts`) on the server, in a team or in a channel: with it the bot could change a card.
+A connection that sets `ASK_BUTTON=on` adds a "❓" button to the cards; its text reaches the session as a `question` event and never counts as an answer or a confirmation.
 The edge account is the id the chat server says belongs to `EDGE_ACCOUNT`: the remembered id in the state directory is only a hint, because a session can write that file.
 
 Who may press: the owner, the role's co-owners and the confirmers of that role.
@@ -144,9 +149,9 @@ The guards are hooks, not a sandbox; the threat model in short is in `SECURITY.m
   Neither is protected while the session and the bridge share an operating-system user; the remedy is OS-level isolation.
 - Where the chat server or the edge runs on the same machine under reach of the session's user (for instance the user is in the `docker` group), a session can read the edge's token and forge a press; that is a consciously accepted risk, and the recommendation is to run agents in a sandbox or inside a container.
   `aimost setup --check` warns about it when the chat server is on the same machine and the user can reach the container runtime.
-- The contexts of a card's buttons are written by the bot and hidden from every reader, so a card made with a "Cancel" button that carries the answer "yes" cannot be told apart from an honest one, unless the bot edited it after posting (the edge then records nothing).
-  This is open until the next release: the remedy is the next change, in which the edge account publishes the cards (backlog).
-- For the same reason the number of an option in a question comes from the button's context, and a session can swap it on a card of its own; a dangerous action therefore waits only for a confirmation (the typed word never counts), never for an answer to a question.
+- A card is the edge's own post, so no bot decides what its buttons carry: the swapped context of a "Cancel" button and the swapped number of an option are closed.
+  This holds while no bot may edit or delete another account's post; the server's default permissions give a bot neither, and `aimost setup --check` fails on a bot that holds either.
+  A dangerous action still waits only for a confirmation, never for an answer to a question: a typed word never counts.
 - The registry of questions (`askstore`) is a file of the session's own user: the asker, the addressees and the sink are read from it, so a session that edits its own state can rewrite them, which is the same-user limit above.
   What the bridge adds is the text hash: a one-part question is counted only for a press on the text the role posted; a question of several parts is redrawn after each part, so no single text stands for it and none is checked.
 - The edge listens for the chat server, and it trusts a press by the button's key and the user id the callback names; a session that can reach the edge's port and read the key can post a press itself.
@@ -177,9 +182,10 @@ sequenceDiagram
     S->>H: Bash ansible-playbook site.yml
     H->>H: peer guard, no scratch path, not read-only
     H-->>S: deny, with a hint to aimost confirm
-    S->>M: aimost confirm posts a card with buttons, then waits
+    S->>M: aimost confirm posts a card request as the bot and calls /agent card
+    M->>M: the edge publishes the card, with buttons it wrote, and the bot waits
     O->>M: presses a button
-    M->>M: the edge marks the answer in the post
+    M->>M: the edge records the press next to the card
     M-->>S: aimost confirm reads the answer
     alt the owner pressed ✅
         S->>I: record with a fresh id

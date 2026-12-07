@@ -385,5 +385,55 @@ class EdgeAccount(ChatWorld, IsolatedTest):
         self.assertEqual(out, [f"  ✓ t: EDGE_ACCOUNT @edge → {self.edge}"])
 
 
+class CardRights(ChatWorld, IsolatedTest):
+    """(edge: "No role's bot can change a card") ``--check`` reads every bot's system, team and channel roles, resolved to
+    permissions, and fails on the right to edit or delete other people's posts."""
+
+    def setUp(self):
+        super().setUp()
+        self.chat_world("deployer")
+        self.chat.team_members[self.team] = {self.bot, self.rogue, self.ann}
+
+    def lines(self):
+        out = []
+        bad = cli_setup.check_card_rights("t", self.conn(), out.append)
+        return bad, out
+
+    def test_default_roles_pass(self):
+        bad, out = self.lines()
+        self.assertEqual((bad, out), (0, ["  ✓ t: no bot holds edit_others_posts or delete_others_posts"]))
+
+    def test_a_bot_that_may_edit_others_posts_fails(self):
+        self.chat.team_roles[(self.bot, self.team)] = "team_user team_admin"          # made team administrator
+        bad, out = self.lines()
+        self.assertEqual(bad, 1)
+        self.assertEqual(len(out), 1, out)
+        self.assertIn("deployer", out[0])
+        self.assertIn("edit_others_posts", out[0])
+        self.assertIn("team", out[0])
+
+    def test_a_system_role_fails_too(self):
+        self.chat.users[self.rogue]["roles"] = "system_user system_admin"
+        bad, out = self.lines()
+        self.assertEqual(bad, 1)
+        self.assertIn("rogue", out[0])
+        self.assertIn("delete_others_posts", out[0])
+
+    def test_a_channel_role_fails_too(self):
+        self.chat.role_perms["channel_admin"] = ["manage_channel_roles", "delete_others_posts"]   # a permission scheme's grant
+        self.chat.channel_roles[(self.bot, self.dm)] = "channel_user channel_admin"
+        bad, out = self.lines()
+        self.assertEqual(bad, 1)
+        self.assertIn("delete_others_posts", out[0])
+        self.assertIn("channel", out[0])
+
+    def test_the_check_runs_in_setup_check(self):
+        self.chat.team_roles[(self.bot, self.team)] = "team_user team_admin"
+        out = []
+        bad = cli_setup.check(out=out.append)
+        self.assertEqual(bad, 1)
+        self.assertTrue(any("edit_others_posts" in line for line in out), out)
+
+
 if __name__ == "__main__":
     unittest.main()

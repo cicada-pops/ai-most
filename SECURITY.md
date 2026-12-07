@@ -18,8 +18,10 @@ The rule targets an installation where the chat server is a separate host that t
 An installation where the chat server or the edge runs on the same machine under reach of the session's user (for instance the user is in the `docker` group and can read the edge container's environment) is a consciously accepted risk: the rule there protects only against injected text.
 Run agents in a sandbox or inside a container; `aimost setup --check` warns when the edge container is reachable by the session's user.
 
-Two things are open until the next release, which has the edge account publish the cards: the contexts of a card's buttons are written by the bot and hidden from every reader, so a session can publish a card whose "Cancel" carries the answer "yes" (the edge refuses a card the bot edited, nothing more), and the number of an option in a question comes from such a context, so a dangerous action waits for a confirmation, never for an answer.
-The edge must also be unreachable from the machines that run agents: it trusts a press by the button key and the callback's user id, and `aimost setup --check` warns when it answers from the machine.
+Since the change `edge-cards` the cards — a confirmation or a question with buttons — are posts of the edge account too: a role's bot posts a short request and calls `/agent card`, the edge draws the card with buttons it wrote, and a press counts only on such a card, so a session cannot give a button the context of another (a "Cancel" that answers "yes") or swap the number of an option.
+That rests on the server's default permissions, under which a bot cannot edit or delete another account's post; `aimost setup --check` fails when a role's bot holds `edit_others_posts` or `delete_others_posts` anywhere.
+The bridge and the edge must be updated together: a new bridge with an old edge gets no card, and an old bridge with a new edge gets no press counted.
+The edge must also be unreachable from the machines that run agents: it trusts a press by the callback's user id, and `aimost setup --check` warns when it answers from the machine.
 
 The rule does not stop a command the guard's patterns do not recognise (for instance a direct call of the code host's merge API with `curl`), nor an edit of the owner's files the session can write (`peer-tools`, `peer-readonly`, `confirm-patterns`, `confirm-deny`, the marks `.chat` and `.peer`).
 These are not protected while the session and the bridge share an operating-system user; the remedy is OS-level isolation.

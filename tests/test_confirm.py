@@ -180,6 +180,7 @@ class TheEdgeIsWhatTheServerSays(ChatWorld, IsolatedTest):
         self.chat_world("deployer", env="EDGE_ACCOUNT=edge\nEDGE_SECRET=s3\nEDGE_PUBLIC=edge:1\n")
         os.environ["AIMOST_CONFIRM_EVERY_S"] = "0.05"
         self.addCleanup(os.environ.pop, "AIMOST_CONFIRM_EVERY_S", None)
+        self.start_edge()
 
     def tamper(self, uid):
         attest.remember_edge(self.conn(), uid)
@@ -208,7 +209,7 @@ class TheEdgeIsWhatTheServerSays(ChatWorld, IsolatedTest):
         t = threading.Thread(target=go)
         t.start()
         for _ in range(200):
-            hit = [p for p in list(self.chat.posts.values()) if (p["props"] or {}).get("aimost_confirm_request")]
+            hit = self.cards()
             if hit:
                 break
             time.sleep(0.02)
@@ -268,20 +269,15 @@ class MoreAttacks(ChatWorld, IsolatedTest):
 
 
 class RequestAttested(ChatWorld, IsolatedTest):
-    """(authority) ``request`` counts only the edge's record of a press — never a property a bot patched, a typed yes or a
-    reaction."""
+    """(authority) ``request`` counts only the edge's record of a press on the edge's card — never a property a bot patched, a
+    typed yes or a reaction."""
 
     def setUp(self):
         super().setUp()
         self.chat_world("deployer", env="EDGE_ACCOUNT=edge\nEDGE_SECRET=s3\nEDGE_PUBLIC=edge:1\n")
         os.environ["AIMOST_CONFIRM_EVERY_S"] = "0.05"
         self.addCleanup(os.environ.pop, "AIMOST_CONFIRM_EVERY_S", None)
-        self.edge_obj = edgemod.Edge(env={"EDGE_BOT_TOKEN": "t", "EDGE_SECRET": "s3", "EDGE_PUBLIC": "edge:1"},
-                                     call=self.as_edge, log=lambda m: None)
-
-    def as_edge(self, method, path, body=None):
-        self.chat.me = self.edge
-        return self.chat(method, path, body)
+        self.start_edge()
 
     def run_request(self, timeout=5, **kw):
         out = {}
@@ -299,20 +295,14 @@ class RequestAttested(ChatWorld, IsolatedTest):
 
     def post(self):
         for _ in range(200):
-            hit = [p for p in list(self.chat.posts.values()) if (p["props"] or {}).get("aimost_confirm_request")]
-            if hit:
-                return hit[0]
+            if self.cards():
+                return self.cards()[0]
             time.sleep(0.02)
-        self.fail("no confirmation post")
+        self.fail("no confirmation card")
 
     def press(self, post, uid, answer="yes"):
-        """The edge's own handler: the record first, then the properties."""
-        ctx = {"kind": "confirm", "v": 2, "id": post["props"]["aimost_confirm_request"], "agent": "deployer",
-               "secret": "s3", "answer": answer}
-        code, reply = self.edge_obj.handle_action({"user_id": uid, "post_id": post["id"], "context": ctx})
-        if "update" in reply:                          # what the chat server does with the edge's answer
-            post["message"], post["props"] = reply["update"]["message"], reply["update"]["props"]
-        return code, reply
+        """The edge's own handler, with the button the card carries."""
+        return self.press_button(post, "✅ Confirm" if answer == "yes" else "❌ Cancel", uid)
 
     def test_a_bot_patches_its_confirmation_to_name_the_owner(self):
         t, out = self.run_request(timeout=1.5)
@@ -358,14 +348,15 @@ class RequestAttested(ChatWorld, IsolatedTest):
                          (self.edge, self.cathy, post["id"], "t"))
         self.assertIsNone(confirm.spend("deployer", out["id"], command="ansible-playbook deploy.yml"))
 
-    def test_a_button_relabelled_before_the_press_is_not_counted(self):
-        t, out = self.run_request(timeout=20)
+    def test_a_card_edited_by_another_is_not_pressed(self):
+        t, out = self.run_request(timeout=1.5)
         post = self.post()
-        post["props"]["attachments"][0]["actions"][1]["name"] = "✅ Confirm"      # the "Cancel" button now reads like "Confirm"
-        self.press(post, self.ann)
+        self.chat.posts[post["id"]]["props"]["attachments"][0]["actions"][1]["name"] = "✅ Confirm"   # "Cancel" reads "Confirm"
+        self.chat.posts[post["id"]]["edit_at"] = int(time.time() * 1000)        # the server says it was edited, not by whom
+        code, reply = self.press(post, self.ann)
+        self.assertIn("changed by someone other than the edge", reply["ephemeral_text"])
         t.join(20)
         self.assertEqual(out.get("code"), 2, out)
-        self.assertIn("not what this confirmation sent", out.get("why", ""))
 
     def test_the_owner_declines(self):
         t, out = self.run_request(timeout=20)
@@ -388,7 +379,102 @@ class RequestAttested(ChatWorld, IsolatedTest):
         with self.assertRaises(confirm.ConfirmError) as e:
             confirm.request("deployer", SPEC, via="t", timeout=1)
         self.assertEqual(e.exception.code, 3)
-        self.assertFalse([p for p in self.chat.posts.values() if (p["props"] or {}).get("aimost_confirm_request")])
+        self.assertEqual(self.requests() + self.cards(), [])
+
+
+class EdgeCard(ChatWorld, IsolatedTest):
+    """(authority, "A confirmation is asked through the edge's card") the role's bot posts a card request, the edge draws the
+    card; a record counts only on a card of the edge account that names this request and this bot."""
+
+    def setUp(self):
+        super().setUp()
+        self.chat_world("deployer", env="EDGE_ACCOUNT=edge\nEDGE_PUBLIC=edge:1\n")
+        os.environ["AIMOST_CONFIRM_EVERY_S"] = "0.05"
+        self.addCleanup(os.environ.pop, "AIMOST_CONFIRM_EVERY_S", None)
+        self.start_edge()
+
+    def run_request(self, timeout=5, **kw):
+        out = {}
+
+        def go():
+            try:
+                out["id"] = confirm.request("deployer", SPEC, via="t", timeout=timeout, **kw)
+            except confirm.ConfirmError as e:
+                out["code"], out["why"] = e.code, str(e)
+            except Exception as e:                 # surfaced by the assertions
+                out["error"] = repr(e)
+        t = threading.Thread(target=go)
+        t.start()
+        return t, out
+
+    def wait_card(self):
+        for _ in range(300):
+            if self.cards():
+                return self.cards()[0]
+            time.sleep(0.02)
+        self.fail("no card")
+
+    def test_a_press_on_the_edge_card_confirms(self):
+        t, out = self.run_request(timeout=20)
+        card = self.wait_card()
+        self.assertEqual((card["props"]["aimost_card"]["requester"], card["props"]["aimost_card"]["kind"]),
+                         (self.bot, "confirm"))
+        self.assertEqual(sorted(self.buttons(card)), ["✅ Confirm", "❌ Cancel"])
+        self.press_button(card, "✅ Confirm", self.ann)
+        t.join(20)
+        self.assertIn("id", out, out)
+        mark = confirm.peek("deployer", out["id"])
+        self.assertEqual(mark["post"], card["id"], "the mark names the card")
+        self.assertEqual(self.chat.posts[mark["record"]]["props"]["aimost_press"]["requester"], self.bot)
+        self.assertEqual(self.requests(), [], "the bot deleted its request post")
+        self.assertIsNone(confirm.spend("deployer", out["id"], command="ansible-playbook deploy.yml"))
+
+    def test_cancel_declines(self):
+        t, out = self.run_request(timeout=20)
+        self.press_button(self.wait_card(), "❌ Cancel", self.ann)
+        t.join(20)
+        self.assertEqual(out.get("code"), 1, out)
+
+    def test_a_record_on_a_bot_drawn_card_is_not_spent(self):
+        self.confirmed("a1b2c3d4", commands=["x"], card=False)           # the card was drawn by the role's bot
+        self.assertEqual(confirm.spend("deployer", "a1b2c3d4", command="x"), "not attested")
+        self.assertFalse(confirm.peek("deployer", "a1b2c3d4")["used"])
+        self.confirmed("b1b2c3d4", commands=["x"], card=True)
+        self.assertIsNone(confirm.spend("deployer", "b1b2c3d4", command="x"), "the same on the edge's card")
+        c = self.confirmed("c1b2c3d4", commands=["x"], card=True)
+        self.chat.posts[c["post"]]["props"]["aimost_card"]["requester"] = self.rogue          # another bot's card
+        self.assertEqual(confirm.spend("deployer", "c1b2c3d4", command="x"), "not attested")
+
+    def test_the_edge_down_refuses(self):
+        self.edge_down()
+        with self.assertRaises(confirm.ConfirmError) as e:
+            confirm.request("deployer", SPEC, via="t", timeout=2)
+        self.assertEqual(e.exception.code, 3)
+        self.assertIn("the edge did not answer", str(e.exception))
+        self.assertEqual(self.requests(), [], "the request post is deleted")
+        self.assertEqual(self.cards(), [])
+        self.assertFalse([p for p in self.chat.posts.values() if p["user_id"] == self.bot and "Confirm" in p["message"]],
+                         "nothing for the owner to press")
+
+    def test_a_card_the_bot_drew_is_not_taken_for_the_edges(self):
+        drawn = self.chat.post(self.dm, self.bot, "🛡 **Confirm: x**", props={"attachments": []})
+
+        def lying(caller, body):
+            return {"text": "card " + drawn}
+        self.chat.commands_hook = lying
+        with self.assertRaises(confirm.ConfirmError) as e:
+            confirm.request("deployer", SPEC, via="t", timeout=2)
+        self.assertEqual(e.exception.code, 3)
+        self.assertEqual(self.requests(), [])
+
+    def test_an_expired_confirmation_is_closed_by_the_edge(self):
+        with self.assertRaises(confirm.ConfirmError) as e:
+            confirm.request("deployer", SPEC, via="t", timeout=0.3)
+        self.assertEqual(e.exception.code, 2)
+        (card,) = self.cards()
+        self.assertIn("expired", card["message"])
+        self.assertEqual(self.buttons(card), {})
+        self.assertEqual([c["command"].split()[1] for c in self.commands_seen], ["card", "card"])
 
 
 class Render(unittest.TestCase):
@@ -465,15 +551,18 @@ class RealServer(IsolatedTest):
             time.sleep(0.1)
         self.fail("no confirmation post")
 
-    def press(self, post, user_id, login, answer="yes"):
-        """What the edge does on a press, with the edge's own code and account: the record in the thread, then the post's
-        props with the choice (props are replaced whole) and its text with the outcome."""
+    def press(self, post, user_id, login, answer="yes", allowed=True):
+        """What the edge does on a press, with the edge's own code and account: the record in the thread, then — for a
+        presser the card is for — the post's props with the choice (props are replaced whole) and its text with the
+        outcome. (The edge itself refuses an outsider before it records anything; here the record is made by hand.)"""
         tok = IT["AIMOST_IT_EDGE_TOKEN"]
         e = edgemod.Edge(env={"EDGE_BOT_TOKEN": tok}, call=lambda m, p, b=None: mm.api(self.conn, m, p, b, token=tok),
                          log=lambda m: None)
         cid = post["props"]["aimost_confirm_request"]
         rec = e.record_press(post["id"], user_id, login, "confirm", id=cid, answer=answer)
         self.assertIsNotNone(rec, "the edge account could record the press")
+        if not allowed:
+            return
         done = {"id": cid, "answer": answer, "by": login, "user_id": user_id, "at": rec["at"]}
         msg = confirm.confirm_done(mm.api(self.conn, "GET", f"/posts/{post['id']}", token=self.owner_tok)["message"], done)
         props = dict(post["props"], aimost_confirm=done, attachments=[])
@@ -482,8 +571,8 @@ class RealServer(IsolatedTest):
     def test_confirmer_press_counts_and_mentions(self):
         t, out = self.run_request(timeout=20)
         post = self.wait_post()
-        self.assertEqual(post["message"].split("\n")[0], "@owner @colleague",
-                         "owner and the confirmer who wrote in the thread; the outsider is not mentioned")
+        self.assertEqual(post["message"].split("\n")[0], "@owner @colleague 🗂 for @deployer",
+                         "owner and the confirmer who wrote in the thread; the outsider is not mentioned; the bot that asks")
         # The server hides button integrations (url, context) from GET — the context is checked offline (Render).
         self.assertNotIn("integration", post["props"]["attachments"][0]["actions"][0])
         self.press(post, IT["AIMOST_IT_USER_ID_COLLEAGUE"], "colleague")
@@ -500,7 +589,7 @@ class RealServer(IsolatedTest):
     def test_outsider_press_does_not_count_and_expires(self):
         t, out = self.run_request(timeout=3)
         post = self.wait_post()
-        self.press(post, IT["AIMOST_IT_USER_ID_OUTSIDER"], "outsider")
+        self.press(post, IT["AIMOST_IT_USER_ID_OUTSIDER"], "outsider", allowed=False)
         t.join(20)
         self.assertEqual(out.get("code"), 2)
         msg = mm.api(self.conn, "GET", f"/posts/{post['id']}", token=self.owner_tok)["message"]
@@ -516,7 +605,7 @@ class RealServer(IsolatedTest):
     def test_other_roles_confirmer_only_owner_mentioned(self):
         t, out = self.run_request(role="devops", timeout=2)
         post = self.wait_post()
-        self.assertEqual(post["message"].split("\n")[0], "@owner")
+        self.assertEqual(post["message"].split("\n")[0], "@owner 🗂 for @devops")
         self.press(post, IT["AIMOST_IT_USER_ID_COLLEAGUE"], "colleague")
         t.join(20)
         self.assertEqual(out.get("code"), 2, "a confirmer of another role does not count")

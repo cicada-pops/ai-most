@@ -129,6 +129,7 @@ class FakeMM:
                     post["props"] = dict(body["props"])        # replaced whole, as the real server does
                 if "message" in body:
                     post["message"] = body["message"]
+                post["edit_at"] = self._edit = getattr(self, "_edit", 1000) + 1     # when, not by whom
                 return post
             m = re.fullmatch(r"/users/(\w+)/preferences", p)
             if m:

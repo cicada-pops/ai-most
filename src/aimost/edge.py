@@ -16,6 +16,11 @@ Environment:
     EDGE_MASTER          master key: owner keys are derived, key(kid) = HMAC(EDGE_MASTER, "kid|gen"); none are stored
     EDGE_KEYS_FILE       kid → {owner_id, owner, gen, created, revoked}, no secrets (default ``/edge-data/edge-keys.json``)
     EDGE_SECRET          shared button key (single-owner setups); a button without ``kid`` is checked against it
+    EDGE_CARD_SECRET     key of the buttons of the edge's own cards (``edgecards``); where the edge runs without a master key
+                         it is needed — with ``EDGE_MASTER`` the key is derived from it. Never ``EDGE_SECRET``: a session
+                         can read that one
+    EDGE_DATA_DIR        where the edge keeps the cards' state — the requests it served and the last edit it made to each
+                         card (default: the directory of ``EDGE_KEYS_FILE``)
     EDGE_OWNER           login whose bots alone may carry buttons signed with EDGE_SECRET
     EDGE_SLASH_SECRET    key of slash command URLs (falls back to EDGE_SECRET)
     EDGE_OWNER_TTL_S     cache of a bot's owner (300)
@@ -44,7 +49,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
-from . import __version__, attest, commands, confirm, mattermost, questions
+from . import __version__, attest, commands, confirm, edgecards, mattermost, questions
 from . import names
 from .names import P
 
@@ -62,10 +67,9 @@ NOT_RECORDED = "Could not record the press on the chat server — press again in
 # notification the server refuses it and the app shows "submission failed". The edge cannot pick the channel for the
 # client — it suggests the way around: an answer in words in the question's thread reaches the session as the owner's.
 MOBILE_HINT = "📱 From a phone the dialog may fail to submit — then answer in words in the question's thread."
-# props a redraw keeps (a patch replaces props whole): who wrote the post — the session and the relay bot it posted
-# through; the pin key (``aimost post --pin``); the "discuss in DM" marks
-KEPT_PROPS = ("agent", "relay", P("pin"), P("discuss"))
-SPECIAL_KINDS = ("confirm", "waiting-drop", "waiting-snooze", "discuss", "loop-continue")
+# a button of the "Waiting for you" pin or the loop guard: a post of a role's bot, signed with the owner's key; every other
+# button is a card's, handled by ``edgecards`` (confirmations and questions are the edge's own posts)
+BOT_POST_KINDS = ("waiting-drop", "waiting-snooze", "loop-continue")
 
 
 def gone_text(c: dict) -> str:
@@ -97,6 +101,8 @@ class Edge:
         self.slash_secret = e.get("EDGE_SLASH_SECRET") or self.secret
         self.owner_login = e.get("EDGE_OWNER", "").strip()
         self.keys_file = Path(e.get("EDGE_KEYS_FILE", "/edge-data/edge-keys.json"))
+        self.card_secret = e.get("EDGE_CARD_SECRET", "")
+        self.data_dir = Path(e.get("EDGE_DATA_DIR") or self.keys_file.parent)
         self.owner_ttl = float(e.get("EDGE_OWNER_TTL_S", "300"))
         self._conn = {"URL": self.mm_url, "BOT_TOKEN": self.token}
         self._call = call
@@ -157,6 +163,9 @@ class Edge:
             return "no EDGE_BOT_TOKEN"
         if not self.secret and not self.master:
             return "neither EDGE_SECRET nor EDGE_MASTER"
+        if not edgecards.card_key(self):
+            return ("neither EDGE_MASTER nor EDGE_CARD_SECRET — the edge would refuse every confirmation and question card; "
+                    "set one of them (EDGE_CARD_SECRET: random 40+ chars, other than EDGE_SECRET)")
         if not self.slash_secret:
             return "without EDGE_SECRET, EDGE_SLASH_SECRET is needed"
         if self.owner_login:
@@ -306,39 +315,11 @@ class Edge:
 
     def state_sig(self, st: dict) -> str:
         """Signature of the dialog state: Mattermost gives the state to the presser's client and returns it on submit, so it
-        carries no key; the signature stops swapping the post, part or question."""
+        carries no key; the signature stops swapping the post, part or question. Signed with the card key: a session can read
+        ``EDGE_SECRET``."""
         body = json.dumps({k: v for k, v in st.items() if k != "sig"}, sort_keys=True, ensure_ascii=False)
-        key = hmac.new(self.master.encode(), b"dialog", hashlib.sha256).hexdigest() if self.master else self.secret
+        key = hmac.new(edgecards.card_key(self).encode(), b"dialog", hashlib.sha256).hexdigest()   # never EDGE_SECRET
         return hmac.new(key.encode(), ("dialog|" + body).encode(), hashlib.sha256).hexdigest()
-
-    # ── questions
-    def question_state(self, post_id: Optional[str], ctx: dict):
-        """(spec, answers for render, marks, cancelled, post props) from the post's props. Spec None — the post was not
-        read (the press is refused with "press again")."""
-        props: dict = {}
-        if post_id:
-            try:
-                props = (self.api("GET", f"/posts/{post_id}") or {}).get("props") or {}
-            except Exception as x:
-                self.log(f"post {post_id}: not read ({type(x).__name__})")
-        spec = props.get(P("ask")) or props.get(P("spec")) or ctx.get("spec")
-        marks = dict(props.get(P("answers")) or ctx.get("marks") or {})
-        answers = dict(ctx.get("answers") or {})
-        for k, m in marks.items():
-            if m.get("by"):
-                answers[k] = {**({"option": m["option"]} if m.get("option") else {"text": m.get("text", "")}), "by": m["by"]}
-        return spec, answers, marks, props.get(P("cancelled")), props
-
-    def props_for(self, ctx: dict, spec: dict, answers: dict, marks: dict, post_props: dict, auth: Dict[str, str]):
-        """Message and props of a question post after a choice. A patch replaces props whole — the spec (read by the bridge
-        and the next press) and the author are written again."""
-        msg, atts = questions.render(ctx["q"], spec, answers, ctx.get("agent"), auth, self.action_url)
-        props = {"attachments": atts, P("question"): ctx["q"], P("answers"): marks,
-                 (P("ask") if ctx["q"].startswith("ask-") else P("spec")): spec}
-        props.update({k: v for k, v in (post_props or {}).items() if k in KEPT_PROPS and v})
-        if ctx.get("agent"):
-            props["agent"] = ctx["agent"]
-        return msg, props
 
     def username(self, uid: str) -> str:
         return self.api("GET", f"/users/{uid}")["username"]
@@ -351,59 +332,37 @@ class Edge:
         if not isinstance(st, dict) or not hmac.compare_digest(str(st.get("sig") or "").encode(),
                                                                self.state_sig(st).encode()):
             return 403, {}
-        auth = self.button_auth(st, st.get("post_id"), trusted=True)   # key checked on open; revocation and owner — now
-        if not auth:
-            return 403, {}
-        spec, answers, marks, c, pprops = self.question_state(st.get("post_id"), st)
-        if not spec:
-            return 200, {"errors": {"answer": RETRY}}
-        user = self.username(body["user_id"])
-        to = spec.get("to")
-        if to and user not in to:
-            return 200, {"errors": {"answer": f"the question is for {', '.join('@' + x for x in to)}"}}
-        if c:
-            return 200, {"errors": {"answer": gone_text(c)}}
-        text = ((body.get("submission") or {}).get("answer") or "").strip()
-        if not text:
-            return 200, {"errors": {"answer": "empty answer"}}
-        part = str(st["part"])
-        rec = self.record_press(st["post_id"], body["user_id"], user, "answer", part=part, text=text) \
-            if st.get("post_id") else None
-        if not rec:
-            return 200, {"errors": {"answer": NOT_RECORDED}}
-        answers[part] = {"text": text, "by": user}
-        marks[part] = {"text": text, "by": user, "user_id": body["user_id"], "at": rec["at"]}
-        m, props = self.props_for(st, spec, answers, marks, pprops, auth)
-        self.api("PUT", f"/posts/{st['post_id']}/patch", {"message": m, "props": props})
-        return 200, {}
+        return edgecards.dialog(self, st, body)
 
     def record_press(self, post_id: str, uid: str, user: str, kind: str, **fields) -> Optional[dict]:
         """Post the record of a press as the edge account, in the thread of the pressed post (spec: edge, "The edge records
         presses next to the server"; ``attest``): the post's id, the pressing user's id from the server's callback, the hash
-        of the post's text and the id of its author — all read from the server now, never from the button's context — and
-        for a confirmation the command block and the rule line the presser saw. The properties the press writes next are
-        display and a pointer. None — not recorded: the press is refused ("press again"), nothing else is written."""
+        of the post's text, the id of its author and — on a card — the bot that asked for it (``requester``), all read from
+        the server now, never from the button's context; for a confirmation the command block and the rule line the presser
+        saw. A confirmation, an answer, a question about a card or a discussion counts only on a card of the edge account
+        itself; the pin's presses — only on a bot's post. None — not recorded: the press is refused ("press again"), nothing
+        else is written."""
         try:
             post = self.api("GET", f"/posts/{post_id}") or {}
-            if self.bot_owner(post.get("user_id") or "") is None:
-                self.log(f"press on {post_id}: its author is not a bot — not recorded")
-                return None              # a press counts only on a bot's post; which bot's is for the bridge to check
+            card = attest.card_of(post, self.me())
+            if kind in ("waiting-drop", "waiting-snooze"):
+                if self.bot_owner(post.get("user_id") or "") is None:
+                    self.log(f"press on {post_id}: its author is not a bot — not recorded")
+                    return None          # a pin press counts only on a bot's post; which bot's is for the bridge to check
+            elif not card:
+                self.log(f"press on {post_id}: not a card of the edge — not recorded")
+                return None
             message = post.get("message") or ""
             if kind == "confirm":
-                if post.get("edit_at"):
-                    # a card is never edited before its press — the bridge and the edge only edit it after; the buttons'
-                    # contexts are hidden from every reader, so an edit is the one sign that a bot changed them
-                    self.log(f"press on {post_id}: the card was edited before the press — not recorded")
-                    return None
                 body, rule = confirm.split_rule(message)
                 buttons = [[a.get("id"), a.get("name")] for att in (post.get("props") or {}).get("attachments") or []
-                           for a in att.get("actions") or []]
+                           for a in att.get("actions") or [] if a.get("id") in ("yes", "no")]   # not the "❓": the server hides the rest
                 fields = dict(fields, block=confirm.commands_list(body), rule=rule, buttons=buttons)
                 digest = attest.text_hash(body)
             else:
                 digest = attest.text_hash(message)
             rec = dict({"post": post["id"], "kind": kind, "user_id": uid, "by": user, "at": _now_ms(), "hash": digest,
-                        "author": post.get("user_id") or ""}, **fields)
+                        "author": post.get("user_id") or ""}, **({"requester": card["requester"]} if card else {}), **fields)
             out = {"channel_id": post["channel_id"], "root_id": post.get("root_id") or post["id"],
                    "message": f"🔒 press recorded: @{user} · {kind}", "props": {attest.PRESS: rec}}
             self.api("POST", "/posts", out)
@@ -423,25 +382,19 @@ class Edge:
 
     def handle_action(self, body: dict) -> Reply:
         ctx = body.get("context") or {}
+        kind = ctx.get("kind")
+        if kind not in BOT_POST_KINDS:
+            return edgecards.press(self, body)       # a card's button: the edge's own post, the edge's own key
         post_id = body.get("post_id")
         auth = self.button_auth(ctx, post_id)
         if not auth:
             return 403, {"ephemeral_text": "aimost edge: foreign request"}
         uid = body["user_id"]
         user = self.username(uid)
-        kind = ctx.get("kind")
-        special = kind in SPECIAL_KINDS
-        if not special:
-            spec, answers, marks, c, pprops = self.question_state(post_id, ctx)
-            if not spec:
-                return 200, {"ephemeral_text": RETRY}
-        to = ctx.get("to") if special else spec.get("to")
+        to = ctx.get("to")
         if to and user not in to:
-            if kind == "confirm":
-                return 200, {"ephemeral_text": f"Confirmed by {' or '.join('@' + x for x in to)} — your press does not "
-                                               "count. Write your opinion in the thread."}
-            return 200, {"ephemeral_text": f"This question is for {', '.join('@' + x for x in to)}: buttons are taken "
-                                           "only from the addressee. Write your opinion in the thread."}
+            return 200, {"ephemeral_text": f"This is for {', '.join('@' + x for x in to)}: buttons are taken only from "
+                                           "them. Write your opinion in the thread."}
         if kind == "loop-continue":
             # "continue" on a "loop in a thread" line of the pin: who may — by the mark on the root, not by the context
             from . import looparb
@@ -458,77 +411,17 @@ class Edge:
             self._patch_marks(post_id, P("waiting_drop"), ctx["q"],
                               {"asker": ctx.get("asker"), "user_id": uid, "at": rec["at"]})
             return 200, {"ephemeral_text": f"Dropping {ctx['q']} — the pin updates in a few seconds."}
-        if kind == "waiting-snooze":
-            v = str(ctx.get("selected_option") or "")
-            if not v:
-                return 200, {"ephemeral_text": "No period chosen."}
-            key = ctx.get("key") or v
-            rec = self.record_press(post_id, uid, user, "waiting-snooze", key=key, value=v, asker=ctx.get("asker"))
-            if not rec:
-                return 200, {"ephemeral_text": NOT_RECORDED}
-            self._patch_marks(post_id, P("waiting_snooze"), key,
-                              {"value": v, "asker": ctx.get("asker"), "user_id": uid, "at": rec["at"]})
-            return 200, {"ephemeral_text": ("Bringing back" if v.startswith("back:") else "Snoozing")
-                         + " — the pin updates in a few seconds."}
-        if kind == "discuss":
-            # a mark in the post's props; the DM thread, the moved line and the session's event are made by the owner's
-            # bridge — the edge has no session bot tokens
-            post = self.api("GET", f"/posts/{post_id}") or {}
-            props = dict(post.get("props") or {})
-            if props.get(P("cancelled")):
-                return 200, {"ephemeral_text": gone_text(props[P("cancelled")])}
-            dm = dict(props.get(P("discuss")) or {})
-            if uid in dm:
-                return 200, {"ephemeral_text": "The discussion is already open — in your DM with the session's bot."}
-            rec = self.record_press(post_id, uid, user, "discuss")
-            if not rec:
-                return 200, {"ephemeral_text": NOT_RECORDED}
-            dm[uid] = {"at": rec["at"], "by": user}
-            props[P("discuss")] = dm
-            self.api("PUT", f"/posts/{post['id']}/patch", {"props": props})
-            return 200, {"ephemeral_text": "💬 The discussion opens in your DM with the session's bot in a few seconds."}
-        if kind == "confirm":
-            rec = self.record_press(post_id, uid, user, "confirm", id=ctx["id"], answer=ctx["answer"])
-            if not rec:
-                return 200, {"ephemeral_text": NOT_RECORDED}
-            done = {"answer": ctx["answer"], "by": user, "user_id": uid, "id": ctx["id"], "at": rec["at"]}
-            if ctx.get("v") == 2:                # described by fields: the text stays what the presser saw
-                post = self.api("GET", f"/posts/{post_id}") or {}
-                msg, atts = confirm.confirm_done(post.get("message") or "", done), []
-            else:                                # the first form (what/details in the button)
-                msg, atts = confirm.render_confirm(ctx["id"], ctx["action"], ctx.get("details") or "", ctx.get("agent"),
-                                                   self.action_url, auth, done=done)
-            props = {"attachments": atts, P("confirm"): done, P("confirm_request"): ctx["id"]}
-            if ctx.get("agent"):
-                props["agent"] = ctx["agent"]
-            return 200, {"update": {"message": msg, "props": props}}
-        if c:
-            return 200, {"ephemeral_text": gone_text(c)}
-        q, n = ctx["q"], int(ctx["part"])
-        if ctx.get("custom"):
-            part = spec["parts"][n - 1]
-            # the button key never goes into the state: the presser's browser sees it
-            state = {k: v for k, v in ctx.items() if k not in ("spec", "answers", "marks", "secret", "sig")}
-            state["post_id"] = post_id
-            if not post_id:
-                state.update(spec=spec, answers=answers, marks=marks)
-            state["sig"] = self.state_sig(state)
-            self.api("POST", "/actions/dialogs/open", {
-                "trigger_id": body.get("trigger_id"), "url": self.dialog_url,
-                "dialog": {"callback_id": "custom", "title": f"{q} · {part['title']}"[:24], "submit_label": "Answer",
-                           "introduction_text": (part["text"] + "\n\n" if part.get("text") else "") + MOBILE_HINT,
-                           "state": json.dumps(state),
-                           "elements": [{"display_name": "Answer", "name": "answer", "type": "textarea",
-                                         "max_length": 2000}]}})
-            return 200, {"ephemeral_text": MOBILE_HINT}
-        m = int(ctx["option"])
-        rec = self.record_press(post_id, uid, user, "answer", part=str(n), option=m)
+        v = str(ctx.get("selected_option") or "")
+        if not v:
+            return 200, {"ephemeral_text": "No period chosen."}
+        key = ctx.get("key") or v
+        rec = self.record_press(post_id, uid, user, "waiting-snooze", key=key, value=v, asker=ctx.get("asker"))
         if not rec:
             return 200, {"ephemeral_text": NOT_RECORDED}
-        answers[str(n)] = {"option": m, "by": user}
-        marks[str(n)] = {"option": m, "by": user, "user_id": uid, "at": rec["at"]}
-        text, props = self.props_for(ctx, spec, answers, marks, pprops, auth)
-        return 200, {"update": {"message": text, "props": props}}
+        self._patch_marks(post_id, P("waiting_snooze"), key,
+                          {"value": v, "asker": ctx.get("asker"), "user_id": uid, "at": rec["at"]})
+        return 200, {"ephemeral_text": ("Bringing back" if v.startswith("back:") else "Snoozing")
+                     + " — the pin updates in a few seconds."}
 
     # ── slash commands (commands spec)
     def slash_key(self, name: str) -> str:

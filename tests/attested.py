@@ -15,15 +15,73 @@ from unittest import mock
 
 import fakechat
 import helpers  # noqa: F401  (sys.path)
+import urllib.error
+import urllib.parse
 
 from aimost import askstore, attest, confirm, connections, linkctx, paths, waiting
+from aimost import edge as edgemod
 from aimost import mattermost as mm
 from aimost.names import P
 
 URL = "http://srv"
+CARD, CARD_REQUEST = P("card"), P("card_request")
 
 
-class ChatWorld:
+class EdgeHook:
+    """A real ``Edge`` standing behind the fake server's ``/commands/execute``, as the chat server calls the edge for
+    ``/agent card``. Needs ``self.chat`` (a ``fakechat.Chat``), ``self.edge`` (the edge account's id) and ``self.tmp``."""
+
+    def start_edge(self, **env) -> edgemod.Edge:
+        """A real ``Edge`` acting as the edge account; the fake server's ``/commands/execute`` calls its ``/agent card``."""
+        base = {"EDGE_BOT_TOKEN": "t", "EDGE_MASTER": "m4ster", "EDGE_PUBLIC": "edge:1",
+                "EDGE_KEYS_FILE": str(self.tmp / "edge-data" / "edge-keys.json")}
+        base.update(env)
+        self.edge_log = []
+        self.edge_obj = edgemod.Edge(env=base, call=self.as_edge, log=self.edge_log.append)
+        self.commands_seen = []
+        self.chat.commands_hook = self._execute
+        return self.edge_obj
+
+    def as_edge(self, method, path, body=None):
+        self.chat.me = self.edge
+        return self.chat(method, path, body)
+
+    def _execute(self, caller, body):
+        self.commands_seen.append(dict(body, caller=caller))
+        words = body["command"].lstrip("/").split(" ", 1)
+        form = {"user_id": caller, "user_name": self.chat.users[caller]["username"], "team_id": body.get("team_id", ""),
+                "channel_id": body["channel_id"], "root_id": body.get("root_id", ""), "text": words[1]}
+        name = words[0]
+        code, r = self.edge_obj.handle(f"/{name}?k={self.edge_obj.slash_key(name)}", urllib.parse.urlencode(form).encode())
+        if code != 200:
+            raise fakechat.err("/commands/execute", 500)
+        return {"response_type": r.get("response_type"), "text": r["text"]}
+
+    def edge_down(self) -> None:
+        def down(caller, body):
+            raise fakechat.err("/commands/execute", 500)
+        self.chat.commands_hook = down
+
+    def cards(self):
+        """The posts of the edge account that carry a card."""
+        return [p for p in self.chat.posts.values() if p["user_id"] == self.edge and (p["props"] or {}).get(CARD)]
+
+    def requests(self):
+        return [p for p in self.chat.posts.values() if (p["props"] or {}).get(CARD_REQUEST)]
+
+    def buttons(self, post) -> dict:
+        return {a["name"]: a["integration"]["context"] for att in post["props"].get("attachments") or []
+                for a in att.get("actions") or []}
+
+    def press_button(self, post, name: str, uid: Optional[str] = None):
+        """What the chat server does on a click: the callback to the edge, with the context it holds for the button."""
+        r = self.edge_obj.handle_action({"user_id": uid or self.ann, "post_id": post["id"], "trigger_id": "TRG",
+                                         "context": self.buttons(self.chat.posts[post["id"]])[name]})
+        return r
+
+
+
+class ChatWorld(EdgeHook):
     """Mixin for an ``IsolatedTest``: ``self.chat_world(role)`` builds the world and patches ``mattermost.api``."""
 
     def chat_world(self, role: str = "deployer", env: str = "EDGE_ACCOUNT=edge\n", remember_edge: bool = True) -> None:
@@ -68,21 +126,26 @@ class ChatWorld:
 
     # ── what a bot can write ─────────────────────────────────────────────────────────────────────────────────────────
     def question(self, parts: int = 1, to: Sequence[str] = (), props: Optional[dict] = None, channel: str = "",
-                 registry: bool = True, q: str = "ask-1") -> str:
+                 registry: bool = True, q: str = "ask-1", card: bool = True, ref: str = "") -> str:
         """A question post of the role's bot and — what ``aimost post --ask`` writes next to it — the role's own record of
-        it (``registry=False``: a post nobody asked)."""
+        it (``registry=False``: a post nobody asked). Drawn by the edge account at the bot's request; ``card=False`` — drawn by the
+        role's bot itself, which counts for nothing."""
         spec = {"parts": [{"title": f"p{i}", "text": "", "options": ["yes", "no"]} for i in range(1, parts + 1)]}
         if to:
             spec["to"] = list(to)
         pr = {"agent": self.role, P("question"): q, P("ask"): spec}
         pr.update(props or {})
-        pid = self.chat.post(channel or self.dm, self.bot, "deploy?", props=pr)
+        if card:
+            pr[CARD] = {"kind": "ask", "q": q, "requester": self.bot, "request": "r-" + q, "agent": self.role,
+                               "nonce": "n-" + q, "at": 1}
+        pid = self.chat.post(channel or self.dm, self.edge if card else self.bot, "deploy?", props=pr)
         sink = (pr.get(P("ask")) or {}).get("sink")
         if registry:
             askstore.ask_record(self.role, {"q": q, "post": pid, "via": "t", "thread": pid, "at": 1, "title": "p1",
                                             "to": list(to) or ["ann"], "blocking": False, "state": "open",
                                             "hash": attest.text_hash("deploy?"),
-                                            **({"sink": sink} if sink and not (props or {}).get("_no_sink") else {})})
+                                            **({"sink": sink} if sink and not (props or {}).get("_no_sink") else {}),
+                                            **({"ref": ref} if ref else {})})
         return pid
 
     def claim(self, pid: str, key: str, value: dict) -> dict:
@@ -99,20 +162,29 @@ class ChatWorld:
         uid = uid or self.ann
         rec = {"post": pid, "kind": kind, "user_id": uid, "by": self.chat.users[uid]["username"],
                "at": int(time.time() * 1000), "hash": attest.text_hash(post["message"]), "author": post["user_id"]}
+        card = (post.get("props") or {}).get(CARD)
+        if card:
+            rec["requester"] = card["requester"]
         rec.update(fields)
         return self.chat.post(post["channel_id"], author or self.edge, "🔒 press recorded", root=post["root_id"] or pid,
                               props={attest.PRESS: rec}, at=created)
 
     def confirmed(self, cid: str, commands: Sequence[str] = (), merges: Sequence[str] = (), uid: Optional[str] = None,
                   author: Optional[str] = None, at: Optional[int] = None, answer: str = "yes", save: bool = True,
-                  mark: Optional[dict] = None, role: Optional[str] = None, **override) -> dict:
-        """A confirmation post of the role's bot, the edge's record of a press on it, and the mark ``request`` saves. The
+                  mark: Optional[dict] = None, role: Optional[str] = None, card: bool = True,
+                  **override) -> dict:
+        """A confirmation card of the edge account (``card=False``: a post the role's bot drew itself), the edge's record of a
+        press on it, and the mark ``request`` saves. The
         record carries what the edge reads from the server: the post's text without its rule line, the author, the block
         and the rule line. ``override`` changes record fields; ``mark`` changes the mark's."""
         spec = {"do": "deploy api", "why": "asked", "steps": ["one"], "keeps": "data", "rollback": "undo",
                 "commands": list(commands), "merges": list(merges), "mrs": list(merges)}
         msg, _ = confirm.render_confirm_spec(cid, spec, [], self.role, "http://edge:1/action", {})
-        pid = self.chat.post(self.dm, self.bot, msg, props={"agent": self.role, P("confirm_request"): cid})
+        props = {"agent": self.role, P("confirm_request"): cid}
+        if card:                                    # drawn by the edge account at the bot's request
+            props[CARD] = {"kind": "confirm", "id": cid, "requester": self.bot, "request": "r-" + cid,
+                                  "agent": self.role, "nonce": "n-" + cid, "at": 1}
+        pid = self.chat.post(self.dm, self.edge if card else self.bot, msg, props=props)
         body, rule = confirm.split_rule(msg)
         uid = uid or self.ann
         block = confirm.commands_list(body)
