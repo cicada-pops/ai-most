@@ -19,7 +19,7 @@ import json
 import helpers  # noqa: F401  (sys.path)
 from itenv import IT, requires_mattermost
 
-from aimost import commands, heartbeat, questions
+from aimost import cardreq, commands, heartbeat, questions
 from aimost import mattermost as mm
 
 requires_edge = unittest.skipUnless(IT.get("AIMOST_IT_EDGE_URL"), "no edge in the test world (tests/integration/edge-up.sh)")
@@ -47,14 +47,15 @@ class RealEdge(unittest.TestCase):
     def call(self, method, path, body=None, token=None):
         return mm.api(self.conn, method, path, body, token=token or self.bot)
 
-    def ask(self, spec, auth):
-        url = questions.action_url({"EDGE_PUBLIC": self.public})
-        msg, atts = questions.render("ask-" + uuid.uuid4().hex[:8], spec, {}, "deployer", auth, url)
-        q = atts[0]["actions"][0]["integration"]["context"]["q"]
-        p = self.call("POST", "/posts", {"channel_id": self.channel, "message": msg,
-                                         "props": {"attachments": atts, "aimost_question": q, "aimost_ask": spec,
-                                                   "agent": "deployer"}})
-        return self.call("GET", f"/posts/{p['id']}")
+    def ask(self, spec, auth=None):
+        """What ``aimost post --ask`` does: the bot posts a card request and calls ``/agent card`` through Mattermost; the
+        card that comes back is the edge account's."""
+        payload = {"kind": "ask", "q": "ask-" + uuid.uuid4().hex[:8], "spec": spec, "to": spec.get("to") or ["owner"],
+                   "mention": [], "ask_button": False}
+        conn = {"NAME": "it", "URL": IT["AIMOST_IT_URL"], "TEAM": IT["AIMOST_IT_TEAM"]}
+        card = cardreq.ask(lambda m, p, b=None: self.call(m, p, b), conn, IT["AIMOST_IT_EDGE_BOT_ID"], self.bot_id,
+                           self.channel, payload, props={"agent": "deployer"})
+        return self.call("GET", f"/posts/{card['id']}")
 
     def press(self, post, part, option, token):
         aid = f"p{part}o{option}"            # the server keeps action ids and hides the integration from clients
@@ -76,16 +77,18 @@ class RealEdge(unittest.TestCase):
         got = self.call("GET", f"/posts/{post['id']}")
         a = got["props"]["aimost_answers"]["1"]
         self.assertEqual((a["option"], a["by"], a["user_id"]), (2, "owner", IT["AIMOST_IT_USER_ID_OWNER"]))
-        self.assertEqual(got["props"]["aimost_ask"], spec, "the spec survives the redraw")
+        self.assertEqual(got["props"]["aimost_ask"]["parts"], spec["parts"], "the spec survives the redraw")
+        self.assertEqual(got["props"]["aimost_card"]["requester"], self.bot_id, "and so does who asked")
         # the press is also a post of the edge account in the thread of a channel the edge is not a member of (Q3), with the
         # user id of the server's callback
         th = self.call("GET", f"/posts/{post['id']}/thread")
         (rec,) = [x for x in th["posts"].values() if (x.get("props") or {}).get("aimost_press")]
         self.assertEqual((rec["user_id"], rec["channel_id"], rec["root_id"]),
                          (IT["AIMOST_IT_EDGE_BOT_ID"], self.channel, post["id"]))
-        self.assertEqual({k: rec["props"]["aimost_press"][k] for k in ("kind", "part", "option", "user_id", "author")},
+        self.assertEqual({k: rec["props"]["aimost_press"][k] for k in ("kind", "part", "option", "user_id", "author",
+                                                                       "requester")},
                          {"kind": "answer", "part": "1", "option": 2, "user_id": IT["AIMOST_IT_USER_ID_OWNER"],
-                          "author": self.bot_id})
+                          "author": IT["AIMOST_IT_EDGE_BOT_ID"], "requester": self.bot_id})
         members = [m["user_id"] for m in self.call("GET", f"/channels/{self.channel}/members", token=self.owner)]
         self.assertNotIn(IT["AIMOST_IT_EDGE_BOT_ID"], members, "the edge is not a member of that channel")
         self.assertIn("Answered 1 of 2", got["message"])
@@ -94,7 +97,7 @@ class RealEdge(unittest.TestCase):
         again = self.call("GET", f"/posts/{post['id']}")
         self.assertNotIn("2", again["props"]["aimost_answers"])
 
-    def test_a_card_a_bot_edited_is_not_pressed_on(self):
+    def test_a_card_a_bot_drew_is_not_pressed_on(self):
         from aimost import confirm
         spec = {"do": "restart", "why": "w", "steps": ["s"], "keeps": "k", "rollback": "r", "commands": [], "merges": []}
         cid = uuid.uuid4().hex[:8]
@@ -102,29 +105,10 @@ class RealEdge(unittest.TestCase):
                                                 {"secret": self.secret})
         props = {"attachments": atts, "agent": "deployer", "aimost_confirm_request": cid}
         p = self.call("POST", "/posts", {"channel_id": self.channel, "message": msg, "props": props})
-        edited = json.loads(json.dumps(atts))
-        edited[0]["actions"][1]["name"] = "✅ Confirm"                              # "Cancel" now reads like "Confirm"
-        self.call("PUT", f"/posts/{p['id']}/patch", {"props": dict(props, attachments=edited)})   # edit_at is set
-        self.assertTrue(self.call("GET", f"/posts/{p['id']}")["edit_at"])
-        self.call("POST", f"/posts/{p['id']}/actions/yes", {}, token=self.owner)
+        self.call("POST", f"/posts/{p['id']}/actions/yes", {}, token=self.owner)      # the buttons are the bot's own
         th = self.call("GET", f"/posts/{p['id']}/thread")
         self.assertEqual([x for x in th["posts"].values() if (x.get("props") or {}).get("aimost_press")], [], "no record")
         self.assertNotIn("aimost_confirm", self.call("GET", f"/posts/{p['id']}")["props"])
-
-    def test_owner_key_signs_buttons(self):
-        out = self.edge_slash("bot-token", IT["AIMOST_IT_USER_ID_OWNER"], "key")
-        kv = dict(ln.split("=", 1) for ln in out.splitlines() if ln.startswith("EDGE_"))
-        try:
-            spec = {"context": "", "parts": [{"title": "go?", "text": "", "options": ["yes"]}]}
-            post = self.ask(spec, {"secret": kv["EDGE_SECRET"], "kid": kv["EDGE_KEY_ID"]})
-            self.press(post, 1, 1, self.owner)
-            self.assertEqual(self.call("GET", f"/posts/{post['id']}")["props"]["aimost_answers"]["1"]["option"], 1)
-            forged = self.ask(spec, {"secret": "0" * 64, "kid": kv["EDGE_KEY_ID"]})
-            with self.assertRaises(mm.HTTPError):
-                self.press(forged, 1, 1, self.owner)          # the edge answers 403, Mattermost reports the failure
-            self.assertNotIn("aimost_answers", self.call("GET", f"/posts/{forged['id']}")["props"])
-        finally:
-            self.assertIn("revoked", self.edge_slash("bot-token", IT["AIMOST_IT_USER_ID_OWNER"], "key revoke"))
 
     def register(self):
         env = dict(os.environ, PYTHONPATH=helpers.SRC, AIMOST_MM_TOKEN=self.owner, AIMOST_MM_URL=IT["AIMOST_IT_URL"],
@@ -244,32 +228,108 @@ class RealEdge(unittest.TestCase):
             self.call("DELETE", f"/users/{self.bot_id}/status/custom", token=self.owner)
 
 
-if __name__ == "__main__":
-    unittest.main()
+def connection_files(tmp, extra=""):
+    """A connection ``it`` with the role ``deployer``'s bot and the edge account, as the bridge reads it."""
+    cfg = tmp / "config"
+    (cfg / "connections").mkdir(parents=True)
+    (cfg / "bots" / "it").mkdir(parents=True)
+    (cfg / "connections" / "it.env").write_text(
+        f"URL={IT['AIMOST_IT_URL']}\nTEAM={IT['AIMOST_IT_TEAM']}\nOWNER=owner\nSESSIONS=deployer\n"
+        f"EDGE_PUBLIC={IT['AIMOST_IT_EDGE_PUBLIC']}\nEDGE_SECRET={IT['AIMOST_IT_EDGE_SECRET']}\n"
+        f"EDGE_ACCOUNT={IT['AIMOST_IT_EDGE_LOGIN']}\n" + extra)
+    (cfg / "bots" / "it" / "deployer").write_text(IT["AIMOST_IT_BOT_DEPLOYER"])
+
+
+SPEC = {"do": "restart api", "why": "a test", "steps": ["api restarts"], "keeps": "the data",
+        "rollback": "nothing to undo", "mrs": [], "merges": [], "commands": []}
+
+
+@requires_mattermost
+@requires_edge
+class EdgeCardsOnTheServer(helpers.IsolatedTest):
+    """(edge: "The edge publishes a card on its bot's request", "No role's bot can change a card") the real server calls the
+    edge for ``/agent card``, and the server's own permissions keep a bot's hands off the edge's card."""
+
+    def setUp(self):
+        super().setUp()
+        self.conn = {"NAME": "it", "URL": IT["AIMOST_IT_URL"], "TEAM": IT["AIMOST_IT_TEAM"]}
+        self.owner = IT["AIMOST_IT_TOKEN_OWNER"]
+        self.bot = IT["AIMOST_IT_BOT_DEPLOYER"]
+        self.bot_id = IT["AIMOST_IT_BOT_ID_DEPLOYER"]
+        self.edge_id = IT["AIMOST_IT_EDGE_BOT_ID"]
+        self.dm = self.call("POST", "/channels/direct", [self.bot_id, IT["AIMOST_IT_USER_ID_OWNER"]], token=self.owner)["id"]
+        self.channel = self.call("POST", "/channels", {"team_id": IT["AIMOST_IT_TEAM_ID"], "name": "cards-" + uuid.uuid4().hex[:10],
+                                                       "display_name": "cards", "type": "O"}, token=self.owner)["id"]
+        self.call("POST", f"/channels/{self.channel}/members", {"user_id": self.bot_id}, token=self.owner)
+
+    def call(self, method, path, body=None, token=None):
+        return mm.api(self.conn, method, path, body, token=token or self.bot)
+
+    def ask_card(self, channel, spec=None, **payload):
+        cid = uuid.uuid4().hex[:8]
+        body = dict({"kind": "confirm", "id": cid, "spec": dict(spec or SPEC, do="restart api " + cid), "cards": [],
+                     "to": ["owner"], "mention": [], "ask_button": False}, **payload)
+        card = cardreq.ask(lambda m, p, b=None: self.call(m, p, b), self.conn, self.edge_id, self.bot_id, channel, body,
+                           props={"agent": "deployer"})
+        return self.call("GET", f"/posts/{card['id']}")
+
+    def test_a_bot_asks_and_the_edge_publishes(self):
+        for where in (self.dm, self.channel):                   # from its direct message with the owner, and from a channel
+            card = self.ask_card(where)
+            meta = card["props"]["aimost_card"]
+            self.assertEqual((card["user_id"], card["channel_id"], meta["requester"], meta["kind"]),
+                             (self.edge_id, where, self.bot_id, "confirm"))
+            names = [a["name"] for att in card["props"]["attachments"] for a in att.get("actions", [])]
+            self.assertEqual(names, ["✅ Confirm", "❌ Cancel"])
+            self.assertIn("deployer", card["message"].splitlines()[0], "the first line names the bot that asks")
+            self.assertFalse([p for p in self.call("GET", f"/channels/{where}/posts?per_page=10")["posts"].values()
+                              if (p.get("props") or {}).get("aimost_card_request")], "the request post is gone")
+
+    def test_cancel_is_no(self):
+        card = self.ask_card(self.channel, ask_button=False)
+        self.call("POST", f"/posts/{card['id']}/actions/no", {}, token=self.owner)
+        th = self.call("GET", f"/posts/{card['id']}/thread")
+        (rec,) = [x for x in th["posts"].values() if (x.get("props") or {}).get("aimost_press")]
+        r = rec["props"]["aimost_press"]
+        self.assertEqual((rec["user_id"], r["kind"], r["answer"], r["requester"]),
+                         (self.edge_id, "confirm", "no", self.bot_id))
+        self.assertIn("❌ declined — @owner", self.call("GET", f"/posts/{card['id']}")["message"])
+
+    def test_a_bot_cannot_change_an_edge_card(self):
+        mine = self.call("POST", "/channels", {"team_id": IT["AIMOST_IT_TEAM_ID"], "name": "bot-" + uuid.uuid4().hex[:10],
+                                               "display_name": "bot's", "type": "O"})          # a channel the bot created
+        for where in (self.channel, mine["id"], self.dm):
+            card = self.ask_card(where)
+            for method, path, body in (("PUT", f"/posts/{card['id']}/patch", {"message": "✅ Confirm = no"}),
+                                       ("PUT", f"/posts/{card['id']}", {"id": card["id"], "message": "changed"}),
+                                       ("DELETE", f"/posts/{card['id']}", None)):
+                with self.assertRaises(mm.HTTPError) as e:
+                    self.call(method, path, body)
+                self.assertEqual(e.exception.code, 403, f"{method} {path}")
+            self.assertEqual(self.call("GET", f"/posts/{card['id']}")["message"], card["message"])
+        # and the check says the same of the bot's rights as the server does
+        from aimost import cli_setup
+        connection_files(self.tmp)
+        from aimost import connections
+        out = []
+        self.assertEqual(cli_setup.check_card_rights("it", connections.connections()["it"], out.append), 0, out)
 
 
 @requires_mattermost
 @requires_edge
 class ConfirmThroughEdge(helpers.IsolatedTest):
-    """`aimost confirm` posts ✅/❌, the owner presses ✅ in Mattermost, the edge records it, the waiting call returns."""
+    """`aimost confirm` asks the edge for the card, the owner presses ✅ on the edge's card in Mattermost, the edge records
+    it, the waiting call returns."""
 
     def test_owner_confirms(self):
         import threading
         from aimost import confirm
-        cfg = self.tmp / "config"
-        (cfg / "connections").mkdir(parents=True)
-        (cfg / "bots" / "it").mkdir(parents=True)
-        (cfg / "connections" / "it.env").write_text(
-            f"URL={IT['AIMOST_IT_URL']}\nTEAM={IT['AIMOST_IT_TEAM']}\nOWNER=owner\nSESSIONS=deployer\n"
-            f"EDGE_PUBLIC={IT['AIMOST_IT_EDGE_PUBLIC']}\nEDGE_SECRET={IT['AIMOST_IT_EDGE_SECRET']}\n"
-            f"EDGE_ACCOUNT={IT['AIMOST_IT_EDGE_LOGIN']}\n")
-        (cfg / "bots" / "it" / "deployer").write_text(IT["AIMOST_IT_BOT_DEPLOYER"])
+        connection_files(self.tmp)
         out = {}
 
         def run():
             try:
-                spec = {"do": "restart api " + uuid.uuid4().hex[:6], "why": "a test", "steps": ["api restarts"],
-                        "keeps": "the data", "rollback": "nothing to undo", "mrs": [], "merges": [], "commands": []}
+                spec = dict(SPEC, do="restart api " + uuid.uuid4().hex[:6])
                 out["id"] = confirm.request("deployer", spec, via="it", timeout=30)
             except confirm.ConfirmError as e:
                 out["err"] = (e.code, str(e))
@@ -281,12 +341,13 @@ class ConfirmThroughEdge(helpers.IsolatedTest):
         post = None
         for _ in range(100):
             r = mm.api(conn, "GET", f"/channels/{dm}/posts?per_page=5", token=IT["AIMOST_IT_TOKEN_OWNER"])
-            post = next((r["posts"][i] for i in r["order"] if (r["posts"][i].get("props") or {}).get("aimost_confirm_request")
-                         and not r["posts"][i]["props"].get("aimost_confirm")), None)
+            post = next((r["posts"][i] for i in r["order"] if (r["posts"][i].get("props") or {}).get("aimost_card")
+                         and r["posts"][i]["user_id"] == IT["AIMOST_IT_EDGE_BOT_ID"]
+                         and (r["posts"][i]["props"].get("attachments") or [])), None)    # open: it has its buttons
             if post:
                 break
             time.sleep(0.1)
-        self.assertIsNotNone(post, "the confirmation post appeared")
+        self.assertIsNotNone(post, "the edge's confirmation card appeared")
         mm.api(conn, "POST", f"/posts/{post['id']}/actions/yes", {}, token=IT["AIMOST_IT_TOKEN_OWNER"])
         t.join(40)
         self.assertEqual(out.get("id"), post["props"]["aimost_confirm_request"], out)
@@ -298,6 +359,11 @@ class ConfirmThroughEdge(helpers.IsolatedTest):
         mark = confirm.peek("deployer", out["id"])
         rec = mm.api(conn, "GET", f"/posts/{mark['record']}", token=IT["AIMOST_IT_TOKEN_OWNER"])
         self.assertEqual((rec["user_id"], rec["root_id"], rec["channel_id"]), (IT["AIMOST_IT_EDGE_BOT_ID"], post["id"], dm))
-        self.assertEqual((rec["props"]["aimost_press"]["user_id"], rec["props"]["aimost_press"]["kind"]),
-                         (IT["AIMOST_IT_USER_ID_OWNER"], "confirm"))
+        self.assertEqual((rec["props"]["aimost_press"]["user_id"], rec["props"]["aimost_press"]["kind"],
+                          rec["props"]["aimost_press"]["requester"]),
+                         (IT["AIMOST_IT_USER_ID_OWNER"], "confirm", IT["AIMOST_IT_BOT_ID_DEPLOYER"]))
         self.assertIsNone(confirm.spend("deployer", out["id"]), "and the mark checks against it on the real server")
+
+
+if __name__ == "__main__":
+    unittest.main()

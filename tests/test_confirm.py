@@ -551,15 +551,18 @@ class RealServer(IsolatedTest):
             time.sleep(0.1)
         self.fail("no confirmation post")
 
-    def press(self, post, user_id, login, answer="yes"):
-        """What the edge does on a press, with the edge's own code and account: the record in the thread, then the post's
-        props with the choice (props are replaced whole) and its text with the outcome."""
+    def press(self, post, user_id, login, answer="yes", allowed=True):
+        """What the edge does on a press, with the edge's own code and account: the record in the thread, then — for a
+        presser the card is for — the post's props with the choice (props are replaced whole) and its text with the
+        outcome. (The edge itself refuses an outsider before it records anything; here the record is made by hand.)"""
         tok = IT["AIMOST_IT_EDGE_TOKEN"]
         e = edgemod.Edge(env={"EDGE_BOT_TOKEN": tok}, call=lambda m, p, b=None: mm.api(self.conn, m, p, b, token=tok),
                          log=lambda m: None)
         cid = post["props"]["aimost_confirm_request"]
         rec = e.record_press(post["id"], user_id, login, "confirm", id=cid, answer=answer)
         self.assertIsNotNone(rec, "the edge account could record the press")
+        if not allowed:
+            return
         done = {"id": cid, "answer": answer, "by": login, "user_id": user_id, "at": rec["at"]}
         msg = confirm.confirm_done(mm.api(self.conn, "GET", f"/posts/{post['id']}", token=self.owner_tok)["message"], done)
         props = dict(post["props"], aimost_confirm=done, attachments=[])
@@ -568,8 +571,8 @@ class RealServer(IsolatedTest):
     def test_confirmer_press_counts_and_mentions(self):
         t, out = self.run_request(timeout=20)
         post = self.wait_post()
-        self.assertEqual(post["message"].split("\n")[0], "@owner @colleague",
-                         "owner and the confirmer who wrote in the thread; the outsider is not mentioned")
+        self.assertEqual(post["message"].split("\n")[0], "@owner @colleague 🗂 for @deployer",
+                         "owner and the confirmer who wrote in the thread; the outsider is not mentioned; the bot that asks")
         # The server hides button integrations (url, context) from GET — the context is checked offline (Render).
         self.assertNotIn("integration", post["props"]["attachments"][0]["actions"][0])
         self.press(post, IT["AIMOST_IT_USER_ID_COLLEAGUE"], "colleague")
@@ -586,7 +589,7 @@ class RealServer(IsolatedTest):
     def test_outsider_press_does_not_count_and_expires(self):
         t, out = self.run_request(timeout=3)
         post = self.wait_post()
-        self.press(post, IT["AIMOST_IT_USER_ID_OUTSIDER"], "outsider")
+        self.press(post, IT["AIMOST_IT_USER_ID_OUTSIDER"], "outsider", allowed=False)
         t.join(20)
         self.assertEqual(out.get("code"), 2)
         msg = mm.api(self.conn, "GET", f"/posts/{post['id']}", token=self.owner_tok)["message"]
@@ -602,7 +605,7 @@ class RealServer(IsolatedTest):
     def test_other_roles_confirmer_only_owner_mentioned(self):
         t, out = self.run_request(role="devops", timeout=2)
         post = self.wait_post()
-        self.assertEqual(post["message"].split("\n")[0], "@owner")
+        self.assertEqual(post["message"].split("\n")[0], "@owner 🗂 for @devops")
         self.press(post, IT["AIMOST_IT_USER_ID_COLLEAGUE"], "colleague")
         t.join(20)
         self.assertEqual(out.get("code"), 2, "a confirmer of another role does not count")

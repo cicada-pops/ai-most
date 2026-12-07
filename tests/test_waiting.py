@@ -150,13 +150,13 @@ class Real(IsolatedTest):
         props = dict(p["props"])
         props[key] = value
         itedge.records_for_mark(self.conn0, pid, key, value)
-        self.as_bot("PUT", f"/posts/{pid}/patch", {"props": props})
+        self.owner("PUT", f"/posts/{pid}/patch", {"props": props})      # the edge's write; a bot may not patch a card
         return self.post(pid)
 
     def claim(self, pid, key, value):
         """The same mark with no record behind it: what a session does to its own post."""
         p = self.post(pid)
-        self.as_bot("PUT", f"/posts/{pid}/patch", {"props": dict(p["props"], **{key: value})})
+        self.owner("PUT", f"/posts/{pid}/patch", {"props": dict(p["props"], **{key: value})})   # no record behind it
         return self.post(pid)
 
     def dm_id(self):
@@ -479,7 +479,7 @@ class Real(IsolatedTest):
         self.assertEqual([e["text"] for e in self.events()],
                          [f"answer to {q} item 1 «close T-9?» → tracker: no, recorded by tracker"])
         p = self.post(pid)
-        self.assertTrue(p["message"].startswith("✅"), p["message"])
+        self.assertTrue(p["message"].split("\n")[1].startswith("✅"), p["message"])
         self.assertNotIn("actions", p["props"]["attachments"][0], "drawn again: the answer instead of the buttons")
         self.assertEqual((p["props"]["aimost_question"], p["props"]["agent"]), (q, self.asker), "props kept")
         waiting.on_post(self.conn, p)

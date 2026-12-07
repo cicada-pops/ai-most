@@ -46,7 +46,8 @@ class World(IsolatedTest):
         (c / "connections").mkdir(parents=True)
         (c / "connections" / "it.env").write_text(
             f"URL={IT['AIMOST_IT_URL']}\nOWNER=owner\nTEAM=it\nSESSIONS=deployer,devops,probe,other\nRELAY=relay\n"
-            f"EDGE_PUBLIC=edge.test:8767\nEDGE_SECRET=sec\nEDGE_KEY_ID=k1\n{self.conn_extra}")
+            f"EDGE_PUBLIC=edge.test:8767\nEDGE_SECRET=sec\nEDGE_KEY_ID=k1\n"
+            f"EDGE_ACCOUNT={IT.get('AIMOST_IT_EDGE_LOGIN', 'edge')}\n{self.conn_extra}")
         (c / "bots" / "it").mkdir(parents=True)
         for b in ("deployer", "devops", "relay"):
             (c / "bots" / "it" / b).write_text(IT[f"AIMOST_IT_BOT_{b.upper()}"])
@@ -285,7 +286,7 @@ class Asks(World):
         p = self.get(self.post_id(out))
         self.assertEqual(p["props"]["aimost_ask"]["to"], ["owner", "colleague"])
         self.assertTrue(p["props"]["aimost_ask"]["discuss"])
-        self.assertEqual(p["message"].split("\n")[:3], ["@owner @colleague", "❓ 1. Merge?", "2. Notify?"])
+        self.assertEqual(p["message"].split("\n")[:3], ["@owner @colleague 🗂 for @deployer", "❓ 1. Merge?", "2. Notify?"])
 
     def test_bot_addressee_and_non_member(self):
         ch = new_channel()
@@ -337,9 +338,7 @@ class Asks(World):
     def test_answered_or_deleted_leaves_the_list(self):
         out = self.ok("--ask", "Done?", "yes", "no")
         qid, pid = out.split("question ")[1].split()[0], self.post_id(out)
-        p = self.get(pid)
-        props = dict(p["props"], aimost_answers={"1": {"option": 1, "by": "owner"}})
-        bot_call("deployer", "PUT", f"/posts/{pid}/patch", {"props": props})
+        owner_call("POST", f"/posts/{pid}/actions/p1o1", {})        # the owner presses "yes": the edge answers on its card
         self.assertNotIn(qid, self.ok("--open-asks"))
         self.assertEqual(askstore.asks("deployer")[qid]["state"], "answered")
 
@@ -379,7 +378,8 @@ class Relay(World):
     def test_relay_ask_signed(self):
         out = self.ok("--ask", "Go?", "yes", "no")
         p = self.get(self.post_id(out))
-        self.assertTrue(p["message"].startswith("❓ from session probe · via relay relay"))
+        self.assertEqual(p["message"].split("\n")[0], "🗂 for @relay", "the first line names the bot that asked")
+        self.assertTrue(p["message"].split("\n")[1].startswith("❓ from session probe · via relay relay"))
         self.assertTrue(p["props"]["attachments"][0]["actions"])
 
     def test_own_bot_wins(self):
