@@ -23,19 +23,23 @@ The exit code SHALL be 0 for a 2xx answer, 1 for 4xx, 2 for 5xx, a timeout or a 
 The call MUST be refused before the network when the normalised path is not under `/plugins/<id>/` (a `..`
 segment, an encoded slash or a full URL included), when `<id>` is not a line of the owner file `<config>/api-plugins` (a missing file allows no plugin), or when the role has no admitted bot.
 The bot's token MUST NOT appear in any output, and the command MUST NOT act as a person or press a post action.
-NEW
 
 #### Scenario: an allowed plugin answers
 - **WHEN** `api-plugins` lists `ai-playbooks` and a session of `ops` runs `aimost api GET /plugins/ai-playbooks/playbooks`
 - **THEN** the request carries `ops`'s bot token, the answer's body is printed, and the exit code is 0
-Test: `tests/test_api.py` (Api.test_allowed_get) NEW
+Test: `tests/test_api.py` (Api.test_allowed_get)
 
 #### Scenario: a path or a plugin outside the narrowing
 - **WHEN** the session calls `/api/v4/users/me`, `/plugins/ai-playbooks/../../api/v4/users/me`, or `/plugins/other/x` with `other` not listed
 - **THEN** each exits 3 with a reason, and no request is made
-Test: `tests/test_api.py` (Api.test_refused_before_network) NEW
+Test: `tests/test_api.py` (Api.test_refused_before_network)
 
 #### Scenario: the server fails
 - **WHEN** the plugin answers 404, then 500, then nothing within the timeout
 - **THEN** the exit codes are 1, 2 and 2, and standard error names the status
-Test: `tests/test_api.py` (Api.test_status_codes) NEW
+Test: `tests/test_api.py` (Api.test_status_codes)
+
+#### Scenario: an unreadable allow-list is named
+- **WHEN** `<config>/api-plugins` exists and cannot be read
+- **THEN** `aimost setup --check` names the file and fails, and `aimost api` calls no plugin
+Test: `tests/test_setup.py` (GuardCheck.test_an_unreadable_api_plugins_is_named)
