@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import time
 from typing import Dict, List, Optional, Tuple
@@ -94,8 +95,8 @@ def _check_options(options: list, item: int = 0) -> None:
         "or the option's number.\n"
         "Good shape: the post text lists the options as a numbered list (\"1. <what and why> (Recommended)\", "
         "\"2. …\"), the buttons are \"1\", \"2\", \"3\", and --rec 1 marks the recommended one.\n"
-        "In a .json spec the list goes into \"context\"; on the command line, post the list as a separate post in the "
-        "thread first.", 4)
+        "The list goes into \"context\" of a .json spec, so it stands on the card above the buttons: "
+        + MEANING_EXAMPLE, 4)
 
 
 def looks_like_path(title: str) -> bool:
@@ -105,6 +106,31 @@ def looks_like_path(title: str) -> bool:
     if not t or any(c.isspace() for c in t):
         return False
     return t.startswith(("/", "~/", "./", "../")) or os.path.isfile(os.path.expanduser(t))
+
+
+BARE_LABEL = re.compile(r"^(?:\d{1,3}|[A-Za-z])[.)]?$")
+MEANING_EXAMPLE = ('aimost post --ask q.json with {"context": "1. <what and why> (Recommended)\\n2. <…>\\n3. <…>", '
+                   '"parts": [{"title": "<the question>", "options": ["1", "2", "3"], "rec": 1}]}')
+
+
+def _check_meaning(part: dict, context: str, k: int) -> None:
+    """A bare label ("1", "2)", "A.") is a reference: the card itself holds a line that starts with it (spec: questions)."""
+    lines = [ln.strip() for ln in (context + "\n" + (part.get("text") or "")).splitlines()]
+    missing = []
+    for opt in part.get("options") or []:
+        label = str(opt).strip()
+        if not BARE_LABEL.match(label):
+            continue
+        core = label.rstrip(".)")
+        if not any(re.match(r"%s(?![\w])" % re.escape(core), ln, re.I) for ln in lines):
+            missing.append(label)
+    if missing:
+        raise AskError(
+            f"--ask: the button{'s' if len(missing) > 1 else ''} {', '.join(repr(m) for m in missing)}"
+            f"{f' of item {k}' if k else ''} carr{'y' if len(missing) > 1 else 'ies'} no meaning on the card: a numbered "
+            "button is a reference, and the line it points to (\"1. <what and why>\") must stand on the same card, in "
+            "the question's \"context\" or the item's \"text\" — not in a separate post. The command line has no field "
+            "for it; use a .json spec: " + MEANING_EXAMPLE, 4)
 
 
 def check(spec: dict) -> dict:
@@ -130,6 +156,7 @@ def check(spec: dict) -> dict:
                 "characters. Context — a separate post (`aimost post --file x.md`) or the text/context fields of a .json "
                 "spec ({\"context\": …, \"parts\": [{\"title\": <question>, \"text\": <explanation>, …}]}).", 4)
         part.setdefault("text", "")
+        _check_meaning(part, str(spec.get("context") or ""), k if len(parts) > 1 else 0)
     spec.setdefault("context", "")
     return spec
 

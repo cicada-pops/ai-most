@@ -92,10 +92,10 @@ class Args(unittest.TestCase):
 
 class Offline(IsolatedTest):
     def test_usage_errors_before_network(self):
-        for args, code in ((["--blocking", "x"], 2), (["--ttl", "0", "--ask", "Q?", "a", "b"], 2),
-                           (["--ask", "Q?", "a"], 2), (["--ask", "x" * 301, "a", "b"], 4), (["x"], 2),
-                           (["--ask", "Q?", "x" * 200, "b"], 4),
-                           (["--sink", "plan", "x"], 2), (["--ref", "Q-1", "--ask", "Q?", "a", "b"], 2)):
+        for args, code in ((["--blocking", "x"], 2), (["--ttl", "0", "--ask", "Q?", "yes", "no"], 2),
+                           (["--ask", "Q?", "a"], 2), (["--ask", "x" * 301, "yes", "no"], 4), (["x"], 2),
+                           (["--ask", "Q?", "x" * 200, "no"], 4),
+                           (["--sink", "plan", "x"], 2), (["--ref", "Q-1", "--ask", "Q?", "yes", "no"], 2)):
             r = self.aimost("post", *args, env={"AIMOST_ROLE": "nobody" if args != ["x"] else ""})
             self.assertEqual(r.returncode, code, (args, r.stderr))
 
@@ -281,7 +281,7 @@ class Asks(World):
         self.refused(2, "--channel", ch["name"], "--ask", "Merge?", "yes", "no")
         spec = self.tmp / "q.json"
         spec.write_text(json.dumps({"context": "", "parts": [{"title": "Merge?", "options": ["yes", "no"]},
-                                                             {"title": "Notify?", "options": ["a", "b"]}]}))
+                                                             {"title": "Notify?", "options": ["yes", "no"]}]}))
         out = self.ok("--channel", ch["name"], "--ask", str(spec), "--to", "owner,colleague")
         p = self.get(self.post_id(out))
         self.assertEqual(p["props"]["aimost_ask"]["to"], ["owner", "colleague"])
@@ -290,13 +290,13 @@ class Asks(World):
 
     def test_bot_addressee_and_non_member(self):
         ch = new_channel()
-        self.assertIn("bot does not press", self.refused(6, "--channel", ch["name"], "--ask", "Q?", "a", "b",
+        self.assertIn("bot does not press", self.refused(6, "--channel", ch["name"], "--ask", "Q?", "yes", "no",
                                                           "--to", "devops"))
-        self.refused(7, "--channel", ch["name"], "--ask", "Q?", "a", "b", "--to", "colleague")
-        self.ok("--channel", ch["name"], "--ask", "Q?", "a", "b", "--to", "colleague", "--invite")
+        self.refused(7, "--channel", ch["name"], "--ask", "Q?", "yes", "no", "--to", "colleague")
+        self.ok("--channel", ch["name"], "--ask", "Q?", "yes", "no", "--to", "colleague", "--invite")
 
     def test_long_question_refused(self):
-        self.refused(4, "--ask", "x" * 301, "a", "b")
+        self.refused(4, "--ask", "x" * 301, "yes", "no")
 
     def test_a_long_option_posts_nothing(self):
         err = self.refused(4, "--ask", "Deploy now?", "Yes (Recommended): I will do A, then B, because " + "x" * 150, "No")
@@ -331,7 +331,7 @@ class Asks(World):
         self.assertIn(q2, listed)
         self.refused(2, "--cancel", "ask-00000000", "x")
         ch = new_channel(members=("deployer", "devops"), people=("owner", "colleague"))
-        theirs = self.post_id(self.ok("--channel", ch["name"], "--ask", "Q?", "a", "b", "--to", "colleague"))
+        theirs = self.post_id(self.ok("--channel", ch["name"], "--ask", "Q?", "yes", "no", "--to", "colleague"))
         self.refused(3, "--cancel", theirs, "not mine", role="devops")
         self.refused(2, "--cancel", self.post_id(out2), "closed to devops", role="devops")
 
@@ -429,6 +429,13 @@ class EdgeAsks(ChatWorld, IsolatedTest):
     def ask(self, **kw):
         out = self.poster().ask(json.loads(json.dumps(self.SPEC)), **kw)
         return out, out[1].split()[1]
+
+    def test_numbered_buttons_without_meaning_post_nothing(self):
+        before = len(self.chat.posts)
+        with self.assertRaises(questions.AskError) as e:
+            self.poster().ask({"parts": [{"title": "What do we do with repo!58?", "options": ["1", "2", "3"], "rec": 1}]})
+        self.assertEqual(e.exception.code, 4)
+        self.assertEqual(len(self.chat.posts), before, "nothing is posted")
 
     def test_a_question_goes_through_the_edge(self):
         out, q = self.ask()

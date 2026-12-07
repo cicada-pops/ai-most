@@ -19,16 +19,16 @@ class Spec(IsolatedTest):
         self.assertEqual(s["parts"], [{"title": "Deploy now?", "text": "", "options": ["yes", "no"], "rec": 2}])
 
     def test_rec_by_text_and_string_number(self):
-        s = q.norm_rec({"parts": [{"options": ["a", "b"], "rec": "b"}, {"options": ["a", "b"], "rec": "1"}]})
+        s = q.norm_rec({"parts": [{"options": ["yes", "no"], "rec": "no"}, {"options": ["yes", "no"], "rec": "1"}]})
         self.assertEqual([p["rec"] for p in s["parts"]], [2, 1])
         with self.assertRaises(q.AskError):
-            q.norm_rec({"parts": [{"options": ["a", "b"], "rec": 3}]})
+            q.norm_rec({"parts": [{"options": ["yes", "no"], "rec": 3}]})
         with self.assertRaises(q.AskError):
-            q.norm_rec({"parts": [{"options": ["a", "b"], "rec": True}]})
+            q.norm_rec({"parts": [{"options": ["yes", "no"], "rec": True}]})
 
     def test_json_spec(self):
         f = self.tmp / "q.json"
-        f.write_text(json.dumps({"context": "c", "parts": [{"title": "t", "options": ["x", "y"], "rec": "y"}]}))
+        f.write_text(json.dumps({"context": "c", "parts": [{"title": "t", "options": ["yes", "no"], "rec": "no"}]}))
         s = q.from_args([str(f)])
         self.assertEqual((s["context"], s["parts"][0]["rec"], s["parts"][0]["text"]), ("c", 2, ""))
 
@@ -39,23 +39,59 @@ class Spec(IsolatedTest):
             self.assertEqual(e.exception.code, 2)
         for t in ("x" * 301, "line one\nline two"):
             with self.assertRaises(q.AskError) as e:
-                q.from_args([t, "a", "b"])
+                q.from_args([t, "yes", "no"])
             self.assertEqual(e.exception.code, 4)
-        q.from_args(["x" * 300, "a", "b"])
+        q.from_args(["x" * 300, "yes", "no"])
 
     def test_path_is_not_a_question(self):
         f = self.tmp / "retell.md"
         f.write_text("Deploy now?")
         for t in ("/tmp/l17-retell.md", "~/q.md", "./q.md", "../q.md", str(f), f" {f} "):
             with self.assertRaises(q.AskError) as e:
-                q.from_args([t, "a", "b"])
+                q.from_args([t, "yes", "no"])
             self.assertEqual(e.exception.code, 4, t)
             self.assertIn("file path", str(e.exception))
-        spec = {"parts": [{"title": "/tmp/q.md", "options": ["a", "b"]}]}
+        spec = {"parts": [{"title": "/tmp/q.md", "options": ["yes", "no"]}]}
         with self.assertRaises(q.AskError):
             q.check(spec)
         for t in ("Deploy now?", "Merge /tmp/x.md into the docs?", "Release?", "1/2 done — go on?"):
-            q.from_args([t, "a", "b"])
+            q.from_args([t, "yes", "no"])
+
+
+class OptionMeaning(IsolatedTest):
+    """A numbered button has its meaning on the card (spec: questions, "A button is a short label…")."""
+
+    def refused(self, spec_or_args):
+        with self.assertRaises(q.AskError) as e:
+            q.from_args(spec_or_args) if isinstance(spec_or_args, list) else q.check(spec_or_args)
+        self.assertEqual(e.exception.code, 4)
+        return str(e.exception)
+
+    def test_bare_labels_without_meaning_are_refused(self):
+        m = self.refused(["What do we do with repo!58?", "1", "2", "3", "--rec", "1"])
+        self.assertIn("meaning", m)
+        self.assertIn('"context"', m)
+        self.assertIn("1. ", m)
+        for opts in (["1.", "2."], ["A", "B"], ["a)", "b)"]):
+            self.refused({"parts": [{"title": "Q?", "options": opts}]})
+        self.refused({"context": "1. Merge", "parts": [{"title": "Q?", "options": ["1", "2"]}]})   # 2 has no line
+
+    def test_the_list_in_context_or_text_passes(self):
+        q.check({"context": "1. Merge as it is (Recommended)\n2. Ask for changes\n3. Close",
+                 "parts": [{"title": "Q?", "options": ["1", "2", "3"]}]})
+        q.check({"parts": [{"title": "Q?", "text": "A) keep\nB) drop", "options": ["A", "B"]}]})
+        q.check({"context": "Options:\n  1 — merge\n  2 — wait", "parts": [{"title": "Q?", "options": ["1", "2"]}]})
+
+    def test_word_options_are_not_checked(self):
+        q.from_args(["Merge now?", "Merge", "Wait"])
+        q.from_args(["Merge now?", "Yes", "No"])
+        q.from_args(["Which one?", "v1.2", "v1.3"])
+
+    def test_the_long_option_hint_no_longer_sends_the_list_away(self):
+        with self.assertRaises(q.AskError) as e:
+            q.from_args(["Deploy now?", "x" * 60, "No"])
+        self.assertNotIn("separate post", str(e.exception))
+        self.assertIn('"context"', str(e.exception))
 
 
 class OptionLength(IsolatedTest):
@@ -82,37 +118,38 @@ class OptionLength(IsolatedTest):
         self.assertEqual(s["parts"][0]["options"][0], "x" * 25)
 
     def test_the_limit_is_inclusive(self):
-        q.from_args(["Q?", "x" * 40, "b"])
-        self.refused("x" * 41, "b")
-        self.refused("a", "x" * 41)
+        q.from_args(["Q?", "x" * 40, "no"])
+        self.refused("x" * 41, "no")
+        self.refused("yes", "x" * 41)
 
     def test_the_ends_are_trimmed_before_counting(self):
-        q.from_args(["Q?", "  " + "x" * 40 + "  ", "b"])
+        q.from_args(["Q?", "  " + "x" * 40 + "  ", "no"])
 
     def test_characters_not_bytes(self):
-        q.from_args(["Q?", "д" * 40, "b"])
-        q.from_args(["Q?", "\U0001F600" * 40, "b"])
-        self.refused("д" * 41, "b")
-        self.refused("a", "д" * 30 + "я" * 11)
+        q.from_args(["Q?", "д" * 40, "no"])
+        q.from_args(["Q?", "\U0001F600" * 40, "no"])
+        self.refused("д" * 41, "no")
+        self.refused("yes", "д" * 30 + "я" * 11)
 
     def test_a_non_string_option_is_read_as_text(self):
-        q.check({"parts": [{"title": "Q?", "options": [1, 2]}]})
+        q.check({"context": "1 one\n2 two", "parts": [{"title": "Q?", "options": [1, 2]}]})
         with self.assertRaises(q.AskError):
             q.check({"parts": [{"title": "Q?", "options": [10 ** 60, 2]}]})
 
     def test_numbers_and_numbered_labels_pass(self):
-        s = q.from_args(["Q?", "1", "2", "3", "--rec", "1"])
+        s = q.check(q.norm_rec({"context": "1. one\n2. two\n3. three",
+                                "parts": [{"title": "Q?", "options": ["1", "2", "3"], "rec": "1"}]}))
         self.assertEqual((s["parts"][0]["options"], s["parts"][0]["rec"]), (["1", "2", "3"], 1))
         q.from_args(["Q?", "1. Deploy now (Recommended)", "2. Wait"])
 
     def test_a_json_spec_is_checked(self):
         f = self.tmp / "q.json"
-        f.write_text(json.dumps({"context": "c", "parts": [{"title": "t", "options": ["x" * 200, "y"]}]}))
+        f.write_text(json.dumps({"context": "c", "parts": [{"title": "t", "options": ["x" * 200, "no"]}]}))
         with self.assertRaises(q.AskError) as e:
             q.from_args([str(f)])
         self.assertEqual(e.exception.code, 4)
         with self.assertRaises(q.AskError):
-            q.check({"parts": [{"title": "t", "options": ["x" * 200, "y"]}]})
+            q.check({"parts": [{"title": "t", "options": ["x" * 200, "no"]}]})
 
     def test_the_message_names_the_option_and_the_limit(self):
         m = self.refused("Yes", "Yes (Recommended): I will do A, then B, because of C and D", "No")
@@ -127,12 +164,12 @@ class OptionLength(IsolatedTest):
         self.assertIn("and 2 more", m)
 
     def test_a_huge_option_cannot_flood_the_message(self):
-        self.assertLess(len(self.refused("x" * 3000, "b")), 1000)
+        self.assertLess(len(self.refused("x" * 3000, "no")), 1000)
 
 
 class Render(unittest.TestCase):
     spec = {"context": "Release 2", "parts": [{"title": "Deploy?", "text": "why", "options": ["yes", "no"], "rec": 1},
-                                              {"title": "Notify?", "text": "", "options": ["a", "b"]}]}
+                                              {"title": "Notify?", "text": "", "options": ["yes", "no"]}]}
 
     def test_buttons_signed_and_slim(self):
         msg, atts = q.render("ask-1", self.spec, {}, "deployer", AUTH, URL)
@@ -146,7 +183,7 @@ class Render(unittest.TestCase):
         self.assertNotIn("spec", json.dumps(acts))
 
     def test_size_is_linear(self):
-        big = {"context": "", "parts": [{"title": f"q{n}", "text": "x" * 600, "options": ["a", "b", "c"]}
+        big = {"context": "", "parts": [{"title": f"q{n}", "text": "x" * 600, "options": ["red", "green", "blue"]}
                                         for n in range(10)]}
         msg, atts = q.render("ask-1", big, {}, "r", AUTH, URL)
         self.assertLess(len(json.dumps(atts)), 100_000)
