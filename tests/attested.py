@@ -9,6 +9,7 @@ owner pressed: the post, the edge's record and the mark ``confirm.request`` woul
 from __future__ import annotations
 
 import json
+import threading
 import time
 from typing import Optional, Sequence
 from unittest import mock
@@ -27,6 +28,9 @@ URL = "http://srv"
 CARD, CARD_REQUEST = P("card"), P("card_request")
 
 
+_WHO = threading.RLock()
+
+
 class EdgeHook:
     """A real ``Edge`` standing behind the fake server's ``/commands/execute``, as the chat server calls the edge for
     ``/agent card``. Needs ``self.chat`` (a ``fakechat.Chat``), ``self.edge`` (the edge account's id) and ``self.tmp``."""
@@ -43,8 +47,9 @@ class EdgeHook:
         return self.edge_obj
 
     def as_edge(self, method, path, body=None):
-        self.chat.me = self.edge
-        return self.chat(method, path, body)
+        with _WHO:                       # the fake server has one "current account": a call sets it and runs under the lock
+            self.chat.me = self.edge
+            return self.chat(method, path, body)
 
     def _execute(self, caller, body):
         self.commands_seen.append(dict(body, caller=caller))
@@ -113,11 +118,12 @@ class ChatWorld(EdgeHook):
             attest.remember_edge(self.conn(), self.edge)
 
     def _api(self, conn, method, path, body=None, token=None, timeout=None):
-        if token in self.tok:
-            self.chat.me = self.tok[token]
-        if self.api_hook:
-            self.api_hook(method, path)
-        return self.chat(method, path, body)
+        with _WHO:                       # a confirmation waits in a thread while the test presses as another account
+            if token in self.tok:
+                self.chat.me = self.tok[token]
+            if self.api_hook:
+                self.api_hook(method, path)
+            return self.chat(method, path, body)
 
     api_hook = None
 
