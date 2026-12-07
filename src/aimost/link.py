@@ -820,6 +820,8 @@ class Link:
                         fn(self, p, who)
                     except Exception as e:
                         log(f"[{self.name}] post hook {getattr(fn, '__name__', fn)}: {e}")
+                if p.get("update_at", p["create_at"]) != p["create_at"]:
+                    self.on_reactions(p, who, st, ch)      # the owner's reaction on the card, as on any post of the bot's
             return
         own_bot = p.get("user_id") in self.ids.values()
         if not own_bot:
