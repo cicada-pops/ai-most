@@ -19,7 +19,7 @@ from fakechat import Chat
 from helpers import IsolatedTest
 from itenv import IT, requires_mattermost
 
-from aimost import attest, confirm, mattermost as mm, paths
+from aimost import attest, cli_confirm, confirm, mattermost as mm, paths
 from aimost import edge as edgemod
 
 SPEC = {"do": "deploy api v1.2", "why": "the owner asked", "steps": ["the new image starts on web-1"],
@@ -480,6 +480,76 @@ class EdgeCard(ChatWorld, IsolatedTest):
         self.assertEqual(self.buttons(card), {})
         self.assertEqual([c["command"].split()[1] for c in self.commands_seen], ["card", "card"])
 
+
+
+class Json(ChatWorld, IsolatedTest):
+    """(authority, "A confirmation tells who pressed") ``aimost confirm --json`` prints the press from the edge's record."""
+
+    def setUp(self):
+        super().setUp()
+        self.chat_world("deployer", env="EDGE_ACCOUNT=edge\nEDGE_PUBLIC=edge:1\n")
+        os.environ["AIMOST_CONFIRM_EVERY_S"] = "0.05"
+        self.addCleanup(os.environ.pop, "AIMOST_CONFIRM_EVERY_S", None)
+        self.start_edge()
+
+    wait_card = EdgeCard.wait_card
+
+    def run_cli(self, *args):
+        import contextlib
+        import io
+        spec = self.tmp / "step.json"
+        spec.write_text(json.dumps(SPEC))
+        os.environ["AIMOST_ROLE"] = "deployer"
+        self.addCleanup(os.environ.pop, "AIMOST_ROLE", None)
+        out = {}
+        self.read = threading.Event()     # pressed only after the bridge has read its card
+        read = self.read
+
+        class Err(io.StringIO):
+            def write(self, s):
+                if "waiting for" in s:
+                    read.set()
+                return super().write(s)
+
+        def go():
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(Err()):
+                out["code"] = cli_confirm.main(["--via", "t", "--timeout", "20", "--spec", str(spec), *args])
+            out["stdout"] = buf.getvalue()
+        t = threading.Thread(target=go)
+        t.start()
+        return t, out
+
+    def test_yes_names_the_presser(self):
+        t, out = self.run_cli("--json", "--to", "cathy")
+        self.press_button(self.wait_card(), "✅ Confirm", self.cathy)
+        t.join(20)
+        self.assertEqual(out["code"], 0, out)
+        got = json.loads(out["stdout"])
+        mark = confirm.peek("deployer", got["id"])
+        self.assertEqual((got["answer"], got["by"], got["user_id"], got["record"]), ("yes", "cathy", self.cathy, mark["record"]))
+        self.assertEqual(self.chat.posts[got["record"]]["props"]["aimost_press"]["user_id"], self.cathy)
+
+    def test_no_names_the_presser(self):
+        t, out = self.run_cli("--json")
+        self.press_button(self.wait_card(), "❌ Cancel", self.ann)
+        t.join(20)
+        self.assertEqual(out["code"], 1, out)
+        got = json.loads(out["stdout"])
+        self.assertEqual((got["answer"], got["by"], got["user_id"]), ("no", "ann", self.ann))
+        self.assertRegex(got["id"], r"^[0-9a-f]{8}$")
+
+    def test_without_the_flag_the_id_alone(self):
+        t, out = self.run_cli()
+        self.press_button(self.wait_card(), "✅ Confirm", self.ann)
+        t.join(20)
+        self.assertEqual(out["code"], 0, out)
+        self.assertRegex(out["stdout"], r"^[0-9a-f]{8}\n$")
+
+    def test_an_expiry_prints_nothing(self):
+        t, out = self.run_cli("--json", "--timeout", "0.3")
+        t.join(20)
+        self.assertEqual((out["code"], out["stdout"]), (2, ""), out)
 
 class Render(unittest.TestCase):
     def test_buttons_and_outcome(self):

@@ -494,13 +494,15 @@ def cards_for(spec: dict, conn: dict) -> List[dict]:
 
 
 class ConfirmError(Exception):
-    def __init__(self, message: str, code: int):
+    def __init__(self, message: str, code: int, press: Optional[dict] = None):
         super().__init__(message)
         self.code = code
+        self.press = press      # a "no": who pressed it, from the edge's record (spec: authority)
 
 
 def request(role: str, spec: dict, via: str = "", channel: str = "", thread: str = "",
-            to: Sequence[str] = (), timeout: float = TTL_S, log: Callable[[str], None] = lambda m: None) -> str:
+            to: Sequence[str] = (), timeout: float = TTL_S, log: Callable[[str], None] = lambda m: None,
+            pressed: Optional[dict] = None) -> str:
     """Post a confirmation of a described action (``confirm_spec.check`` passed) and wait for an allowed press. Returns
     the confirmation id on ✅; raises ConfirmError with code 1 on ❌, 2 on timeout or ``to`` outside the allowed list (no
     post), 3 when the role may not post, 4 when a merge request in ``merges`` is already merged or closed (no post)."""
@@ -566,7 +568,8 @@ def request(role: str, spec: dict, via: str = "", channel: str = "", thread: str
             if done.get("kind") != "confirm" or done.get("id") != cid or done.get("user_id") not in allowed:
                 continue
             if done.get("answer") != "yes":
-                raise ConfirmError("❌ declined", 1)
+                raise ConfirmError("❌ declined", 1, {"id": cid, "answer": "no", "by": done.get("by"),
+                                                     "user_id": done.get("user_id")})
             if done.get("author") != edge or done.get("requester") != me \
                     or (done.get("hash"), done.get("block"), done.get("rule"), done.get("buttons")) != seen:
                 raise ConfirmError("the post was not what this confirmation sent when it was pressed — not counted", 2)
@@ -574,6 +577,9 @@ def request(role: str, spec: dict, via: str = "", channel: str = "", thread: str
                         "used": False, "mrs": spec.get("mrs") or [], "merges": spec.get("merges") or [],
                         "commands": spec.get("commands") or [], "record": done["record"], "post": pid, "card": pid,
                         "via": conn["NAME"]})
+            if pressed is not None:
+                pressed.update({"id": cid, "answer": "yes", "by": done.get("by"), "user_id": done.get("user_id"),
+                                "record": done["record"]})
             return cid
         time.sleep(every)
     try:
