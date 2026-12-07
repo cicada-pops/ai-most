@@ -42,6 +42,20 @@ def _active_changes():
             yield name, path
 
 
+DOCS_GROUP = re.compile(r"^## \d+\.[^\n]*\b(?:documents?|docs)\b", re.I | re.M)
+DOCS_FROM = "2026-12-08"   # archives closed from this day carry a finished Documents group; older ones are frozen as they are
+
+
+def documents_group(tasks: str) -> str:
+    """The text of the tasks group about the documents ("## N. Documents", "## N. The stand, docs and …"); "" — none."""
+    m = DOCS_GROUP.search(tasks)
+    if not m:
+        return ""
+    rest = tasks[m.start():]
+    nxt = re.search(r"^## ", rest[3:], re.M)
+    return rest[:nxt.start() + 3] if nxt else rest
+
+
 def _spec_files(path):
     for dirpath, _, filenames in os.walk(path):
         for fn in filenames:
@@ -77,6 +91,32 @@ class OpenspecShape(unittest.TestCase):
             for group in groups:
                 title = group.splitlines()[0]
                 self.assertIn("Verify:", group, f"{name}: group «{title}» names no Verify: command")
+
+    def test_a_change_names_its_documents(self):
+        """A design's lasting knowledge reaches docs/ only through a task: every active tasks.md has a Documents group
+        with at least one item — a document to update, or "none: <why>"."""
+        for name, path in _active_changes():
+            group = documents_group(_read(os.path.join(path, "tasks.md")))
+            self.assertTrue(group, f"{name}: tasks.md has no Documents group (## N. Documents) — name the docs/ files the "
+                                   "change updates, or one item \"none: <why>\"")
+            self.assertRegex(group, r"(?m)^- \[[ x]\] ", f"{name}: the Documents group lists no item")
+
+    def test_an_archived_change_finished_its_documents(self):
+        """An archive closed from DOCS_FROM on has every item of its Documents group ticked."""
+        base = os.path.join(CHANGES, "archive")
+        for name in sorted(os.listdir(base)) if os.path.isdir(base) else ():
+            if name[:10] < DOCS_FROM:
+                continue
+            tasks = os.path.join(base, name, "tasks.md")
+            group = documents_group(_read(tasks)) if os.path.isfile(tasks) else ""
+            self.assertTrue(group, f"archive {name}: no Documents group")
+            self.assertNotRegex(group, r"(?m)^- \[ \] ", f"archive {name}: a document task is left open")
+
+    def test_documents_group_is_found(self):
+        t = "# Tasks\n\n## 1. Code\n- [x] a\n\n## 2. Documents\n- [ ] docs/x.md\n\n## 3. Whole suite\n- Verify: y\n"
+        self.assertEqual(documents_group(t), "## 2. Documents\n- [ ] docs/x.md\n\n")
+        self.assertTrue(documents_group("## 5. The stand, docs and the spec gates\n- [x] a\n"))
+        self.assertEqual(documents_group("## 1. Code\n- [x] a\n"), "")
 
     def test_delta_requirements_are_kept(self):
         """Every ### Requirement in an active delta carries Test:/Oracle:."""

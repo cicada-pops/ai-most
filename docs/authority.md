@@ -74,6 +74,7 @@ The session asks with `aimost confirm --spec <action.json>`.
 The spec says what the action is, why and at whose request, the steps, what stays the same and how to undo it; a spec with a missing field is refused before anything is posted.
 The bot posts a short [card](glossary.md#card) request and calls the slash command `/agent card` with its own bot; the [edge](glossary.md#edge) reads the request from the chat server and publishes the card itself, with ✅ and ❌ that it wrote.
 The card is a post of the [edge account](glossary.md#edge-account), never of the bot, and its first line names the bot that asks; the bridge takes it as its own only when its author is the edge account, it answers this request and it names this bot, then deletes the request and waits.
+When the wait ends with a press, `aimost confirm --json` prints who pressed — the login and id from the edge account's record, never from the card — so a tool that runs a step of a particular person checks it was that person; `--to` only mentions.
 With the edge down, the confirmation is refused with exit code 3 before anything is shown to the owner.
 The edge records the press as a post of its own account in the card's thread, with the pressing user's id taken from the chat server's callback, and the bridge, which reads that record from the server, writes a mark with a fresh id that names the record.
 A property of the card, a typed "yes" and a reaction never confirm: only the edge's record of a button press does.

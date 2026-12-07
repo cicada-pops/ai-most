@@ -10,3 +10,7 @@
 - [ ] `questions.check`: the bare-label rule per item; the message with the `.json` shape; `_check_options` hint points to `context`.
 - [ ] The ask-guard hint in `hooks.py`, if it sends the list to a separate post.
 - Verify: `AIMOST_IT=0 python3 -m unittest discover -s tests -t tests` — green.
+
+## 3. Documents
+- [x] none: no document describes the shape of a question's options; the author meets the rule in the refusal's message and in `aimost post --help`.
+- Verify: `AIMOST_IT=0 python3 -m unittest tests.test_openspec_shape` — green.

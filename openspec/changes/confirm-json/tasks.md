@@ -7,3 +7,7 @@
 ## 2. The flag
 - [ ] `confirm.request` returns the presser of a "yes" and carries it in the `ConfirmError` of a "no"; `cli_confirm` prints the object under `--json`.
 - Verify: `AIMOST_IT=0 python3 -m unittest discover -s tests -t tests` — green.
+
+## 3. Documents
+- [x] `docs/authority.md`: the paragraph on how a session asks names `--json` and that who pressed comes from the record.
+- Verify: `AIMOST_IT=0 python3 -m unittest tests.test_glossary tests.test_prose_lines` — green.
