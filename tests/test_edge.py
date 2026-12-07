@@ -752,6 +752,89 @@ class EdgeCards(World):
     def test_no_dead_constant(self):
         self.assertFalse(hasattr(edgecards, "CARD_BUTTON_KINDS"))
 
+    # ── a sink's plugin writes a ``done`` mark into the card: an edit by another account, and a legitimate one
+    def two_part_card(self, e, rid="RQ"):
+        spec = json.loads(json.dumps(SPEC2))
+        spec["to"] = ["alice"]
+        return self.card(e, self.ask_payload(spec=spec, to=["alice"]), rid=rid)
+
+    def plugin_writes(self, card, marks, edit_at=555555):
+        post = self.mm.posts[card["id"]]
+        post["props"]["aimost_answers"] = marks
+        post["edit_at"] = edit_at
+
+    DONE = {"option": 1, "by": "alice", "user_id": "UA", "at": 1, "done": "tracker"}
+
+    def part_ctx(self, card, part, option=2):
+        return [a["integration"]["context"] for att in self.mm.posts[card["id"]]["props"]["attachments"]
+                for a in att.get("actions") or [] if a["integration"]["context"].get("part") == part
+                and a["integration"]["context"].get("option") == option][0]
+
+    def test_a_done_mark_of_a_plugin_does_not_stop_the_card(self):
+        e = self.edge()
+        card = self.two_part_card(e)
+        self.plugin_writes(card, {"1": dict(self.DONE)})
+        code, r = e.handle_action({"user_id": "UA", "post_id": card["id"], "trigger_id": "T", "context": self.part_ctx(card, 2)})
+        self.assertEqual(len(self.records()), 1, r)
+        self.assertEqual(self.mm.posts[card["id"]]["props"]["aimost_answers"]["1"]["done"], "tracker", "the mark stays")
+        self.request({"kind": "redraw", "card": card["id"]}, rid="R2")
+        self.assertEqual(self.serve(e, "R2"), "card " + card["id"])
+        card = self.two_part_card(e, rid="R3")
+        self.plugin_writes(card, {"1": dict(self.DONE)})
+        self.request({"kind": "close", "card": card["id"], "outcome": "cancelled", "why": "moot"}, rid="R4")
+        self.assertEqual(self.serve(e, "R4"), "card " + card["id"])
+        self.assertIn("⏹ Question cancelled", self.mm.posts[card["id"]]["message"])
+
+    def test_other_edits_of_a_card_stay_edits(self):
+        e = self.edge()
+        card = self.two_part_card(e)
+        cid = card["id"]
+        orig = json.loads(json.dumps(self.mm.posts[cid]))
+        edits = {
+            "message": lambda p: p.update(message=p["message"] + " (and more)"),
+            "attachments": lambda p: p["props"]["attachments"][0]["actions"][0].update(name="renamed"),
+            "spec": lambda p: p["props"]["aimost_ask"]["parts"][0].update(options=["go", "stop"]),
+            "a non-done answer": lambda p: p["props"].update(aimost_answers={"1": {"option": 1, "by": "alice"}}),
+            "a done mark removed with another added": lambda p: p["props"].update(aimost_answers={}),
+        }
+        for name, edit in edits.items():
+            with self.subTest(name):
+                self.mm.posts[cid] = json.loads(json.dumps(orig))
+                edit(self.mm.posts[cid])
+                self.mm.posts[cid]["edit_at"] = 777777
+                code, r = e.handle_action({"user_id": "UA", "post_id": cid, "trigger_id": "T",
+                                           "context": self.part_ctx(card, 2)})
+                self.assertIn("changed by someone other than the edge", r["ephemeral_text"])
+        self.assertEqual(self.records(), [])
+
+    def test_a_done_mark_may_not_rewrite_an_answer_the_edge_took(self):
+        e = self.edge()
+        card = self.two_part_card(e)
+        self.hit_part(e, card, 1, 2)                                    # the owner answered part 1 through the edge
+        self.assertEqual(len(self.records()), 1)
+        marks = json.loads(json.dumps(self.mm.posts[card["id"]]["props"]["aimost_answers"]))
+        marks["1"] = dict(self.DONE, option=1)                          # the plugin rewrites it to say something else
+        self.plugin_writes(card, marks)
+        code, r = e.handle_action({"user_id": "UA", "post_id": card["id"], "trigger_id": "T", "context": self.part_ctx(card, 2)})
+        self.assertIn("changed by someone other than the edge", r["ephemeral_text"])
+        self.assertEqual(len(self.records()), 1)
+
+    def hit_part(self, e, card, part, option):
+        return e.handle_action({"user_id": "UA", "post_id": card["id"], "trigger_id": "T",
+                                "context": self.part_ctx(card, part, option)})
+
+    def test_the_record_cap_names_the_card_it_forgets(self):
+        from aimost import edgecards
+        e = self.edge()
+        self.card(e, self.confirm_payload())
+        first = next(iter(edgecards._load(e)["edits"]))
+        old, edgecards.EDITS_KEEP = edgecards.EDITS_KEEP, 1
+        try:
+            self.card(e, self.confirm_payload(id="d2d2d2d2"), rid="R2")
+        finally:
+            edgecards.EDITS_KEEP = old
+        self.assertTrue(any(first in ln and "edit" in ln for ln in self.lines), self.lines)
+
     def test_a_question_card_has_decline_and_the_ask_button_follows_the_request(self):
         e = self.edge()
         card = self.card(e, self.ask_payload())
