@@ -288,8 +288,7 @@ def _confirm(edge: "Edge", req: dict, body: dict, bot: dict) -> str:
 def draw_question(edge: "Edge", q: str, spec: dict, answers: dict, agent: str, nonce: str, ask_button: bool,
                   bot_name: str) -> Tuple[str, list]:
     """The message and the sealed attachments of a question card, for the answers given so far."""
-    shown = {k: v for k, v in spec.items() if k != "mention"}
-    msg, atts = questions.render(q, shown, answers, agent, {}, edge.action_url)
+    msg, atts = questions.render(q, spec, answers, agent, {}, edge.action_url, tag=False)
     if len(answers) < len(spec["parts"]):
         atts += _extra_buttons(edge, {"q": q, "agent": agent, "to": spec.get("to")}, True, ask_button)
     return _head(spec.get("mention") or [], {"username": bot_name}) + "\n" + msg, seal(edge, atts, nonce)
