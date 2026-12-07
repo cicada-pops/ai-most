@@ -20,6 +20,10 @@ Defined in: [`openspec/specs/commands/spec.md`](../openspec/specs/commands/spec.
 The owner's own process on the owner's machine; it talks to the chat server over outbound connections only, and the owner's secrets live in its configuration, which the owner's own sessions can read.
 Defined in: [`openspec/specs/delivery/spec.md`](../openspec/specs/delivery/spec.md).
 
+### card
+A confirmation or a question with buttons, posted by the edge account at a role's bot's request and naming that bot as its requester; a press counts only on such a card, because no bot can draw or change its buttons; not the admin log's request card.
+Defined in: [`openspec/specs/edge/spec.md`](../openspec/specs/edge/spec.md).
+
 ### command kind
 Where a registered command is allowed to run: `edge` (at the edge, next to the server), `bridge` (answered by the owner's bridge over its connection) or `session` (answered by an agent session).
 Defined in: [`openspec/specs/commands/spec.md`](../openspec/specs/commands/spec.md).
