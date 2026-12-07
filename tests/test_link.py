@@ -16,6 +16,7 @@ from datetime import datetime
 from unittest import mock
 
 import fakechat
+from attested import EdgeHook
 from helpers import IsolatedTest
 from itenv import IT, requires_mattermost
 
@@ -752,7 +753,7 @@ def owner_api(method, path, body=None, token=None):
                   token=token or IT["AIMOST_IT_TOKEN_OWNER"])
 
 
-class PrefixWorld(IsolatedTest):
+class PrefixWorld(EdgeHook, IsolatedTest):
     """The world of the prefix-rename suggestion (status spec, "The bridge suggests the prefix rename after the owner's
     login changed"): a fake server where the owner's id answers a new login and a bot's token reads no bot record, like the
     real one (design Q13); the unit that runs the rename is a recorded seam — nothing real starts. ``ADMIN`` — this machine
@@ -770,6 +771,8 @@ class PrefixWorld(IsolatedTest):
         os.environ["AIMOST_NO_RESTART"] = "1"
         self.addCleanup(os.environ.pop, "AIMOST_NO_RESTART", None)
         self.chat = fakechat.Chat()
+        self.edge = self.chat.edge
+        self.start_edge()                                   # the cards are the edge's: the chat server calls it for /agent card
         self.team = self.chat.team("t")
         self.ann = self.chat.user("ann")
         self.cathy = self.chat.user("cathy")
@@ -824,7 +827,7 @@ class PrefixWorld(IsolatedTest):
 
     def local_tree(self):
         return {str(p.relative_to(self.tmp)): p.read_bytes() for p in sorted(self.tmp.rglob("*"))
-                if p.is_file() and "state/link" not in str(p) and "prefix-suggest" not in str(p)}
+                if p.is_file() and "state/link" not in str(p) and "prefix-suggest" not in str(p) and "edge-data" not in str(p)}
 
     def press(self, x, uid, option, card=None, record=True):
         card = card or self.cards()[-1]
@@ -848,15 +851,17 @@ class PrefixSuggest(PrefixWorld):
         (card,) = self.cards()
         self.assertEqual(self.chat.members[card["channel_id"]], {self.ann, self.bot["deploy"]},
                          "the direct messages of the owner and the service bot")
-        self.assertEqual(card["user_id"], self.bot["deploy"])
+        self.assertEqual((card["user_id"], card["props"]["aimost_card"]["requester"]), (self.edge, self.bot["deploy"]),
+                         "the card is the edge's, asked for by the service bot")
         m = card["message"]
         self.assertIn("Your login changed: `ann` → `anna`", m)
         self.assertIn("@ann-review → @anna-review", m)
         self.assertIn("disabled", next(l for l in m.splitlines() if "@ann-old → @anna-old" in l))
         names = [a["name"] for att in card["props"]["attachments"] for a in att.get("actions", [])]
         self.assertEqual(names[:2], ["✅ Rename", "❌ Not now"])
-        self.assertEqual([w for w in self.chat.writes if w[0] in ("PUT", "DELETE")], [], "no bot patched, no post edited")
-        self.assertEqual(len(self.posted()), 1, "no request posted either: one card and nothing else")
+        self.assertEqual([w for w in self.chat.writes if w[0] == "PUT"], [], "no bot patched, no post edited")
+        self.assertEqual(len(self.posted()), 2, "the card request and the card; the request is deleted again")
+        self.assertEqual([w[1].rsplit("/", 1)[0] for w in self.chat.writes if w[0] == "DELETE"], ["/posts"])
         self.assertEqual(self.local_tree(), before, "no local file moved")
         self.assertEqual(self.launched, [], "nothing runs before the press")
         mark = json.loads((self.tmp / "state" / "prefix-suggest" / "t.json").read_text())

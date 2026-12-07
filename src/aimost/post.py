@@ -28,7 +28,7 @@ import urllib.error
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
-from . import askstore, attest, connections, inbox, mattermost, paths, plugins, questions, textcheck
+from . import askstore, attest, cardreq, connections, inbox, mattermost, paths, plugins, questions, textcheck
 from .names import P
 
 
@@ -330,7 +330,8 @@ class Poster:
             invite: bool = False, ttl: Optional[float] = None, blocking: bool = False,
             sink: str = "", ref: str = "") -> List[str]:
         """A question with buttons; its answer comes as an ``answer`` event (or to the answer sink ``sink``, with ``ref`` —
-        the question's id on the sink's side)."""
+        the question's id on the sink's side). The card is the edge account's: the bot posts a card request and the edge
+        draws the buttons (``cardreq``); with the edge not answering nothing is posted (exit code 3)."""
         spec = questions.check(questions.norm_rec(spec))
         if ref and (not sink or len(ref) > 200 or any(c.isspace() for c in ref)):
             raise PostError(f"--ref {ref!r}: one word, with --sink")
@@ -364,29 +365,38 @@ class Poster:
         if self.sig:
             spec["context"] = self.sign(spec.get("context") or "")   # in the spec: the edge redraws the post from it
         qid = questions.new_id()
-        msg, atts = questions.render(qid, spec, {}, self.role, questions.client_auth(self.conn),
-                                     questions.action_url(self.conn))
-        post = {"channel_id": cid, "message": msg,
-                "props": {**self._props(), "attachments": atts, P("question"): qid, P("ask"): spec}}
-        if where["thread"]:
-            post["root_id"] = where["thread"]
-        p = self._as_member(lambda: self.channel_name(cid), lambda: self.api("POST", "/posts", post))
-        root = post.get("root_id") or p["id"]
+        edge = self.edge_id()
+        payload = {"kind": "ask", "q": qid, "spec": spec, "to": spec["to"], "mention": spec.get("mention") or [],
+                   "ask_button": cardreq.ask_button(self.conn)}
+        try:
+            p = self._as_member(lambda: self.channel_name(cid), lambda: cardreq.ask(
+                self.api, self.conn, edge, self.me["id"], cid, payload, where["thread"], props=self._props()))
+        except cardreq.EdgeDown as e:
+            raise PostError(str(e), 3)
+        root = p.get("root_id") or p["id"]
         askstore.ask_record(self.role, {"q": qid, "post": p["id"], "via": self.conn["NAME"], "thread": root,
                                         "at": int(time.time() * 1000), "title": questions.title(spec), "ttl": ttl,
                                         "to": spec["to"], "blocking": blocking, "state": "open",
                                         "hash": attest.text_hash(p.get("message") or ""),
                                         **({"sink": sink} if sink else {}),
                                         **({"ref": ref} if ref else {})})
-        if where["auto_thread"] and post.get("root_id"):
-            self.warn(f"into the turn's thread {post['root_id']} (a new post — --new-thread)")
+        if where["auto_thread"] and where["thread"]:
+            self.warn(f"into the turn's thread {where['thread']} (a new post — --new-thread)")
         return [f"posted ({self.conn['NAME']}, post {p['id']})",
                 f"question {qid} — the answer comes into the inbox as an answer event" +
                 (f"; deadline {ttl:g} h — unanswered by then, the bridge cancels it" if ttl else
                  f"; lost its point — `aimost post --cancel {qid} \"<why>\"`")]
 
+    def edge_id(self) -> str:
+        """The edge account's id as the server says it; a card is asked for only from that account."""
+        edge = attest.resolve_edge(self.conn, self.api)
+        if not edge:
+            raise PostError(f"connection {self.conn['NAME']} has no EDGE_ACCOUNT the server knows — a question is a card "
+                            "the edge draws; set EDGE_ACCOUNT=<login> and run `aimost setup`", 3)
+        return edge
+
     def cancel(self, target: str, why: str) -> List[str]:
-        """Cancel the role's own question in place, by ask id or post id."""
+        """Cancel the role's own question in place, by ask id or post id: the edge closes its card on the bot's request."""
         why = " ".join(why.split())
         if not why:
             raise PostError('--cancel <ask-id|post_id> "<why>" — the reason is required')
@@ -400,8 +410,10 @@ class Poster:
             if x.code not in (403, 404):
                 raise
             raise PostError(f"post {pid} not found or closed to bot {self.role}")
-        if not self._own(old):
-            raise PostError(f"post {pid} was not written by bot {self.role}" +
+        meta = attest.card_of(old, self.edge_id())
+        if not (meta and meta["requester"] == self.me["id"]
+                and (not self.relay or (old.get("props") or {}).get("agent") == self.role)):
+            raise PostError(f"post {pid} was not asked for by bot {self.role}" +
                             (f" (relay {self.relay} posts for many sessions — only this one's question)" if self.relay
                              else "") + " — only your own question can be cancelled", 3)
         q = (old.get("props") or {}).get(P("question")) or ""
@@ -415,10 +427,13 @@ class Poster:
             askstore.ask_record(self.role, {"q": q, "state": "answered"})
             raise PostError(f"question {q} is already fully answered — nothing to cancel")
         why = self.check(textcheck.Draft(why, plain=True)).message
-        patch = questions.cancelled_patch(old, why, by=self.role)
-        self.api("PUT", f"/posts/{pid}/patch", patch)
-        askstore.ask_record(self.role, {"q": q, "post": pid, "state": "cancelled",
-                                        "cancelled_at": patch["props"][P("cancelled")]["at"], "why": why})
+        try:
+            cardreq.change(self.api, self.conn, old, {"kind": "close", "outcome": "cancelled", "why": why},
+                           props=self._props())
+        except cardreq.EdgeDown as e:
+            raise PostError(str(e), 3)
+        at = ((self.api("GET", f"/posts/{pid}").get("props") or {}).get(P("cancelled")) or {}).get("at")
+        askstore.ask_record(self.role, {"q": q, "post": pid, "state": "cancelled", "cancelled_at": at, "why": why})
         return [f"question {q} cancelled ({self.conn['NAME']}, post {pid}): {why}"]
 
     def edit(self, post_id: str, text: str, plain: bool = False) -> List[str]:

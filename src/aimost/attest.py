@@ -171,6 +171,12 @@ def is_card(post: dict, edge: str, requester: str, kind: str = "") -> bool:
     return bool(card and requester and card["requester"] == requester and (not kind or card.get("kind") == kind))
 
 
+def is_edge_post(post: dict, edge: str) -> bool:
+    """A post the edge account wrote about a press or a card (a record, or a card): neither is a person taking part in a
+    thread, nor a bot's post."""
+    return is_press_post(post, edge) or card_of(post, edge) is not None
+
+
 def by_reader(conn: dict, token: str, timeout: float = TIMEOUT_S) -> Callable[..., object]:
     """An API caller with a bot's token and a short timeout, for a hook (it must not hang a command)."""
     def call(method: str, path: str, body: object = None) -> object:

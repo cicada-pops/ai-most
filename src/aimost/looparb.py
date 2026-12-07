@@ -185,7 +185,7 @@ class Arbiter:
     def chain(self, posts: List[dict], bots, chan_owner: Optional[str], after: int = 0) -> List[dict]:
         """The bot → bot chain at the end of a thread (posts by create_at, the root first) → the link posts."""
         pressed = self.pressed(posts, bots)
-        posts = [x for x in posts if not attest.is_press_post(x, self.edge.me())]
+        posts = [x for x in posts if not attest.is_edge_post(x, self.edge.me())]
         if len(posts) > self.tail + 1:
             posts = posts[:1] + posts[-self.tail:]
         by_name = {v["name"]: b for b, v in bots.items()}
@@ -246,7 +246,7 @@ class Arbiter:
                 self.edge.log(f"loop: thread {root_id} — a mark the edge did not set, removed")
                 return
             if any(not p.get("type") and p.get("user_id") not in bots and p.get("create_at", 0) > mark.get("at", 0)
-                   and not attest.is_press_post(p, self.edge.me()) for p in posts[1:]):
+                   and not attest.is_edge_post(p, self.edge.me()) for p in posts[1:]):
                 return self.clear_one(me, root_id, "a person's post")
             if now * 1000 - mark.get("renewed", 0) >= self.renew * 1000:
                 m = dict(mark, renewed=int(now * 1000))

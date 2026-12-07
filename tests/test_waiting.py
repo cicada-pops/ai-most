@@ -511,6 +511,7 @@ class Attested(ChatWorld, IsolatedTest):
     def setUp(self):
         super().setUp()
         self.chat_world("deployer")
+        self.start_edge()                      # a card is closed by the edge, on the bot's request
         saved = dict(plugins.ANSWER_SINKS)
         self.addCleanup(lambda: (plugins.ANSWER_SINKS.clear(), plugins.ANSWER_SINKS.update(saved)))
 
@@ -733,8 +734,13 @@ class EdgeCard(ChatWorld, IsolatedTest):
     def events(self):
         return [e for _, e in inbox.Inbox(self.role).unread(ack=True)]
 
-    def seen(self, pid):
+    def seen(self, pid, mark=None):
+        """The bridge sees a new version of the card: the edge's marks are in its props next to its records."""
+        if mark:
+            self.claim(pid, *mark)
         waiting.on_post(self.conn(), json.loads(json.dumps(self.chat.posts[pid])))
+
+    ANSWER = ("aimost_answers", {"1": {"option": 1, "by": "ann", "user_id": "x", "at": 1}})
 
     def test_a_bot_drawn_question_is_not_answered(self):
         pid = self.question()                                    # the role's bot drew it itself
@@ -745,7 +751,7 @@ class EdgeCard(ChatWorld, IsolatedTest):
     def test_an_edge_card_is_answered(self):
         pid = self.question(card=True)
         self.press_record(pid, "answer", part="1", option=1)
-        self.seen(pid)
+        self.seen(pid, self.ANSWER)
         (e,) = self.events()
         self.assertEqual((e["kind"], e["from"], e["text"]), ("answer", "ann", "answer to ask-1 item 1 «p1»: yes"))
 
@@ -760,7 +766,8 @@ class EdgeCard(ChatWorld, IsolatedTest):
         pid = self.question(parts=2, card=True)
         self.press_record(pid, "answer", part="1", option=1)
         self.press_record(pid, "answer", part="2", text="after 18:00")
-        self.seen(pid)
+        self.seen(pid, ("aimost_answers", {"1": {"option": 1, "by": "ann", "user_id": "x", "at": 1},
+                                           "2": {"text": "after 18:00", "by": "ann", "user_id": "x", "at": 2}}))
         first, second = self.events()
         self.assertEqual(first["text"], "answer to ask-1 item 1 «p1»: yes")
         self.assertEqual(second["text"], "answer to ask-1 item 2 «p2»: after 18:00" + waiting.READBACK,
@@ -771,7 +778,7 @@ class EdgeCard(ChatWorld, IsolatedTest):
         pid = self.question(parts=2, card=True)
         self.press_record(pid, "answer", part="1", option=1)
         self.press_record(pid, "answer", declined=True, created=int(time.time() * 1000) + 5)
-        self.seen(pid)
+        self.seen(pid, ("aimost_declined", {"by": "ann", "user_id": "x", "at": 1}))
         first, declined = self.events()
         self.assertEqual((first["kind"], declined["kind"], declined.get("declined")), ("answer", "answer", True))
         self.assertNotIn("option", declined)
@@ -779,7 +786,7 @@ class EdgeCard(ChatWorld, IsolatedTest):
         ctx = waiting.context(self.conn())
         self.assertEqual(waiting.waiting_rows(ctx), [], "out of the pin and of the reminders")
         self.press_record(pid, "answer", part="2", option=2, created=int(time.time() * 1000) + 50)
-        self.seen(pid)
+        self.seen(pid, ("aimost_answers", {"2": {"option": 2, "by": "ann", "user_id": "x", "at": 2}}))
         self.assertEqual(self.events(), [], "a later press does not reach the inbox")
 
     def test_a_non_addressee_decline_does_not_close(self):
@@ -865,24 +872,24 @@ class QuestionButton(ChatWorld, IsolatedTest):
     def test_a_question_is_not_an_answer(self):
         pid = self.question(parts=2, card=True)
         self.press_record(pid, "question", text="which hosts?")
-        waiting.on_post(self.conn(), json.loads(json.dumps(self.chat.posts[pid])))
+        waiting.on_post(self.conn(), json.loads(json.dumps(self.chat.posts[pid])), force=True)
         (e,) = self.events()
         self.assertEqual((e["kind"], e["from"], e["text"], e["role"], e["post"]), ("question", "ann", "which hosts?",
                                                                                      "owner", pid))
         self.assertEqual(askstore.asks(self.role)["ask-1"]["state"], "open", "the card stays open")
-        waiting.on_post(self.conn(), json.loads(json.dumps(self.chat.posts[pid])))
+        waiting.on_post(self.conn(), json.loads(json.dumps(self.chat.posts[pid])), force=True)
         self.assertEqual(self.events(), [], "once")
 
     def test_a_stranger_may_not_ask(self):
         pid = self.question(card=True)
         self.press_record(pid, "question", uid=self.eve, text="which hosts?")
-        waiting.on_post(self.conn(), json.loads(json.dumps(self.chat.posts[pid])))
+        waiting.on_post(self.conn(), json.loads(json.dumps(self.chat.posts[pid])), force=True)
         self.assertEqual(self.events(), [])
 
     def test_a_question_on_a_confirmation_card_reaches_the_session(self):
         c = self.confirmed("a1b2c3d4", commands=["x"], card=True, save=False)
         self.press_record(c["post"], "question", text="which hosts?")
-        waiting.on_post(self.conn(), json.loads(json.dumps(self.chat.posts[c["post"]])))
+        waiting.on_post(self.conn(), json.loads(json.dumps(self.chat.posts[c["post"]])), force=True)
         (e,) = self.events()
         self.assertEqual((e["kind"], e["text"]), ("question", "which hosts?"))
 

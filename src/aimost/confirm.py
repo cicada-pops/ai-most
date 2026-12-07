@@ -18,6 +18,10 @@ defaults — a user file adds patterns, it cannot drop a default:
     <config>/confirm-patterns   in a chat-started turn only with a fresh unused confirmation
     <config>/confirm-deny       in a chat-started turn never (only by the owner's word in the session itself)
 
+The card is the edge account's, not the bot's: ``request`` posts a card request as the role's bot and the edge draws the card
+(``cardreq``, spec: edge) — a bot that drew its own buttons could give "❌ Cancel" the context of "yes". A press counts only
+on a card of the edge account whose ``requester`` is this role's bot.
+
 Who may press: the owner, the role's co-owners and confirmers (``connections.confirmers``). Buttons are handled by the
 edge: a press posts a *press record* as the edge account in the post's thread (``attest``) and writes
 ``props.aimost_confirm`` = {id, answer yes|no, by, user_id, at} into the post for display; this module polls the thread
@@ -38,7 +42,7 @@ import time
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
-from . import attest, connections, inbox, mattermost, paths, questions
+from . import attest, cardreq, connections, inbox, mattermost, paths, questions
 from . import names
 from .names import P
 
@@ -234,8 +238,9 @@ def verify(role: str, mark: dict, cid: str, now: float, budget_s: float = attest
     """Check the mark's press record on the chat server. None — it stands; otherwise why not: ``not attested`` (no record,
     or one that does not check) or ``chat unreachable, retry later``. What is read: the thread of the pressed post, the
     record in it (authored by the edge account, naming that post), the pressing user, the confirmation id, the answer, the
-    record's age (the server's own time), the author of the pressed post (the role's bot), the text it had when pressed,
-    and the command block and merges line the owner saw against the mark's ``commands`` and ``merges``."""
+    record's age (the server's own time), the pressed post — a card of the edge account whose requester is the role's bot —
+    the text it had when pressed, and the command block and merges line the owner saw against the mark's ``commands`` and
+    ``merges``. A record on a card a bot drew does not count, whatever it says."""
     rid, pid, via = mark.get("record"), mark.get("post"), mark.get("via")
     if not (isinstance(rid, str) and isinstance(pid, str) and isinstance(via, str) and rid and pid):
         return "not attested"
@@ -267,7 +272,8 @@ def verify(role: str, mark: dict, cid: str, now: float, budget_s: float = attest
     post = next((x for x in posts if x.get("id") == pid), None)
     if not rec or not post or rec.get("kind") != "confirm" or rec.get("id") != cid or rec.get("answer") != "yes":
         return "not attested"
-    if rec.get("user_id") not in allowed or post.get("user_id") != me or rec.get("author") != me:
+    if rec.get("user_id") not in allowed or not attest.is_card(post, edge, me, "confirm") \
+            or rec.get("author") != edge or rec.get("requester") != me:
         return "not attested"
     if now * 1000 - float(rec.get("record_at") or 0) > TTL_S * 1000:
         return "used or older than 15 minutes"
@@ -532,25 +538,26 @@ def request(role: str, spec: dict, via: str = "", channel: str = "", thread: str
                            "through the edge's record of a press; set EDGE_ACCOUNT=<login> and run `aimost setup`", 3)
     cards = cards_for(spec, conn)
     cid = secrets.token_hex(4)
-    msg, atts = render_confirm_spec(cid, spec, cards, role, questions.action_url(conn), questions.client_auth(conn),
-                                    to=names)
     # Outside a DM the first line mentions who can press: the owner and the allowed people who wrote in the thread
     # (or --to instead) — otherwise nobody sees the confirmation and it expires.
+    tag: List[str] = []
     if (api("GET", f"/channels/{channel_id}") or {}).get("type") != "D":
         tag = [owner] + [x for x in to if x != owner]
         if not to and thread:
             wrote = {p.get("user_id") for p in (api("GET", f"/posts/{thread}/thread").get("posts") or {}).values()}
             tag += [n for n in names[1:] if ids[n] in wrote]
-        msg = " ".join("@" + n for n in tag) + "\n" + msg
-    post = {"channel_id": channel_id, "message": msg,
-            "props": {"agent": role, "attachments": atts, P("confirm_request"): cid}}
-    if thread:
-        post["root_id"] = thread
-    pid = api("POST", "/posts", post)["id"]
+    payload = {"kind": "confirm", "id": cid, "spec": spec, "cards": cards, "to": names, "mention": tag,
+               "ask_button": cardreq.ask_button(conn)}
+    try:
+        card = cardreq.ask(api, conn, edge, me, channel_id, payload, thread, props={"agent": role})
+    except cardreq.EdgeDown as e:
+        raise ConfirmError(str(e), 3)
+    pid, msg = card["id"], card.get("message") or ""
     log(f"waiting for ✅ (id {cid}, post {pid})")
     every = float(os.environ.get("AIMOST_CONFIRM_EVERY_S", "3"))
     deadline = time.time() + timeout
-    buttons = [[a["id"], a["name"]] for att in atts for a in att.get("actions", [])]
+    buttons = [[a["id"], a["name"]] for att in (card.get("props") or {}).get("attachments") or []
+               for a in att.get("actions") or [] if a.get("id") in ("yes", "no")]
     seen = (attest.text_hash(without_rule(msg)), listed_commands(spec.get("commands") or []),
             rule_line(spec.get("merges") or []), buttons)
     while time.time() < deadline:
@@ -560,14 +567,17 @@ def request(role: str, spec: dict, via: str = "", channel: str = "", thread: str
                 continue
             if done.get("answer") != "yes":
                 raise ConfirmError("❌ declined", 1)
-            if done.get("author") != me or (done.get("hash"), done.get("block"), done.get("rule"), done.get("buttons")) != seen:
+            if done.get("author") != edge or done.get("requester") != me \
+                    or (done.get("hash"), done.get("block"), done.get("rule"), done.get("buttons")) != seen:
                 raise ConfirmError("the post was not what this confirmation sent when it was pressed — not counted", 2)
             save(role, {"id": cid, "action": action, "details": details, "by": done.get("by"), "at": time.time(),
                         "used": False, "mrs": spec.get("mrs") or [], "merges": spec.get("merges") or [],
-                        "commands": spec.get("commands") or [], "record": done["record"], "post": pid,
+                        "commands": spec.get("commands") or [], "record": done["record"], "post": pid, "card": pid,
                         "via": conn["NAME"]})
             return cid
         time.sleep(every)
-    api("PUT", f"/posts/{pid}/patch", {"message": without_rule(msg) + "\n\n⌛ expired without an answer",
-                                       "props": {"agent": role, "attachments": [], P("confirm_request"): cid}})
+    try:
+        cardreq.change(api, conn, card, {"kind": "close", "outcome": "expired", "why": ""}, props={"agent": role})
+    except cardreq.EdgeDown:
+        log("the card was not closed: the edge did not answer — it stays, and a press on it counts no more")
     raise ConfirmError("⌛ expired", 2)

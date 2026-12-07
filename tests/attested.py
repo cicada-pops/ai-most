@@ -27,50 +27,10 @@ URL = "http://srv"
 CARD, CARD_REQUEST = P("card"), P("card_request")
 
 
-class ChatWorld:
-    """Mixin for an ``IsolatedTest``: ``self.chat_world(role)`` builds the world and patches ``mattermost.api``."""
+class EdgeHook:
+    """A real ``Edge`` standing behind the fake server's ``/commands/execute``, as the chat server calls the edge for
+    ``/agent card``. Needs ``self.chat`` (a ``fakechat.Chat``), ``self.edge`` (the edge account's id) and ``self.tmp``."""
 
-    def chat_world(self, role: str = "deployer", env: str = "EDGE_ACCOUNT=edge\n", remember_edge: bool = True) -> None:
-        self.role = role
-        self.chat = fakechat.Chat()
-        self.team = self.chat.team("t")
-        self.ann, self.cathy, self.eve = (self.chat.user(n) for n in ("ann", "cathy", "eve"))
-        self.bot = self.chat.user("ann-" + role, bot=True, owner=self.ann)
-        self.rogue = self.chat.user("ann-rogue", bot=True, owner=self.ann)
-        self.edge = self.chat.edge
-        self.dm = self.chat.channel(self.team, "ann__bot", "D", {self.ann, self.bot})
-        cfg = paths.config_dir()
-        (cfg / "connections").mkdir(parents=True)
-        (cfg / "bots" / "t").mkdir(parents=True)
-        (cfg / "connections" / "t.env").write_text(
-            f"URL={URL}\nTEAM=t\nOWNER=ann\nSESSIONS={role},rogue\nCONFIRMERS=*:cathy\n{env}")
-        (cfg / "bots" / "t" / role).write_text("tok-" + role)
-        (cfg / "bots" / "t" / "rogue").write_text("tok-rogue")
-        self.tok = {"tok-" + role: self.bot, "tok-rogue": self.rogue, "tok-edge": self.edge}
-        for p in (mock.patch.object(mm, "api", self._api),):
-            p.start()
-            self.addCleanup(p.stop)
-        linkctx._ctx.clear()
-        attest.forget()
-        self.addCleanup(linkctx._ctx.clear)
-        self.addCleanup(attest.forget)
-        self.addCleanup(waiting._ctx.clear)
-        if remember_edge:
-            attest.remember_edge(self.conn(), self.edge)
-
-    def _api(self, conn, method, path, body=None, token=None, timeout=None):
-        if token in self.tok:
-            self.chat.me = self.tok[token]
-        if self.api_hook:
-            self.api_hook(method, path)
-        return self.chat(method, path, body)
-
-    api_hook = None
-
-    def conn(self) -> dict:
-        return connections.connections()["t"]
-
-    # ── the edge, as the chat server calls it for ``/agent card`` ────────────────────────────────────────────────────────
     def start_edge(self, **env) -> edgemod.Edge:
         """A real ``Edge`` acting as the edge account; the fake server's ``/commands/execute`` calls its ``/agent card``."""
         base = {"EDGE_BOT_TOKEN": "t", "EDGE_MASTER": "m4ster", "EDGE_PUBLIC": "edge:1",
@@ -119,11 +79,57 @@ class ChatWorld:
                                          "context": self.buttons(self.chat.posts[post["id"]])[name]})
         return r
 
+
+
+class ChatWorld(EdgeHook):
+    """Mixin for an ``IsolatedTest``: ``self.chat_world(role)`` builds the world and patches ``mattermost.api``."""
+
+    def chat_world(self, role: str = "deployer", env: str = "EDGE_ACCOUNT=edge\n", remember_edge: bool = True) -> None:
+        self.role = role
+        self.chat = fakechat.Chat()
+        self.team = self.chat.team("t")
+        self.ann, self.cathy, self.eve = (self.chat.user(n) for n in ("ann", "cathy", "eve"))
+        self.bot = self.chat.user("ann-" + role, bot=True, owner=self.ann)
+        self.rogue = self.chat.user("ann-rogue", bot=True, owner=self.ann)
+        self.edge = self.chat.edge
+        self.dm = self.chat.channel(self.team, "ann__bot", "D", {self.ann, self.bot})
+        cfg = paths.config_dir()
+        (cfg / "connections").mkdir(parents=True)
+        (cfg / "bots" / "t").mkdir(parents=True)
+        (cfg / "connections" / "t.env").write_text(
+            f"URL={URL}\nTEAM=t\nOWNER=ann\nSESSIONS={role},rogue\nCONFIRMERS=*:cathy\n{env}")
+        (cfg / "bots" / "t" / role).write_text("tok-" + role)
+        (cfg / "bots" / "t" / "rogue").write_text("tok-rogue")
+        self.tok = {"tok-" + role: self.bot, "tok-rogue": self.rogue, "tok-edge": self.edge}
+        for p in (mock.patch.object(mm, "api", self._api),):
+            p.start()
+            self.addCleanup(p.stop)
+        linkctx._ctx.clear()
+        attest.forget()
+        self.addCleanup(linkctx._ctx.clear)
+        self.addCleanup(attest.forget)
+        self.addCleanup(waiting._ctx.clear)
+        if remember_edge:
+            attest.remember_edge(self.conn(), self.edge)
+
+    def _api(self, conn, method, path, body=None, token=None, timeout=None):
+        if token in self.tok:
+            self.chat.me = self.tok[token]
+        if self.api_hook:
+            self.api_hook(method, path)
+        return self.chat(method, path, body)
+
+    api_hook = None
+
+    def conn(self) -> dict:
+        return connections.connections()["t"]
+
     # ── what a bot can write ─────────────────────────────────────────────────────────────────────────────────────────
     def question(self, parts: int = 1, to: Sequence[str] = (), props: Optional[dict] = None, channel: str = "",
-                 registry: bool = True, q: str = "ask-1", card: bool = False, ref: str = "") -> str:
+                 registry: bool = True, q: str = "ask-1", card: bool = True, ref: str = "") -> str:
         """A question post of the role's bot and — what ``aimost post --ask`` writes next to it — the role's own record of
-        it (``registry=False``: a post nobody asked). ``card=True`` — drawn by the edge account at the bot's request."""
+        it (``registry=False``: a post nobody asked). Drawn by the edge account at the bot's request; ``card=False`` — drawn by the
+        role's bot itself, which counts for nothing."""
         spec = {"parts": [{"title": f"p{i}", "text": "", "options": ["yes", "no"]} for i in range(1, parts + 1)]}
         if to:
             spec["to"] = list(to)
@@ -165,9 +171,10 @@ class ChatWorld:
 
     def confirmed(self, cid: str, commands: Sequence[str] = (), merges: Sequence[str] = (), uid: Optional[str] = None,
                   author: Optional[str] = None, at: Optional[int] = None, answer: str = "yes", save: bool = True,
-                  mark: Optional[dict] = None, role: Optional[str] = None, card: bool = False,
+                  mark: Optional[dict] = None, role: Optional[str] = None, card: bool = True,
                   **override) -> dict:
-        """A confirmation post of the role's bot, the edge's record of a press on it, and the mark ``request`` saves. The
+        """A confirmation card of the edge account (``card=False``: a post the role's bot drew itself), the edge's record of a
+        press on it, and the mark ``request`` saves. The
         record carries what the edge reads from the server: the post's text without its rule line, the author, the block
         and the rule line. ``override`` changes record fields; ``mark`` changes the mark's."""
         spec = {"do": "deploy api", "why": "asked", "steps": ["one"], "keeps": "data", "rollback": "undo",

@@ -3,9 +3,13 @@
 Question registry — ``<state>/asks/<role>.jsonl``, append-only; records with the same ask id fold into one (last field
 wins). Needed because the server cannot find a post by ask id: ``--cancel ask-…``, ``--open-asks`` and ``--ttl`` work from
 here. Fields: ``q`` (ask id), ``post``, ``via``, ``thread``, ``at`` (ms), ``title``, ``ttl`` (hours), ``to`` (addressees),
-``blocking``, ``state`` (open | cancelled | answered | gone), ``cancelled_at``, ``why``, ``sink`` (answer-sink key).
+``blocking``, ``state`` (open | cancelled | answered | declined | gone), ``cancelled_at``, ``why``, ``sink`` (answer-sink key),
+``ref`` (the question's id on the sink's side), ``hash`` (the text of the edge's card as it was drawn).
 
-Post props of a question (written by ``aimost post``, read by the edge and the bridge):
+``post`` is the id of the question's card: a post of the edge account that names the asking bot as its ``requester``
+(``attest.card_of``) — the bot posts a card request, the edge draws the card.
+
+Post props of a question (written by the edge on its card, read by the edge and the bridge):
 ``aimost_question`` (ask id), ``aimost_ask`` (spec with ``parts``), ``aimost_answers`` ({part: answer}),
 ``aimost_cancelled`` ({why, at, by}), ``agent`` (asking role), ``relay`` (relay bot posted it).
 """
@@ -60,12 +64,14 @@ def ask_roles() -> List[str]:
 
 
 def ask_state(post: dict, answered: Optional[int] = None) -> str:
-    """State of a question post: cancelled | answered (every part) | open. ``answered`` — how many parts the edge's
+    """State of a question post: cancelled | declined | answered (every part) | open. ``answered`` — how many parts the edge's
     records attest (``attest``); without it the post's own claim in ``aimost_answers`` is counted, which a bot may have
     written — the bridge passes the attested count wherever the state decides something."""
     props = post.get("props") or {}
     if props.get(P("cancelled")):
         return "cancelled"
+    if props.get(P("declined")):
+        return "declined"
     parts = (props.get(P("ask")) or {}).get("parts")
     n = len(props.get(P("answers")) or {}) if answered is None else answered
     if parts and n >= len(parts):

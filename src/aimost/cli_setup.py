@@ -6,7 +6,8 @@
   aimost setup --check         per connection: URL and OWNER set, HOURS parses, at least one bot, every bot token
                               answers (/users/me), OWNER exists on the server, EDGE_ACCOUNT is set and exists (a
                               warning when the chat server is on this machine and this user can reach the container
-                              runtime: the edge's token is then within a session's reach); the services are active; and the
+                              runtime: the edge's token is then within a session's reach), no bot holds the right to edit
+                              or delete other people's posts (it could change a card of the edge); the services are active; and the
                               first-run chain: the plugin installed, enabled and at its newest cache version, the
                               services running that cache's code, every role admitted and woken, the session
                               settings accepting wakes (`crossSessionInbound`). Exit 0 — all fine, 1 — something to
@@ -132,6 +133,59 @@ def check_edge(name: str, c: dict, token: str, out=print) -> int:
     return 0
 
 
+CARD_PERMS = ("edit_others_posts", "delete_others_posts")
+
+
+def _roles_of(c: dict, tok: str):
+    """The roles a bot holds, by where they apply: [(scope, role name)] — its system roles, its roles in each team, and the
+    roles of its channel memberships (a channel administrator through a permission scheme counts under the scheme's role)."""
+    def call(method: str, path: str, body: object = None):
+        return mattermost.api(c, method, path, body, token=tok)
+    me = call("GET", "/users/me")
+    uid = me["id"]
+    rows = [("system", r) for r in (me.get("roles") or "").split()]
+    for tm in call("GET", f"/users/{uid}/teams/members") or []:
+        rows += [(f"team {tm.get('team_id')}", r) for r in (tm.get("roles") or "").split()]
+        for cm in call("GET", f"/users/{uid}/teams/{tm.get('team_id')}/channels/members") or []:
+            rows += [(f"channel {cm.get('channel_id')}", r) for r in (cm.get("roles") or "").split()]
+            if cm.get("scheme_admin"):
+                try:
+                    scheme = (call("GET", f"/channels/{cm.get('channel_id')}") or {}).get("scheme_id")
+                    admin = (call("GET", f"/schemes/{scheme}") or {}).get("default_channel_admin_role") if scheme else ""
+                except Exception:
+                    admin = ""
+                if admin:
+                    rows.append((f"channel {cm.get('channel_id')}", admin))
+    return me, rows, call
+
+
+def check_card_rights(name: str, c: dict, out=print) -> int:
+    """No role's bot may edit or delete another account's post — with that right it could change a card of the edge and give
+    a button another meaning (spec: edge, "No role's bot can change a card"). Read, not tried: each bot's system, team and
+    channel roles, resolved to permissions by the server."""
+    bad = 0
+    for role, tok in connections.bots(c).items():
+        try:
+            me, rows, call = _roles_of(c, tok)
+            names = sorted({r for _, r in rows})
+            perms = {r["name"]: set(r.get("permissions") or []) for r in (call("POST", "/roles/names", names) or [])} if names else {}
+        except Exception as e:
+            out(f"  ✗ {name}: the roles of {role} not read ({type(e).__name__}) — whether its bot may edit a card is not known")
+            bad = 1
+            continue
+        hit = [(scope, r) for scope, r in rows if any(p in perms.get(r, ()) for p in CARD_PERMS)]
+        if hit:
+            scope, r = hit[0]
+            held = " and ".join(p for p in CARD_PERMS if p in perms[r])
+            more = f" (and {len(hit) - 1} more role)" if len(hit) > 1 else ""
+            out(f"  ✗ {name}: @{me.get('username')} (role {role}) holds {held} through its {scope.split()[0]} role {r}{more} "
+                "— it could change a card of the edge; take the right away (the role, or the permission scheme)")
+            bad = 1
+    if not bad:
+        out(f"  ✓ {name}: no bot holds {' or '.join(CARD_PERMS)}")
+    return bad
+
+
 def check(out=print) -> int:
     bad = 0
     conns = connections.connections()
@@ -169,6 +223,7 @@ def check(out=print) -> int:
             out(f"  ✗ {name}: OWNER @{c['OWNER']} not found ({e})")
             bad = 1
         bad |= check_edge(name, c, good, out)
+        bad |= check_card_rights(name, c, out)
     return bad
 
 

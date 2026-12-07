@@ -452,7 +452,7 @@ class Link:
         if not m or p["create_at"] <= m.get("at", 0):
             return False
         edge = self.ctx.edge_id()
-        if any(not x.get("type") and not attest.is_press_post(x, edge) and not self.user(x["user_id"]).get("is_bot")
+        if any(not x.get("type") and not attest.is_edge_post(x, edge) and not self.user(x["user_id"]).get("is_bot")
                and m["at"] < x["create_at"] < p["create_at"] for x in self.thread(root, who)):
             return False
         log(f"[{self.name}] {who}: thread {root[:6]}: paused by the edge, post {p['id'][:6]} not delivered")
@@ -482,7 +482,7 @@ class Link:
         tail = 0
         thread = self.thread(root, who)
         for x in reversed([x for x in thread if x["create_at"] <= p["create_at"] and not x.get("type")
-                           and not attest.is_press_post(x, self.ctx.edge_id())]):
+                           and not attest.is_edge_post(x, self.ctx.edge_id())]):
             if self.role(x["user_id"]) == "peer" and not self.owner_touched(x, thread):
                 tail += 1
             else:
@@ -793,8 +793,34 @@ class Link:
 
     def on_post(self, p: dict, who: str, st: dict, ch: dict, base: int) -> None:
         props = p.get("props") or {}
-        if attest.is_press_post(p, self.ctx.edge_id()):
+        edge = self.ctx.edge_id()
+        if attest.is_press_post(p, edge):
+            rec = props[attest.PRESS]
+            if rec.get("kind") == "question" and rec.get("requester") == self.ids[who]:
+                # the "❓" button leaves a record and no change of the card: the card is read for it
+                try:
+                    waiting.on_post(self.c, self.api("GET", f"/posts/{rec.get('post')}", who=who), who, force=True)
+                except Exception as e:
+                    log(f"[{self.name}] {who}: a question about card {str(rec.get('post'))[:6]} not read: {e}")
             return                       # the edge's record of a press (read by the readers of presses), not a message
+        card = attest.card_of(p, edge)
+        if card:
+            # a card the edge drew: its requester's own question or confirmation, never a message to any role; one that
+            # names another bot is not ours
+            if card["requester"] == self.ids[who] and card.get("kind") in ("ask", "confirm"):
+                sink = (props.get(P("ask")) or {}).get("sink") if props.get(P("answers")) else None
+                if sink == COMMAND_SINK:
+                    self.on_command_answer(p, who)
+                elif sink == prefixsuggest.SINK:
+                    prefixsuggest.on_answer(self, p, who)
+                else:
+                    waiting.on_post(self.c, p, who)
+                for fn in list(POST_HOOKS):
+                    try:
+                        fn(self, p, who)
+                    except Exception as e:
+                        log(f"[{self.name}] post hook {getattr(fn, '__name__', fn)}: {e}")
+            return
         own_bot = p.get("user_id") in self.ids.values()
         if not own_bot:
             props = {k: v for k, v in props.items() if k not in MARK_PROPS}
