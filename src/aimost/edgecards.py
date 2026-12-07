@@ -28,7 +28,9 @@ import json
 import os
 import secrets
 import time
+import re
 import urllib.error
+import urllib.parse
 from pathlib import Path
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
@@ -49,7 +51,6 @@ NOT_A_CARD = "This card was not drawn by the edge — your press does not count.
 EDITED = "This card was changed by someone other than the edge — your press does not count."
 ANSWERED = "This confirmation has already been answered."
 DECLINED_TEXT = "🚫 The question was declined — the answer is not taken. If it still matters, write in the thread."
-CARD_BUTTON_KINDS = (None, "confirm", "discuss", "decline", "ask-about")   # a button of a card (no kind — a part's button)
 
 
 class Refused(Exception):
@@ -76,13 +77,25 @@ def sign(edge: "Edge", ctx: dict) -> str:
     return hmac.new(card_key(edge).encode(), _canon(ctx), hashlib.sha256).hexdigest()
 
 
+PLUGIN_ID = re.compile(r"p\d+s\d+")      # the id ``questions.sink_actions`` gives a sink's button; the edge draws no other
+
+
+def points_at_edge(edge: "Edge", url) -> bool:
+    """Whether a URL names the edge's own host and port, in any spelling (scheme, case, path, trailing slash)."""
+    u = str(url or "").strip()
+    host = urllib.parse.urlsplit(u if "://" in u else "//" + u)
+    mine = urllib.parse.urlsplit(edge.action_url)
+    return (host.hostname or "").lower() == (mine.hostname or "").lower() and \
+        (host.port or (443 if host.scheme == "https" else 80)) == (mine.port or (443 if mine.scheme == "https" else 80))
+
+
 def seal(edge: "Edge", atts: List[dict], nonce: str) -> List[dict]:
     """The attachments with each of the edge's own buttons carrying the card's nonce and a signature of its context. A
-    plugin's buttons (another URL) are left as the plugin gave them."""
+    plugin's buttons — the sink's, whatever URL they carry — are left as the plugin gave them: never signed."""
     for att in atts:
         for a in att.get("actions") or []:
             i = a.get("integration") or {}
-            if i.get("url") != edge.action_url:
+            if i.get("url") != edge.action_url or PLUGIN_ID.fullmatch(str(a.get("id") or "")):
                 continue
             ctx = dict(i.get("context") or {}, card=nonce)
             ctx["csig"] = sign(edge, ctx)
@@ -111,6 +124,7 @@ def _load(edge: "Edge") -> dict:
         d = {}
     d.setdefault("served", {})
     d.setdefault("edits", {})
+    d.setdefault("specs", {})
     return d
 
 
@@ -118,11 +132,23 @@ def _save(edge: "Edge", d: dict) -> None:
     now = int(time.time() * 1000)
     d["served"] = {k: v for k, v in d["served"].items() if now - v < SERVED_KEEP_MS}
     d["edits"] = dict(list(d["edits"].items())[-EDITS_KEEP:])
+    d["specs"] = dict(list(d["specs"].items())[-EDITS_KEEP:])
     f = _file(edge)
     f.parent.mkdir(parents=True, exist_ok=True)
     tmp = Path(f"{f}.{os.getpid()}.tmp")
     tmp.write_text(json.dumps(d), encoding="utf-8")
     os.replace(tmp, f)
+
+
+def _spec_hash(spec) -> str:
+    return hashlib.sha256(json.dumps(spec, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def remember_spec(edge: "Edge", post_id: str, spec: dict) -> None:
+    """What the edge published of a question: a redraw is drawn only from a spec that still hashes to this."""
+    d = _load(edge)
+    d["specs"][post_id] = _spec_hash(spec)
+    _save(edge, d)
 
 
 def remember_edit(edge: "Edge", post_id: str, edit_at: int) -> None:
@@ -303,6 +329,8 @@ def _ask(edge: "Edge", req: dict, body: dict, bot: dict) -> str:
         for n, part in enumerate(spec["parts"], 1):
             if part.get("actions"):
                 part["actions"] = questions.sink_actions(part["actions"], n)
+                if any(points_at_edge(edge, a["integration"]["url"]) for a in part["actions"]):
+                    raise Refused(f"item {n}: a plugin button may not point at the edge — the edge draws its own buttons")
     except (questions.AskError, TypeError, ValueError, AttributeError, KeyError) as e:
         raise Refused(f"the question does not pass: {e}"[:300])
     spec["to"] = _people(edge, spec.get("to"), "addressee", need=True)
@@ -315,7 +343,9 @@ def _ask(edge: "Edge", req: dict, body: dict, bot: dict) -> str:
     relay = (req.get("props") or {}).get("relay")
     if isinstance(relay, str) and relay:
         props["relay"] = relay[:64]
-    return _publish(edge, req, msg, props)
+    post_id = _publish(edge, req, msg, props)
+    remember_spec(edge, post_id, spec)
+    return post_id
 
 
 def _own_card(edge: "Edge", card_id, bot: dict) -> Tuple[dict, dict]:
@@ -332,6 +362,8 @@ def _own_card(edge: "Edge", card_id, bot: dict) -> Tuple[dict, dict]:
 def _change(edge: "Edge", body: dict, bot: dict) -> str:
     """``close`` (expired | cancelled) and ``redraw``: the edge writes its own card, nothing else is touched."""
     post, meta = _own_card(edge, body.get("card"), bot)
+    if not unedited(edge, post):
+        raise Refused("the card was edited after the edge's last write — nothing is changed")
     props = dict(post.get("props") or {})
     if body["kind"] == "close":
         why = " ".join(str(body.get("why") or "").split())[:300]
@@ -352,7 +384,11 @@ def _change(edge: "Edge", body: dict, bot: dict) -> str:
         return post["id"]
     if meta.get("kind") != "ask":
         raise Refused("redraw: a question card")
+    if props.get(P("cancelled")) or props.get(P("declined")):
+        raise Refused("the question is closed — no buttons are drawn again")
     spec = props.get(P("ask")) or {}
+    if _load(edge)["specs"].get(post["id"]) != _spec_hash(spec):
+        raise Refused("the spec on the card is not the one the edge published")
     marks = props.get(P("answers")) or {}
     answers = {k: {**({"option": m["option"]} if m.get("option") else {"text": m.get("text", "")}), "by": m["by"]}
                for k, m in marks.items() if isinstance(m, dict) and m.get("by")}

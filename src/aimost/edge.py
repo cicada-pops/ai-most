@@ -163,6 +163,9 @@ class Edge:
             return "no EDGE_BOT_TOKEN"
         if not self.secret and not self.master:
             return "neither EDGE_SECRET nor EDGE_MASTER"
+        if not edgecards.card_key(self):
+            return ("neither EDGE_MASTER nor EDGE_CARD_SECRET — the edge would refuse every confirmation and question card; "
+                    "set one of them (EDGE_CARD_SECRET: random 40+ chars, other than EDGE_SECRET)")
         if not self.slash_secret:
             return "without EDGE_SECRET, EDGE_SLASH_SECRET is needed"
         if self.owner_login:
@@ -312,9 +315,10 @@ class Edge:
 
     def state_sig(self, st: dict) -> str:
         """Signature of the dialog state: Mattermost gives the state to the presser's client and returns it on submit, so it
-        carries no key; the signature stops swapping the post, part or question."""
+        carries no key; the signature stops swapping the post, part or question. Signed with the card key: a session can read
+        ``EDGE_SECRET``."""
         body = json.dumps({k: v for k, v in st.items() if k != "sig"}, sort_keys=True, ensure_ascii=False)
-        key = hmac.new(self.master.encode(), b"dialog", hashlib.sha256).hexdigest() if self.master else self.secret
+        key = hmac.new(edgecards.card_key(self).encode(), b"dialog", hashlib.sha256).hexdigest()   # never EDGE_SECRET
         return hmac.new(key.encode(), ("dialog|" + body).encode(), hashlib.sha256).hexdigest()
 
     def username(self, uid: str) -> str:

@@ -856,7 +856,7 @@ class Reload(IsolatedTest):
             so.bind(("127.0.0.1", 0))
             port = so.getsockname()[1]
         log = open(self.tmp / "edge.log", "w")
-        env = dict(os.environ, PYTHONPATH=str(pkg), EDGE_BOT_TOKEN="t", EDGE_SECRET="s", EDGE_LISTEN=f"127.0.0.1:{port}",
+        env = dict(os.environ, PYTHONPATH=str(pkg), EDGE_BOT_TOKEN="t", EDGE_SECRET="s", EDGE_CARD_SECRET="c", EDGE_LISTEN=f"127.0.0.1:{port}",
                    EDGE_RELOAD_S="0.1", EDGE_UNFOLLOW_EVERY_S="0", PYTHONDONTWRITEBYTECODE="1")
         p = subprocess.Popen([sys.executable, "-m", "aimost", "edge", "serve"], env=env, stderr=log, cwd=str(self.tmp))
 
