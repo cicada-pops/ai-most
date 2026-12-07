@@ -28,6 +28,11 @@ The bridge labels each chat post by who wrote it, and the label travels with the
 
 A confirmer (`CONFIRMERS=<role>:<login>`) may press that role's ✅, and has no other weight.
 
+What counts as the owner's word is decided by what the chat server attests, never by what a bot can write.
+The owner is the account id the connection remembers, and the word arrives in one of three ways: a post of that account, a reaction by it, or the edge account's record of a button press by it.
+The properties of a bot's post (`aimost_answers`, `aimost_confirm` and the other marks), a signature made with a key the session can read, a file of the state directory and the session's own inbox are never proof.
+A command post is run only when the edge account wrote it; one written by any bot is marked done with a `not-routed` record `command-not-from-edge` and gets no reply.
+
 Two more things follow from the label.
 A peer's or colleague's post is not handed into a turn the owner started; the session gets one line saying that N posts wait, and the post is handled in a turn of its own.
 A post of another session on the same machine carries no chat connection, so it does not set the peer mark described below.
@@ -68,18 +73,24 @@ A turn that starts from the owner's chat message has the mark `<role>.chat`, and
 The session asks with `aimost confirm --spec <action.json>`.
 The spec says what the action is, why and at whose request, the steps, what stays the same and how to undo it; a spec with a missing field is refused before anything is posted.
 The bot posts a card with ✅ and ❌ and waits.
-The [edge](glossary.md#edge) records the press in the post, and the bridge writes a record with a fresh id.
-The session repeats the command with `AIMOST_CONFIRM=<id>` in front.
+The [edge](glossary.md#edge) records the press as a post of its own account in the card's thread, with the pressing user's id taken from the chat server's callback, and the bridge, which reads that record from the server, writes a mark with a fresh id that names the record.
+A property of the card, a typed "yes" and a reaction never confirm: only the edge's record of a button press does.
+The session repeats the command with `AIMOST_CONFIRM=<id>` in front, and before the command runs the hook reads the record from the server again.
 The card shows the `commands` of the spec in a code block, so the owner sees what will run.
 A dangerous command that is not a merge passes only when the text after the prefix is one of those commands as a whole, runs of spaces collapsed.
 A prefix or a chain does not match: `deploy.sh prod && rm -rf data` is not `deploy.sh prod`.
 A command that does not match is refused and the confirmation stays unspent, so the session can correct itself within the 15 minutes; a confirmation without `commands` covers no such command.
 Each listed command goes through once, in any order, and the confirmation is spent when the last one has run: an action of four steps is one "yes".
-A second run of a listed command, or any use after 15 minutes, is refused.
+A second run of a listed command, or any use after 15 minutes, is refused; what has run is kept per command in a ledger of the bridge's state, so setting the mark's file back to unused does not give a command a second run.
+The hook checks the mark against the server: the record's author is the edge account, the pressing user is allowed, the id matches, the record is at most 15 minutes old, the post it names was written by the role's bot and still has the text the edge read, and the commands and merges in the mark's file are exactly what the card showed.
+A mark written by hand has no such record and is refused; with the chat server unreachable the command is refused after about five seconds with "chat unreachable, retry later".
 
 A merge is stricter: `glab mr merge` and `gh pr merge` pass on `merges` only when the command is exactly one merge (optionally after `cd <dir> &&`) and the confirmation names that merge request in its `merges` field.
 A merge string inside a chain or a comment does not count, and a confirmation with no `merges` covers no merge; such a command is compared with `commands` like any other.
 A "yes" to closing a review whose card shows a merge request does not cover merging it.
+
+The card shows each command in a code block of its own, and the edge copies them as a list, so a command of two lines is not two commands; a "no" on a confirmation settles it for good, and the edge records no press on a card its bot edited.
+The edge account is the id the chat server says belongs to `EDGE_ACCOUNT`: the remembered id in the state directory is only a hint, because a session can write that file.
 
 Who may press: the owner, the role's co-owners and the confirmers of that role.
 A press by anyone else in the thread does not count, and a confirmer of another role does not count either.
@@ -123,13 +134,23 @@ The guards are hooks, not a sandbox; the threat model in short is in `SECURITY.m
   A name the owner adds to `peer-readonly` or `peer-tools` is trusted as it stands.
 - Scratch directories are writable, `/tmp` included, so a peer turn can leave files there.
 - A confirmation is bound to the role, the id and the time, to the named merge request for a merge, and to the listed `commands` for anything else.
-  It holds an honest session to the action the owner saw.
-  Until `owner-word-forgery` is released it does not stop a session that fakes the owner's press with its bot's token; after it, a fake press needs the edge's token (see the same-machine exception below).
+  It holds an honest session to the action the owner saw, and a session that fakes the owner's press with its own bot's token gets nothing: a fake press needs the edge account's token (see the same-machine exception below).
+- A role session is trusted but steerable.
+  The hooks, the confirmations and the sender weights guard against its mistakes and against injected text, such as a peer's post or a page it read; they do not guard against a session that sets out to defeat its own machine.
+  It runs as the bridge's operating-system user, so it can read the bridge's configuration, write the state directory (the ledger of what has run included), skip a hook by changing its own settings and write its own inbox.
+  What the rule closes is acting as the owner through the chat without the owner's account or the edge's token.
 - Files of the owner that the session can write are trusted as they stand: `peer-tools`, `peer-readonly`, `confirm-patterns`, `confirm-deny` and the marks `.chat` and `.peer`; a removed `.chat` switches the confirmation guard off.
   A command the guard's patterns do not recognise, such as a direct call of the code host's merge API with `curl`, is not stopped.
   Neither is protected while the session and the bridge share an operating-system user; the remedy is OS-level isolation.
 - Where the chat server or the edge runs on the same machine under reach of the session's user (for instance the user is in the `docker` group), a session can read the edge's token and forge a press; that is a consciously accepted risk, and the recommendation is to run agents in a sandbox or inside a container.
-  `aimost setup --check` is to warn about it (change `owner-word-forgery`).
+  `aimost setup --check` warns about it when the chat server is on the same machine and the user can reach the container runtime.
+- The contexts of a card's buttons are written by the bot and hidden from every reader, so a card made with a "Cancel" button that carries the answer "yes" cannot be told apart from an honest one, unless the bot edited it after posting (the edge then records nothing).
+  This is open until the next release: the remedy is the next change, in which the edge account publishes the cards (backlog).
+- For the same reason the number of an option in a question comes from the button's context, and a session can swap it on a card of its own; a dangerous action therefore waits only for a confirmation (the typed word never counts), never for an answer to a question.
+- The registry of questions (`askstore`) is a file of the session's own user: the asker, the addressees and the sink are read from it, so a session that edits its own state can rewrite them, which is the same-user limit above.
+  What the bridge adds is the text hash: a one-part question is counted only for a press on the text the role posted; a question of several parts is redrawn after each part, so no single text stands for it and none is checked.
+- The edge listens for the chat server, and it trusts a press by the button's key and the user id the callback names; a session that can reach the edge's port and read the key can post a press itself.
+  The edge must be reachable from the chat server only; `aimost setup --check` tries to connect to `EDGE_PUBLIC` from the machine and warns when it answers.
 - A message of another session on the same machine does not set the peer mark.
 - The guards fail open: with no marks directory, a missing mark or an unreadable one, the call passes.
 - The Codex gaps of section 6.

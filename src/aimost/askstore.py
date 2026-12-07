@@ -59,13 +59,16 @@ def ask_roles() -> List[str]:
     return sorted(p.name[:-6] for p in asks_dir().glob("*.jsonl"))
 
 
-def ask_state(post: dict) -> str:
-    """State of a question post: cancelled | answered (every part) | open."""
+def ask_state(post: dict, answered: Optional[int] = None) -> str:
+    """State of a question post: cancelled | answered (every part) | open. ``answered`` — how many parts the edge's
+    records attest (``attest``); without it the post's own claim in ``aimost_answers`` is counted, which a bot may have
+    written — the bridge passes the attested count wherever the state decides something."""
     props = post.get("props") or {}
     if props.get(P("cancelled")):
         return "cancelled"
     parts = (props.get(P("ask")) or {}).get("parts")
-    if parts and len(props.get(P("answers")) or {}) >= len(parts):
+    n = len(props.get(P("answers")) or {}) if answered is None else answered
+    if parts and n >= len(parts):
         return "answered"
     return "open"
 

@@ -16,6 +16,8 @@ A connection is ``<config>/connections/<name>.env`` (KEY=VALUE, mode 0600). Keys
     SOURCES_OWNER   plugins whose source events weigh as the owner's (default: peer)
     GITLAB_GROUP, MR_CREATE_PATTERNS   the built-in GitLab plugin (gitlab-mr spec)
     EDGE_PUBLIC     where Mattermost reaches the edge for button actions (``host:port`` or URL)
+    EDGE_ACCOUNT    login of the account the edge runs as (a bot or a person); ``aimost setup`` resolves it once to an id
+                    and the bridge accepts a button press or a command post only from that id (spec: authority)
     PRIVATE_GUARD   ``on`` — outgoing text is checked against ``<config>/private-patterns`` (text spec)
     BOT_OWNERS, BOT_SERVICE   agent directory: ``<prefix>:<login>`` owners, service bots listed apart
     PROGRESS, PROGRESS_STEPS, WAIT_NOTIFY_AS   activity (status spec)

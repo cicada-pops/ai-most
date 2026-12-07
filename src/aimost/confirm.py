@@ -19,14 +19,18 @@ defaults — a user file adds patterns, it cannot drop a default:
     <config>/confirm-deny       in a chat-started turn never (only by the owner's word in the session itself)
 
 Who may press: the owner, the role's co-owners and confirmers (``connections.confirmers``). Buttons are handled by the
-edge: a press writes ``props.aimost_confirm`` = {id, answer yes|no, by, user_id, at} into the post; this module polls the
-post (outbound connections only).
+edge: a press posts a *press record* as the edge account in the post's thread (``attest``) and writes
+``props.aimost_confirm`` = {id, answer yes|no, by, user_id, at} into the post for display; this module polls the thread
+for the record (outbound connections only) and never reads the properties as proof. The mark it saves carries the record's
+id; ``spend`` reads the record from the server again (author, pressing user, id, age, role, the commands the owner saw)
+and keeps a per-command ledger of what has run — a hand-written mark has no record and is refused.
 """
 
 from __future__ import annotations
 
 import fcntl
 import json
+import urllib.error
 import os
 import re
 import secrets
@@ -34,7 +38,7 @@ import time
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
-from . import connections, inbox, mattermost, paths, questions
+from . import attest, connections, inbox, mattermost, paths, questions
 from . import names
 from .names import P
 
@@ -69,6 +73,8 @@ MERGE_CMD = re.compile(r"\bglab\s+mr\s+merge\b|\bgh\s+pr\s+merge\b", re.I)
 
 # Other ways an action counts as confirmed (plugins: e.g. a "merge?" question answered by the owner). fn(role, command,
 # hook input) -> a reason string to let the command through, or None to abstain. Checked after deny, before the prefix.
+# A grant that reads a press must read the edge's records (``attest.presses``), never the properties of a post: a bot may
+# write those (spec: authority).
 GRANTS: List[Callable[[str, str, dict], Optional[str]]] = []
 
 
@@ -188,14 +194,108 @@ def normalize_command(text: str) -> str:
     return re.sub(r"[ \t]+", " ", text or "").strip()
 
 
+# ── the ledger of what has run ───────────────────────────────────────────────────────────────────────────────────────
+MERGE_KEY = "\0merge"
+UNREACHABLE = attest.UNREACHABLE
+
+
+def ledger_path(role: str) -> Path:
+    return paths.state_dir() / "confirm-ledger" / f"{inbox.valid_name(role)}.json"
+
+
+def ledger_read(role: str) -> Dict[str, List[str]]:
+    try:
+        d = json.loads(ledger_path(role).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def ledger_write(role: str, d: Dict[str, List[str]]) -> None:
+    p = ledger_path(role)
+    paths.private_dir(p.parent)
+    d = dict(list(d.items())[-500:])
+    tmp = p.with_name("." + p.name + ".tmp")
+    tmp.write_text(json.dumps(d, ensure_ascii=False))
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, p)
+
+
+# ── checking a mark against the chat server ──────────────────────────────────────────────────────────────────────────
+class Unreachable(Exception):
+    """The chat server did not answer in time (or at all): "I could not check" is a refusal."""
+
+
+def _allowed_ids(conn: dict, role: str, call) -> set:
+    return {call("GET", f"/users/username/{n}")["id"] for n in connections.confirmers(conn, role)}
+
+
+def verify(role: str, mark: dict, cid: str, now: float, budget_s: float = attest.TIMEOUT_S) -> Optional[str]:
+    """Check the mark's press record on the chat server. None — it stands; otherwise why not: ``not attested`` (no record,
+    or one that does not check) or ``chat unreachable, retry later``. What is read: the thread of the pressed post, the
+    record in it (authored by the edge account, naming that post), the pressing user, the confirmation id, the answer, the
+    record's age (the server's own time), the author of the pressed post (the role's bot), the text it had when pressed,
+    and the command block and merges line the owner saw against the mark's ``commands`` and ``merges``."""
+    rid, pid, via = mark.get("record"), mark.get("post"), mark.get("via")
+    if not (isinstance(rid, str) and isinstance(pid, str) and isinstance(via, str) and rid and pid):
+        return "not attested"
+    conn = connections.connections().get(via)
+    if not conn:
+        return "not attested"
+    token = connections.bot(conn, role)
+    if not token:
+        return "not attested"
+    deadline = time.time() + budget_s
+
+    def call(method: str, path: str, body: object = None):
+        left = deadline - time.time()
+        if left <= 0:
+            raise Unreachable()
+        return mattermost.api(conn, method, path, body, token=token, timeout=left)
+    try:
+        posts = attest.thread_of(call, pid)
+        me = call("GET", "/users/me")["id"]
+        allowed = _allowed_ids(conn, role, call)
+        edge = attest.resolve_edge(conn, call)
+    except urllib.error.HTTPError as e:
+        return UNREACHABLE if e.code >= 500 else "not attested"
+    except (Unreachable, OSError, ValueError, KeyError, TypeError):
+        return UNREACHABLE
+    if not edge:
+        return "not attested"
+    rec = next((r for r in attest.records(posts, edge, pid) if r["record"] == rid), None)
+    post = next((x for x in posts if x.get("id") == pid), None)
+    if not rec or not post or rec.get("kind") != "confirm" or rec.get("id") != cid or rec.get("answer") != "yes":
+        return "not attested"
+    if rec.get("user_id") not in allowed or post.get("user_id") != me or rec.get("author") != me:
+        return "not attested"
+    if now * 1000 - float(rec.get("record_at") or 0) > TTL_S * 1000:
+        return "used or older than 15 minutes"
+    if rec.get("hash") != attest.text_hash(strip_outcome(post.get("message") or "")):
+        return "not attested"
+    if rec.get("block") != listed_commands(mark.get("commands") or []) \
+            or rec.get("rule") != rule_line(mark.get("merges") or []):
+        return "not attested"
+    allrecs = attest.records(posts, edge, pid)
+    if any(r.get("kind") == "confirm" and r.get("id") == cid and r.get("answer") == "no" and r.get("user_id") in allowed
+           and r["record_at"] <= rec["record_at"]
+           for r in allrecs):
+        return "not attested"               # a "no" came first: this confirmation was declined, whatever pressed after
+    return None
+
+
 def spend(role: str, cid: str, now: Optional[float] = None, command: Optional[str] = None) -> Optional[str]:
     """Use confirmation ``cid`` of the role. None — spent now (the command may run); otherwise why not: ``missing``,
-    ``used or older than 15 minutes``, and with ``command`` also ``not covered`` (it is not one of the record's
-    ``commands`` — the record is left as it was) and ``already run`` (it ran under this confirmation).
+    ``used or older than 15 minutes``, ``not attested`` (the mark has no press record on the chat server that checks, or
+    the file's commands are not what the owner saw), ``chat unreachable, retry later``, and with ``command`` also
+    ``not covered`` (it is not one of the record's ``commands`` — the record is left as it was) and ``already run`` (it ran
+    under this confirmation).
 
     Without ``command`` (a merge, which ``merges`` covers) the first use spends the record. With ``command`` the
     record lets each of its ``commands`` through once and is used when every one has run; ``ran`` lists those that have
-    (a record written before it existed reads as none). The whole check and write is under one lock."""
+    (a record written before it existed reads as none). What has run is also kept in the ledger of the bridge's state,
+    keyed by the press record and the command and written here before the command runs, so a marks file set back to
+    ``used: false`` does not give the command a second run. The whole check and write is under one lock."""
     if not ID_RE.match(cid or ""):
         return "missing"
     p = record_path(role, cid)
@@ -210,18 +310,29 @@ def spend(role: str, cid: str, now: Optional[float] = None, command: Optional[st
             rec = json.loads(f.read() or "{}")
         except ValueError:
             return "missing"
+        if not isinstance(rec, dict):
+            return "missing"
         if rec.get("used") is not False or now - float(rec.get("at") or 0) > TTL_S:
             return "used or older than 15 minutes"
-        if command is None:
-            rec["used"], rec["used_at"] = True, now
-        else:
+        cmd = None if command is None else normalize_command(command)
+        if command is not None:
             listed = [normalize_command(c) for c in rec.get("commands") or [] if isinstance(c, str)]
-            ran = [normalize_command(c) for c in rec.get("ran") or []]
-            cmd = normalize_command(command)
             if not cmd or cmd not in listed:
                 return "not covered"
-            if cmd in ran:
-                return "already run"
+        key = MERGE_KEY if cmd is None else cmd
+        ledger = ledger_read(role)
+        done = [k for k in ledger.get(str(rec.get("record")), []) if isinstance(k, str)]
+        if key in done:
+            return "used or older than 15 minutes" if cmd is None else "already run"
+        why = verify(role, rec, cid, now)
+        if why:
+            return why
+        ledger[str(rec["record"])] = done + [key]
+        ledger_write(role, ledger)
+        if cmd is None:
+            rec["used"], rec["used_at"] = True, now
+        else:
+            ran = [normalize_command(c) for c in rec.get("ran") or []]
             rec["ran"] = ran + [cmd]
             if all(c in rec["ran"] for c in listed):
                 rec["used"], rec["used_at"] = True, now
@@ -265,14 +376,17 @@ def rule(merges: Sequence[str]) -> str:
 
 
 def commands_block(commands: Sequence[str]) -> str:
-    """The commands the confirmation covers, in a code block — what the owner presses on is what will run. The fence is
-    longer than any run of back-ticks inside, so a command cannot close the block early."""
+    """The commands the confirmation covers, each in a code block of its own — what the owner presses on is what will run,
+    and where one command ends and the next begins is plain (a command of two lines is one block, two commands are two).
+    A fence is longer than any run of back-ticks inside its command, so a command cannot close its block early."""
     cmds = [str(c) for c in commands if str(c).strip()]
     if not cmds:
         return ""
-    runs = [len(m) for c in cmds for m in re.findall(r"`+", c)]
-    fence = "`" * max(3, max(runs, default=0) + 1)
-    return "**Commands:**\n" + fence + "\n" + "\n".join(cmds) + "\n" + fence + "\n\n"
+    out = "**Commands:**\n"
+    for c in cmds:
+        fence = "`" * max(3, max((len(m) for m in re.findall(r"`+", c)), default=0) + 1)
+        out += fence + "\n" + c + "\n" + fence + "\n"
+    return out + "\n"
 
 
 def card_line(c: dict) -> str:
@@ -300,12 +414,52 @@ def render_confirm_spec(cid: str, spec: dict, cards: Sequence[dict], agent: Opti
          "integration": {"url": url, "context": dict(ctx, answer="no")}}]}]
 
 
-def without_rule(message: str) -> str:
-    """The post's text without its last line when that is the italic rule line."""
+def split_rule(message: str) -> Tuple[str, str]:
+    """(the post's text without its last line, that line verbatim) when the last line is the italic rule line; else
+    (the text, "")."""
     lines = (message or "").rstrip().split("\n")
     if len(lines) > 1 and lines[-1].startswith("_") and lines[-1].endswith("_"):
-        lines = lines[:-1]
-    return "\n".join(lines).rstrip()
+        return "\n".join(lines[:-1]).rstrip(), lines[-1]
+    return "\n".join(lines).rstrip(), ""
+
+
+def without_rule(message: str) -> str:
+    """The post's text without its last line when that is the italic rule line."""
+    return split_rule(message)[0]
+
+
+_OUTCOME_RE = re.compile(r"\n\n(?:" + "|".join(re.escape(v) for v in ("✅ confirmed", "❌ declined")) + r") — @\S+\Z")
+_FENCED_RE = re.compile(r"(`{3,})\n(.*?)\n\1\n", re.S)
+
+
+def commands_list(message: str) -> List[str]:
+    """The commands under **Commands:** exactly as the post shows them, one per code block ([] — the post lists none):
+    what the presser saw is copied, not parsed out of a joined text."""
+    i = (message or "").find("**Commands:**\n")
+    if i < 0:
+        return []
+    out, pos, text = [], i + len("**Commands:**\n"), message
+    while True:
+        m = _FENCED_RE.match(text, pos)
+        if not m:
+            return out
+        out.append(m.group(2))
+        pos = m.end()
+
+
+def listed_commands(commands: Sequence[str]) -> List[str]:
+    """What ``commands_block`` shows for these commands, as a list."""
+    return [str(c) for c in commands if str(c).strip()]
+
+
+def rule_line(merges: Sequence[str]) -> str:
+    """The last line of a confirmation post for these ``merges``, as the template draws it."""
+    return f"_{rule(merges)}_"
+
+
+def strip_outcome(message: str) -> str:
+    """A pressed confirmation post's text as it was before the outcome line was added."""
+    return _OUTCOME_RE.sub("", (message or "").rstrip())
 
 
 def confirm_done(message: str, done: dict) -> str:
@@ -372,6 +526,10 @@ def request(role: str, spec: dict, via: str = "", channel: str = "", thread: str
         channel_id = api("POST", "/channels/direct", [me, ids[owner]])["id"]
     else:
         channel_id = api("GET", f"/teams/name/{conn['TEAM']}/channels/name/{channel}")["id"]
+    edge = attest.resolve_edge(conn, api)
+    if not edge:
+        raise ConfirmError(f"connection {conn['NAME']} has no EDGE_ACCOUNT the server knows — a confirmation counts only "
+                           "through the edge's record of a press; set EDGE_ACCOUNT=<login> and run `aimost setup`", 3)
     cards = cards_for(spec, conn)
     cid = secrets.token_hex(4)
     msg, atts = render_confirm_spec(cid, spec, cards, role, questions.action_url(conn), questions.client_auth(conn),
@@ -392,14 +550,22 @@ def request(role: str, spec: dict, via: str = "", channel: str = "", thread: str
     log(f"waiting for ✅ (id {cid}, post {pid})")
     every = float(os.environ.get("AIMOST_CONFIRM_EVERY_S", "3"))
     deadline = time.time() + timeout
+    buttons = [[a["id"], a["name"]] for att in atts for a in att.get("actions", [])]
+    seen = (attest.text_hash(without_rule(msg)), listed_commands(spec.get("commands") or []),
+            rule_line(spec.get("merges") or []), buttons)
     while time.time() < deadline:
-        done = ((api("GET", f"/posts/{pid}") or {}).get("props") or {}).get(P("confirm"))
-        if isinstance(done, dict) and done.get("id") == cid and done.get("user_id") in allowed:
+        for done in attest.presses(api, edge, pid):
+            # only the edge's record counts — the post's own properties, a typed "yes" and a reaction never do
+            if done.get("kind") != "confirm" or done.get("id") != cid or done.get("user_id") not in allowed:
+                continue
             if done.get("answer") != "yes":
                 raise ConfirmError("❌ declined", 1)
+            if done.get("author") != me or (done.get("hash"), done.get("block"), done.get("rule"), done.get("buttons")) != seen:
+                raise ConfirmError("the post was not what this confirmation sent when it was pressed — not counted", 2)
             save(role, {"id": cid, "action": action, "details": details, "by": done.get("by"), "at": time.time(),
                         "used": False, "mrs": spec.get("mrs") or [], "merges": spec.get("merges") or [],
-                        "commands": spec.get("commands") or []})
+                        "commands": spec.get("commands") or [], "record": done["record"], "post": pid,
+                        "via": conn["NAME"]})
             return cid
         time.sleep(every)
     api("PUT", f"/posts/{pid}/patch", {"message": without_rule(msg) + "\n\n⌛ expired without an answer",

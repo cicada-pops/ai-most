@@ -24,7 +24,7 @@ title: How the parts of ai-most fit together
 flowchart LR
     subgraph server[next to Mattermost]
         MM[Mattermost] -- buttons, dialogs, slash commands --> EDGE[aimost edge]
-        EDGE -- marks answers in post props --> MM
+        EDGE -- records presses as its own posts --> MM
     end
     subgraph machine[each owner's machine]
         LINK[aimost link] -- events --> INBOX[(inboxes)]
@@ -36,7 +36,8 @@ flowchart LR
 ```
 
 - **edge** — a small HTTP server in the chat server's compose: the only thing Mattermost calls.
-  It records button presses and dialog answers in the post itself and answers slash commands; it holds no owner's secrets.
+  It records each button press and dialog answer as a post of its own account in the pressed post's thread (that record, not the post's properties, is what the bridge counts) and answers slash commands; it holds no owner's secrets.
+  Name its account in each connection with `EDGE_ACCOUNT=<login>` and run `aimost setup`: a press or a command post from any other account is not accepted.
 - **link** — the bridge on the owner's machine: one bot per role, routing (DMs, mentions, threads, channels a role owns), receipts 📬 👀 ⚠️, the loop guard, "Waiting for you".
 - **hooks** — deliver inbox events into a running session; guards stop a turn started by a peer from changing anything and ask for ✅ before dangerous commands.
 - **plugins** — GitLab merge requests (built-in), `/health` and Telegram reminders (optional), your own through entry points or `~/.config/aimost/plugins/`.

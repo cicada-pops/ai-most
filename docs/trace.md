@@ -53,7 +53,7 @@ For a role in mode `cli` the `not woken` sentence names the mode's source and th
 | Code | Written by | Meaning |
 | ---- | ---- | ---- |
 | `routed` | the bridge | The post reached a role's inbox; the rule that matched is `mention`, `dm`, `thread`, `channel`, `representative`, `thread (follow)`, `peer` or `relay`. |
-| `not-routed` | the bridge | The post named a reachable role, or stood where an agent was expected, and did not arrive; the rule is `no-rule`, `muted`, `edge-paused`, `loop-guard` or `unknown-addressee`. |
+| `not-routed` | the bridge | The post named a reachable role, or stood where an agent was expected, and did not arrive; the rule is `no-rule`, `muted`, `edge-paused`, `loop-guard`, `unknown-addressee`, `command-not-from-edge` (a command post not authored by the edge account) or `press-not-attested` (a post whose properties claim a button press that the edge has no record of). |
 | `excluded-role` | the bridge | Once per start: a role with a token is named in `EXCLUDE`, so its posts are never read. |
 | `held` | the bridge | The post came outside the role's `HOURS`; the record names the schedule. |
 | `event-written` | the inbox | The event is in the inbox at the recorded line number. |

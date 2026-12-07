@@ -44,7 +44,7 @@ Test: `test_commands.Unfollow`, `test_commands.BotToken`, `test_edge.Http.test_h
 
 ### Requirement: Bridge and session commands travel as command posts
 For `bridge` and `session` kinds the edge SHALL record the command as a post in the direct message between the caller and the target bot (props `aimost_command`: name, args, caller, signed with the bot owner's key) and answer ephemerally "sent to @<bot>".
-The post is written by the edge's bot and carries `caller`, the target `bot`, `team_id`, `channel_id` and `root_id` of the call, and `kid` when signed with a per-owner key; the sender role is not in it — the bridge resolves it.
+The post is written by the [edge account](../../../docs/glossary.md#edge-account) and carries `caller`, the target `bot`, `team_id`, `channel_id` and `root_id` of the call, and `kid` when signed with a per-owner key; the sender role is not in it — the bridge resolves it.
 A command that names no role (`/agent waiting`) goes to the caller's bot with the freshest heartbeat.
 The owner's bridge SHALL pick it up over its outbound connection, verify the key, check authority, and either run the `bridge` handler and reply in that DM thread, or put a `command` event into the role's inbox.
 A command post with a wrong key MUST be ignored and logged.
@@ -52,7 +52,7 @@ A command post with a wrong key MUST be ignored and logged.
 #### Scenario: mute a role in a thread
 - **WHEN** the owner calls `/agent mute deployer` in a thread
 - **THEN** a command post in the owner's DM with the bot; the bridge mutes the thread for that role and replies in the command post's thread
-Test (edge side): `test_commands.CommandPosts`, `test_edge_it.RealEdge.test_session_command_becomes_a_signed_post`; the bridge side — NEW
+Test (edge side): `test_commands.CommandPosts`, `test_edge_it.RealEdge.test_session_command_becomes_a_signed_post`; the bridge side: `tests/test_link.py` (Real.test_mute_command_in_a_thread)
 
 #### Scenario: the owner's machine is offline
 - **WHEN** the bridge's heartbeat is older than 3 minutes, and a `bridge` or `session` command is called
@@ -63,7 +63,7 @@ Test: `test_commands.CommandPosts.test_bridge_offline`
 - **WHEN** the bridge comes back and finds a command post older than `COMMAND_TTL` (10 min by default)
 - **THEN** it does not run it; it asks the caller in the post's thread with buttons "the command is <age> old — still needed?
   yes / no"; "yes" runs it as if new, "no" marks it dropped; a non-caller's press does not count
-NEW (bridge side)
+`tests/test_link.py` (test_stale_command_answer, Real.test_stale_command_asks_the_caller)
 
 ### Requirement: Status and who are answered by the edge itself
 `/agent status [role]` and `/agent who` SHALL be `edge` commands: the edge answers at once from the bots' status and the bridge heartbeat (status spec), without the owner's machine.
@@ -246,3 +246,17 @@ Test: `tests/test_commands.py` (UserInvite.test_a_bot_cannot_ask)
 - **WHEN** no bridge or session of any machine is running and a person walks `/user invite` from the call to the press and the claim
 - **THEN** every answer to the asker and the confirmer is posted by the edge's code
 Test: `tests/test_admin_it.py` (UserInvite.test_creation_on_a_real_server, with no bridge process)
+
+### Requirement: A command post is accepted only from the edge account
+The bridge SHALL run a command post only when its author is the edge account named in the connection; a command post authored by any bot or any other account MUST be refused even when its signature is valid and the addressee is right.
+A refused post SHALL be marked done and recorded in the [decision log](../../../docs/glossary.md#decision-log) with a reason, and no reply goes into its thread.
+
+#### Scenario: a session writes a command post as the owner
+- **WHEN** a session posts into a direct message with its own bot a command post whose `caller` is the owner, signed with the edge secret it read
+- **THEN** nothing runs, the post is marked done, and the decision log has a `not-routed` record `command-not-from-edge`
+Test: `tests/test_link.py` (Trace.test_a_command_post_by_a_bot_is_not_run), `tests/test_link.py` (Real.test_a_command_post_of_any_other_account_is_not_run)
+
+#### Scenario: the edge's own command post
+- **WHEN** the edge account writes a command post for a bot of the owner
+- **THEN** it is verified and run as before
+Test: `tests/test_link.py` (Trace.test_the_edges_own_command_post_runs, Trace.test_the_edges_bridge_command_runs_and_replies)

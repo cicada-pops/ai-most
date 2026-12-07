@@ -44,7 +44,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
-from . import __version__, commands, confirm, mattermost, questions
+from . import __version__, attest, commands, confirm, mattermost, questions
 from . import names
 from .names import P
 
@@ -57,6 +57,7 @@ POST_ROUTES: Dict[str, Callable[["Edge", dict], Reply]] = {}
 WORKERS: List[Callable[["Edge"], None]] = []
 
 RETRY = "Could not read the question from the chat server — press again in a few seconds."
+NOT_RECORDED = "Could not record the press on the chat server — press again in a few seconds."
 # Mobile Mattermost submits a dialog with the channel open in the app, not the post's channel: from a thread opened via a
 # notification the server refuses it and the app shows "submission failed". The edge cannot pick the channel for the
 # client — it suggests the way around: an answer in words in the question's thread reaches the session as the owner's.
@@ -366,11 +367,50 @@ class Edge:
         if not text:
             return 200, {"errors": {"answer": "empty answer"}}
         part = str(st["part"])
+        rec = self.record_press(st["post_id"], body["user_id"], user, "answer", part=part, text=text) \
+            if st.get("post_id") else None
+        if not rec:
+            return 200, {"errors": {"answer": NOT_RECORDED}}
         answers[part] = {"text": text, "by": user}
-        marks[part] = {"text": text, "by": user, "user_id": body["user_id"], "at": _now_ms()}
+        marks[part] = {"text": text, "by": user, "user_id": body["user_id"], "at": rec["at"]}
         m, props = self.props_for(st, spec, answers, marks, pprops, auth)
         self.api("PUT", f"/posts/{st['post_id']}/patch", {"message": m, "props": props})
         return 200, {}
+
+    def record_press(self, post_id: str, uid: str, user: str, kind: str, **fields) -> Optional[dict]:
+        """Post the record of a press as the edge account, in the thread of the pressed post (spec: edge, "The edge records
+        presses next to the server"; ``attest``): the post's id, the pressing user's id from the server's callback, the hash
+        of the post's text and the id of its author — all read from the server now, never from the button's context — and
+        for a confirmation the command block and the rule line the presser saw. The properties the press writes next are
+        display and a pointer. None — not recorded: the press is refused ("press again"), nothing else is written."""
+        try:
+            post = self.api("GET", f"/posts/{post_id}") or {}
+            if self.bot_owner(post.get("user_id") or "") is None:
+                self.log(f"press on {post_id}: its author is not a bot — not recorded")
+                return None              # a press counts only on a bot's post; which bot's is for the bridge to check
+            message = post.get("message") or ""
+            if kind == "confirm":
+                if post.get("edit_at"):
+                    # a card is never edited before its press — the bridge and the edge only edit it after; the buttons'
+                    # contexts are hidden from every reader, so an edit is the one sign that a bot changed them
+                    self.log(f"press on {post_id}: the card was edited before the press — not recorded")
+                    return None
+                body, rule = confirm.split_rule(message)
+                buttons = [[a.get("id"), a.get("name")] for att in (post.get("props") or {}).get("attachments") or []
+                           for a in att.get("actions") or []]
+                fields = dict(fields, block=confirm.commands_list(body), rule=rule, buttons=buttons)
+                digest = attest.text_hash(body)
+            else:
+                digest = attest.text_hash(message)
+            rec = dict({"post": post["id"], "kind": kind, "user_id": uid, "by": user, "at": _now_ms(), "hash": digest,
+                        "author": post.get("user_id") or ""}, **fields)
+            out = {"channel_id": post["channel_id"], "root_id": post.get("root_id") or post["id"],
+                   "message": f"🔒 press recorded: @{user} · {kind}", "props": {attest.PRESS: rec}}
+            self.api("POST", "/posts", out)
+            return rec
+        except Exception as x:
+            self.log(f"press on {post_id}: not recorded ({type(x).__name__})")
+            return None
 
     def _patch_marks(self, post_id: str, key: str, name: str, mark: dict) -> None:
         # fresh props from the server: the button context may be stale, and a patch replaces props whole
@@ -412,15 +452,22 @@ class Edge:
             return 200, {"ephemeral_text": "Going on: the pause is lifted, the next posts of the thread reach the roles."}
         if kind == "waiting-drop":
             # "no longer relevant" in the "Waiting for you" pin: a mark in the pin's props; the owner's bridge drops it
+            rec = self.record_press(post_id, uid, user, "waiting-drop", q=ctx["q"], asker=ctx.get("asker"))
+            if not rec:
+                return 200, {"ephemeral_text": NOT_RECORDED}
             self._patch_marks(post_id, P("waiting_drop"), ctx["q"],
-                              {"asker": ctx.get("asker"), "user_id": uid, "at": _now_ms()})
+                              {"asker": ctx.get("asker"), "user_id": uid, "at": rec["at"]})
             return 200, {"ephemeral_text": f"Dropping {ctx['q']} — the pin updates in a few seconds."}
         if kind == "waiting-snooze":
             v = str(ctx.get("selected_option") or "")
             if not v:
                 return 200, {"ephemeral_text": "No period chosen."}
-            self._patch_marks(post_id, P("waiting_snooze"), ctx.get("key") or v,
-                              {"value": v, "asker": ctx.get("asker"), "user_id": uid, "at": _now_ms()})
+            key = ctx.get("key") or v
+            rec = self.record_press(post_id, uid, user, "waiting-snooze", key=key, value=v, asker=ctx.get("asker"))
+            if not rec:
+                return 200, {"ephemeral_text": NOT_RECORDED}
+            self._patch_marks(post_id, P("waiting_snooze"), key,
+                              {"value": v, "asker": ctx.get("asker"), "user_id": uid, "at": rec["at"]})
             return 200, {"ephemeral_text": ("Bringing back" if v.startswith("back:") else "Snoozing")
                          + " — the pin updates in a few seconds."}
         if kind == "discuss":
@@ -433,12 +480,18 @@ class Edge:
             dm = dict(props.get(P("discuss")) or {})
             if uid in dm:
                 return 200, {"ephemeral_text": "The discussion is already open — in your DM with the session's bot."}
-            dm[uid] = {"at": _now_ms(), "by": user}
+            rec = self.record_press(post_id, uid, user, "discuss")
+            if not rec:
+                return 200, {"ephemeral_text": NOT_RECORDED}
+            dm[uid] = {"at": rec["at"], "by": user}
             props[P("discuss")] = dm
             self.api("PUT", f"/posts/{post['id']}/patch", {"props": props})
             return 200, {"ephemeral_text": "💬 The discussion opens in your DM with the session's bot in a few seconds."}
         if kind == "confirm":
-            done = {"answer": ctx["answer"], "by": user, "user_id": uid, "id": ctx["id"], "at": _now_ms()}
+            rec = self.record_press(post_id, uid, user, "confirm", id=ctx["id"], answer=ctx["answer"])
+            if not rec:
+                return 200, {"ephemeral_text": NOT_RECORDED}
+            done = {"answer": ctx["answer"], "by": user, "user_id": uid, "id": ctx["id"], "at": rec["at"]}
             if ctx.get("v") == 2:                # described by fields: the text stays what the presser saw
                 post = self.api("GET", f"/posts/{post_id}") or {}
                 msg, atts = confirm.confirm_done(post.get("message") or "", done), []
@@ -469,8 +522,11 @@ class Edge:
                                          "max_length": 2000}]}})
             return 200, {"ephemeral_text": MOBILE_HINT}
         m = int(ctx["option"])
+        rec = self.record_press(post_id, uid, user, "answer", part=str(n), option=m)
+        if not rec:
+            return 200, {"ephemeral_text": NOT_RECORDED}
         answers[str(n)] = {"option": m, "by": user}
-        marks[str(n)] = {"option": m, "by": user, "user_id": uid, "at": _now_ms()}
+        marks[str(n)] = {"option": m, "by": user, "user_id": uid, "at": rec["at"]}
         text, props = self.props_for(ctx, spec, answers, marks, pprops, auth)
         return 200, {"update": {"message": text, "props": props}}
 

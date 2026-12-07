@@ -7,10 +7,12 @@ import json
 import os
 import re
 import unittest
+from unittest import mock
 
+from attested import ChatWorld
 from helpers import IsolatedTest
 
-from aimost import firstrun, install, wake_registry
+from aimost import attest, cli_setup, firstrun, install, wake_registry
 
 PLUGIN = "ai-most@ai-most"
 STALE = "0.9.8"
@@ -284,6 +286,103 @@ class GuardCheck(IsolatedTest):
         (cfg / "api-plugins").write_text("ai-playbooks\n")
         bad, out = self.lines()
         self.assertEqual(bad, 0, out)
+
+
+class EdgeAccount(ChatWorld, IsolatedTest):
+    """(authority) the edge account is named by the connection, resolved to an id once and remembered; ``--check`` says
+    when it is missing or unknown, and warns when the edge's token is within a session's reach."""
+
+    def lines(self, **kw):
+        out = []
+        bad = cli_setup.check_edge("t", self.conn(), "tok-" + self.role, out.append)
+        return bad, out
+
+    def test_setup_resolves_and_remembers_the_id(self):
+        self.chat_world("deployer", remember_edge=False)
+        out = []
+        cli_setup.resolve_edges(out.append)
+        self.assertEqual(out, [f"+ t: EDGE_ACCOUNT @edge → {self.edge}"])
+        self.assertEqual(attest.remembered_edge(self.conn()), self.edge)
+        self.chat.users[self.edge]["username"] = "renamed"      # the id is what is kept, not the login
+        self.assertEqual(attest.remembered_edge(self.conn()), self.edge)
+
+    def test_a_changed_login_is_not_remembered_under_the_old_id(self):
+        self.chat_world("deployer")
+        env = self.tmp / "config" / "connections" / "t.env"
+        env.write_text(env.read_text().replace("EDGE_ACCOUNT=edge", "EDGE_ACCOUNT=other"))
+        self.assertEqual(attest.remembered_edge(self.conn()), "")
+
+    def test_check_passes_with_a_known_account(self):
+        self.chat_world("deployer", remember_edge=False)
+        with mock.patch.object(cli_setup, "container_access", lambda: ""):
+            bad, out = self.lines()
+        self.assertEqual((bad, out), (0, [f"  ✓ t: EDGE_ACCOUNT @edge → {self.edge}"]))
+
+    def test_check_names_a_missing_or_unknown_account(self):
+        self.chat_world("deployer", env="")
+        bad, out = self.lines()
+        self.assertEqual(bad, 1)
+        self.assertIn("EDGE_ACCOUNT is not set", out[0])
+
+    def test_check_names_an_account_the_server_does_not_know(self):
+        self.chat_world("deployer", env="EDGE_ACCOUNT=nobody\n", remember_edge=False)
+        bad, out = self.lines()
+        self.assertEqual(bad, 1)
+        self.assertIn("EDGE_ACCOUNT @nobody not found on the server", out[0])
+
+    def test_warns_when_the_server_is_here_and_the_user_can_run_containers(self):
+        self.chat_world("deployer")
+        c = dict(self.conn(), URL="http://127.0.0.1:8065")
+        with mock.patch.object(cli_setup, "container_access", lambda: "it is in the `docker` group"):
+            self.assertIn("docker", cli_setup.edge_reach(c))
+            self.assertEqual(cli_setup.edge_reach(dict(c, URL="https://chat.example.org")), "", "the server is elsewhere")
+        with mock.patch.object(cli_setup, "container_access", lambda: ""):
+            self.assertEqual(cli_setup.edge_reach(c), "", "no container runtime within reach")
+        out = []
+        with mock.patch.object(cli_setup, "container_access", lambda: "it is in the `docker` group"):
+            bad = cli_setup.check_edge("t", c, "tok-deployer", out.append)
+        self.assertEqual(bad, 0, "a warning, not a failure")
+        self.assertTrue(any(l.startswith("  ! t: the chat server is on this machine and it is in the `docker` group")
+                            for l in out), out)
+
+    def test_the_edge_account_is_not_a_bot_of_the_connection(self):
+        self.chat_world("deployer", env="EDGE_ACCOUNT=ann-deployer\n", remember_edge=False)
+        bad, out = self.lines()
+        self.assertEqual(bad, 1)
+        self.assertIn("is the bot of role deployer", out[-1])
+
+    def serve_edge(self):
+        import http.server
+        import threading
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"version": "x", "props_prefix": "aimost"}')
+
+            def log_message(self, *a):
+                pass
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return srv.server_address[1]
+
+    def test_warns_when_the_edge_answers_from_this_machine(self):
+        port = self.serve_edge()
+        self.chat_world("deployer", env=f"EDGE_ACCOUNT=edge\nEDGE_PUBLIC=127.0.0.1:{port}\n")
+        with mock.patch.object(cli_setup, "container_access", lambda: ""):
+            bad, out = self.lines()
+        self.assertEqual(bad, 0, "a warning, not a failure")
+        self.assertTrue(any(l.startswith("  ! t: the edge answers at 127.0.0.1:%d from this machine" % port) for l in out), out)
+
+    def test_no_warning_when_the_edge_does_not_answer_from_here(self):
+        port = self.serve_edge()
+        self.chat_world("deployer", env=f"EDGE_ACCOUNT=edge\nEDGE_PUBLIC=edge-host-that-does-not-exist.invalid:{port}\n")
+        with mock.patch.object(cli_setup, "container_access", lambda: ""):
+            bad, out = self.lines()
+        self.assertEqual(out, [f"  ✓ t: EDGE_ACCOUNT @edge → {self.edge}"])
 
 
 if __name__ == "__main__":

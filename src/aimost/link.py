@@ -53,7 +53,7 @@ import urllib.parse
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
-from . import (activity, askstore, commands, connections, heartbeat, hours, inbox, linkctx, mattermost, paths,
+from . import (activity, askstore, attest, commands, connections, heartbeat, hours, inbox, linkctx, mattermost, paths,
                prefixsuggest, trace, waiting, ws, looparb)
 from .names import P
 
@@ -221,6 +221,10 @@ class Link:
                              f"Fix OWNER in connections/{self.name}.env and restart the bridge")
         self.bots, self.ids, self.handle = self.ctx.bots, self.ctx.ids, self.ctx.handle
         self.owner, self.users = self.ctx.owner, self.ctx.users
+        if not self.ctx.edge_id():
+            log(f"[{self.name}] EDGE_ACCOUNT is {'not resolved' if c.get('EDGE_ACCOUNT') else 'not set'} — no button press "
+                f"and no command post is accepted: set EDGE_ACCOUNT=<login of the edge's account> in connections/"
+                f"{self.name}.env and run `aimost setup`")
         try:
             jsave(state_dir() / f"{self.name}.handles.json", self.handle)
         except OSError:
@@ -423,12 +427,11 @@ class Link:
         return "peer" if self.handle[who] in mentions(p) else None
 
     # ── loop guard ─────────────────────────────────────────────────────────────────────────────────────────────────
-    def owner_touched(self, x: dict) -> bool:
-        """A person took part without a post: the owner's button answer or confirmation, or reaction."""
-        pr = x.get("props") or {}
-        if any((a or {}).get("user_id") == self.owner for a in (pr.get(P("answers")) or {}).values()):
-            return True
-        if (pr.get(P("confirm")) or {}).get("user_id") == self.owner:
+    def owner_touched(self, x: dict, thread: Optional[List[dict]] = None) -> bool:
+        """A person took part without a post: the owner's button answer or confirmation (the edge's record of the press,
+        looked for among the posts of ``thread`` — a property a bot patched resets nothing), or the owner's reaction."""
+        if thread is not None and any(r.get("user_id") == self.owner and r.get("kind") in ("answer", "confirm")
+                                      for r in attest.records(thread, self.ctx.edge_id(), x["id"])):
             return True
         return any(r.get("user_id") == self.owner for r in (x.get("metadata") or {}).get("reactions") or [])
 
@@ -448,8 +451,9 @@ class Link:
         m = looparb.valid_mark(self.c, self.root_post(root, who))
         if not m or p["create_at"] <= m.get("at", 0):
             return False
-        if any(not x.get("type") and not self.user(x["user_id"]).get("is_bot") and m["at"] < x["create_at"] < p["create_at"]
-               for x in self.thread(root, who)):
+        edge = self.ctx.edge_id()
+        if any(not x.get("type") and not attest.is_press_post(x, edge) and not self.user(x["user_id"]).get("is_bot")
+               and m["at"] < x["create_at"] < p["create_at"] for x in self.thread(root, who)):
             return False
         log(f"[{self.name}] {who}: thread {root[:6]}: paused by the edge, post {p['id'][:6]} not delivered")
         return True
@@ -476,8 +480,10 @@ class Link:
         if not root or (ch or {}).get("name") in self.loop_free:
             return False
         tail = 0
-        for x in reversed([x for x in self.thread(root, who) if x["create_at"] <= p["create_at"] and not x.get("type")]):
-            if self.role(x["user_id"]) == "peer" and not self.owner_touched(x):
+        thread = self.thread(root, who)
+        for x in reversed([x for x in thread if x["create_at"] <= p["create_at"] and not x.get("type")
+                           and not attest.is_press_post(x, self.ctx.edge_id())]):
+            if self.role(x["user_id"]) == "peer" and not self.owner_touched(x, thread):
                 tail += 1
             else:
                 break
@@ -547,6 +553,16 @@ class Link:
             return
         if payload.get("bot") != self.ids.get(who):
             return                                       # meant for another bot (seen in a shared DM) — not ours
+        if not self.ctx.edge_id() or p.get("user_id") != self.ctx.edge:
+            # only the edge account writes command posts: a bot's own post with a signature it could read proves nothing;
+            # no reply goes into the thread — a steerable session gets no free probe
+            self.commands["done"].append(p["id"])
+            self._commands_save()
+            self.trace_post("not-routed", p, who, "command-not-from-edge", "", {"type": "D"},
+                            why="a command post not authored by the edge account (EDGE_ACCOUNT)"
+                                if self.ctx.edge else "no EDGE_ACCOUNT resolved for this connection")
+            log(f"[{self.name}] {who}: command post {p['id'][:6]} not from the edge account — ignored")
+            return
         key = self.command_key(payload)
         if not key or not commands.verify(payload, key):
             self.commands["done"].append(p["id"])
@@ -623,14 +639,16 @@ class Link:
         props = p.get("props") or {}
         q = props.get(P("question"))
         cmd_post = self.commands["asked"].get(q)
-        if not cmd_post:
-            return
+        if not cmd_post or (askstore.asks(who).get(q) or {}).get("post") != p["id"]:
+            return                  # not the post this question was asked in: a bot may put any id into its props
         cp = self.api("GET", f"/posts/{cmd_post}", who=who)
+        if not self.ctx.edge_id() or cp.get("user_id") != self.ctx.edge:
+            return
         payload = (cp.get("props") or {}).get(P("command")) or {}
         caller = (payload.get("caller") or {}).get("id")
-        for part, a in sorted((props.get(P("answers")) or {}).items()):
-            if not caller or a.get("user_id") != caller:
-                continue                                # only the caller's press counts
+        for a in self.ctx.presses(p["id"], who):
+            if a.get("kind") != "answer" or not caller or a.get("user_id") != caller:
+                continue                                # only the caller's press, through the edge's record, counts
             del self.commands["asked"][q]
             askstore.ask_record(who, {"q": q, "state": "answered"})
             if a.get("option") == 1:
@@ -775,6 +793,8 @@ class Link:
 
     def on_post(self, p: dict, who: str, st: dict, ch: dict, base: int) -> None:
         props = p.get("props") or {}
+        if attest.is_press_post(p, self.ctx.edge_id()):
+            return                       # the edge's record of a press (read by the readers of presses), not a message
         own_bot = p.get("user_id") in self.ids.values()
         if not own_bot:
             props = {k: v for k, v in props.items() if k not in MARK_PROPS}

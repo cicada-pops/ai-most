@@ -103,7 +103,13 @@ class Template(unittest.TestCase):
 
     def test_every_command_is_shown_and_a_fence_in_one_cannot_close_the_block(self):
         msg, _ = self.post(dict(GOOD, commands=["backup.sh", "echo ```x``` | tee f"]))
-        self.assertIn("**Commands:**\n````\nbackup.sh\necho ```x``` | tee f\n````\n", msg)
+        self.assertIn("**Commands:**\n```\nbackup.sh\n```\n````\necho ```x``` | tee f\n````\n", msg)
+        self.assertEqual(confirm.commands_list(msg), ["backup.sh", "echo ```x``` | tee f"], "one block, one command")
+
+    def test_a_command_of_two_lines_is_one_block_and_two_commands_are_two(self):
+        one, _ = self.post(dict(GOOD, commands=["a\nb"]))
+        two, _ = self.post(dict(GOOD, commands=["a", "b"]))
+        self.assertEqual((confirm.commands_list(one), confirm.commands_list(two)), (["a\nb"], ["a", "b"]))
 
     def test_the_press_keeps_the_commands(self):
         msg, _ = self.post()

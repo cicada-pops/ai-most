@@ -241,10 +241,10 @@ def on_answer(link, p: dict, who: str) -> None:
     """A press on the card: only the owner's id counts — not a co-owner's, not a confirmer's."""
     props = p.get("props") or {}
     m = _load(link.name)
-    if not m or not m.get("q") or props.get(P("question")) != m["q"] or m.get("answer"):
+    if not m or not m.get("q") or props.get(P("question")) != m["q"] or m.get("answer") or m.get("post") != p["id"]:
         return
-    for _part, a in sorted((props.get(P("answers")) or {}).items()):
-        if a.get("user_id") != link.owner:
+    for a in link.ctx.presses(p["id"], who):         # the edge's record of the press — the props are no proof
+        if a.get("kind") != "answer" or a.get("user_id") != link.owner:
             continue
         if a.get("option") == 2:
             m["answer"] = "not-now"

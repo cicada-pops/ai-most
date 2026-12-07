@@ -144,6 +144,8 @@ A bridge and an edge from different code lines speak different prop prefixes and
 ## Step 8 — the connection on your machine
 
 `~/.config/aimost/connections/<name>.env`: `OWNER`, `TEAM` as usual; `ADMIN_BOT` (default `admin` — the step-3 token file name) and `ADMIN_CHANNEL` (default `admin-log`) only if you chose other names.
+Also `EDGE_ACCOUNT=<login>` — the account of step 2 that the edge runs as; then `aimost setup` resolves it once to an id.
+The bridge accepts a button press and a command post only from that account, so without the line no confirmation, answer or command arrives.
 
 ## Step 9 — end-to-end check
 

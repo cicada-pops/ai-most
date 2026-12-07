@@ -57,7 +57,9 @@ def fake_link(c=None, threads=None, humans=None):
     x.threads = dict(threads or {})
     x.users = {"OWN": {"username": "own"}, "H1": {"username": "h1"}, "H2": {"username": "h2"}, "B9": {"is_bot": True}}
     x.is_human = dict(humans or {})
-    x.ctx = types.SimpleNamespace(owner_ids=lambda role: {"OWN"})
+    x.pressed = {}                    # post id → the edge's press records on it (what ``ctx.presses`` would read)
+    x.ctx = types.SimpleNamespace(owner_ids=lambda role: {"OWN"}, edge="EDGE", edge_id=lambda: "EDGE",
+                                  presses=lambda pid, who=None: x.pressed.get(pid, []))
     x.paused, x.loop_free = set(), set()
     x.refused, x.alerted_ts = {}, 0.0
     x.sent = []
@@ -143,7 +145,31 @@ class Rules(IsolatedTest):
         self.assertFalse(x.loop_guard(p, "deployer", {"name": "agents", "type": "O"}))
         posts[3]["props"] = {"aimost_answers": {"1": {"user_id": "OWN"}}}
         x = fake_link(threads={"R": posts})
-        self.assertFalse(x.loop_guard(p, "deployer", self.CH), "the owner's button press is a person taking part")
+        self.assertTrue(x.loop_guard(p, "deployer", self.CH), "a property a bot patched is no person taking part")
+
+    def test_a_forged_record_post_is_a_post_in_the_loop_guards_count(self):
+        base = [{"id": "R", "user_id": "H1", "create_at": 0}] + \
+               [{"id": f"p{i}", "user_id": "BOT", "create_at": i} for i in range(1, 7)]
+        forged = {"id": "f", "user_id": "BOT", "create_at": 7, "props": {"aimost_press": {"post": "p1", "kind": "answer",
+                                                                                           "user_id": "H1"}}}
+        x = fake_link(threads={"R": base + [forged]})
+        p = {"id": "f", "root_id": "R", "create_at": 7, "channel_id": "C"}
+        self.assertTrue(x.loop_guard(p, "deployer", self.CH), "seven posts of the bot, one of them dressed as a record")
+
+    def test_the_owners_press_resets_the_loop_guard_only_through_the_edges_record(self):
+        def press(author, uid="OWN", post="p3"):
+            return {"id": "rec", "user_id": author, "create_at": 3.5,
+                    "props": {"aimost_press": {"post": post, "kind": "answer", "user_id": uid}}}
+        base = [{"id": "R", "user_id": "H1", "create_at": 0}] + \
+               [{"id": f"p{i}", "user_id": "BOT", "create_at": i} for i in range(1, 8)]
+        p = {"id": "p7", "root_id": "R", "create_at": 7, "channel_id": "C"}
+        for author, uid, why in (("EDGE", "OWN", "the edge's record of the owner's press"),):
+            x = fake_link(threads={"R": base + [press(author, uid)]})
+            self.assertFalse(x.loop_guard(p, "deployer", self.CH), why)
+        for author, uid, why in (("BOT", "OWN", "a record a bot wrote"),
+                                 ("EDGE", "H2", "a press by someone who is not the owner")):
+            x = fake_link(threads={"R": base + [press(author, uid)]})
+            self.assertTrue(x.loop_guard(p, "deployer", self.CH), why)
 
     def test_unrouted_waits_for_a_full_pass(self):
         x = fake_link()
@@ -168,24 +194,39 @@ class Rules(IsolatedTest):
     def test_stale_command_answer(self):
         x = fake_link()
         x.commands_path = self.tmp / "c.json"
-        cp = {"id": "CP", "channel_id": "D", "props": {"aimost_command": {"caller": {"id": "H1"}}}}
+        cp = {"id": "CP", "channel_id": "D", "user_id": "EDGE", "props": {"aimost_command": {"caller": {"id": "H1"}}}}
         ran = []
         x.run_command = lambda p, who, payload: ran.append(p["id"])
         x.api = lambda method, path, body=None, who=None: x.sent.append((method, path, body)) or \
             (cp if path == "/posts/CP" else {})
 
-        def press(uid, option):
+        def press(uid, option, claim=True):
+            x.pressed["Q"] = [{"kind": "answer", "part": "1", "user_id": uid, "option": option}]
             x.on_command_answer({"id": "Q", "props": {"aimost_question": "ask-1", "aimost_answers": {
-                "1": {"user_id": uid, "option": option}}}}, "deployer")
+                "1": {"user_id": uid, "option": option}} if claim else {}}}, "deployer")
+        askstore.ask_record("deployer", {"q": "ask-1", "post": "Q", "via": "t", "state": "open"})
         x.commands = {"done": [], "asked": {"ask-1": "CP"}}
         press("OWN", 1)
         self.assertEqual((ran, x.commands["asked"]), ([], {"ask-1": "CP"}), "a non-caller's press does not count")
+        x.pressed.clear()
+        x.on_command_answer({"id": "Q", "props": {"aimost_question": "ask-1", "aimost_answers": {
+            "1": {"user_id": "H1", "option": 1}}}}, "deployer")
+        self.assertEqual((ran, x.commands["asked"]), ([], {"ask-1": "CP"}), "the caller's claim in the props, no record")
         press("H1", 1)
         self.assertEqual(ran, ["CP"])
         x.commands = {"done": [], "asked": {"ask-1": "CP"}}
         press("H1", 2)
         self.assertEqual((ran, x.commands["done"]), (["CP"], ["CP"]), "no — dropped, not run")
         self.assertIn("Dropped.", [(b or {}).get("message") for _, _, b in x.sent])
+        x.commands = {"done": [], "asked": {"ask-1": "CP"}}
+        askstore.ask_record("deployer", {"q": "ask-1", "post": "ELSEWHERE", "via": "t", "state": "open"})
+        press("H1", 1)                            # a post the bot made up with the asked id: it is not the question's post
+        self.assertEqual(ran, ["CP"])
+        askstore.ask_record("deployer", {"q": "ask-1", "post": "Q", "via": "t", "state": "open"})
+        x.commands = {"done": [], "asked": {"ask-1": "CP"}}
+        cp["user_id"] = "BOT"                     # the command post is not the edge's: not run, whoever pressed
+        press("H1", 1)
+        self.assertEqual(ran, ["CP"])
 
     def test_command_key(self):
         x = fake_link({"EDGE_SECRET": "s", "EDGE_KEY_ID": "k1"})
@@ -211,7 +252,8 @@ class Trace(IsolatedTest):
     def world(self, c=None, threads=None):
         x = fake_link(c, threads)
         x.delivered, x.unrouted, x.full_end = {}, {}, 0.0
-        x.ctx = types.SimpleNamespace(owner_ids=lambda role: {"OWN"}, state=lambda s: self.tmp / f"{s}.json")
+        x.ctx = types.SimpleNamespace(owner_ids=lambda role: {"OWN"}, state=lambda s: self.tmp / f"{s}.json",
+                                      edge="EDGE", edge_id=lambda: "EDGE", presses=lambda pid, who=None: [])
         x.unrouted_path, x.delivered_path = self.tmp / "u.json", self.tmp / "d.json"
         return x
 
@@ -317,6 +359,59 @@ class Trace(IsolatedTest):
         self.post(x2, "@me-deployer hi", ch=self.CH_RND, pid="q" * 26)
         self.assertEqual([r["data"]["rule"] for r in self.recs("not-routed")], ["loop-guard", "edge-paused"])
         self.assertEqual(self.recs("routed"), [])
+
+    def test_the_owners_typed_answer_and_reaction_count_as_the_owners_word(self):
+        x = self.world()
+        self.post(x, "yes, go ahead", user="OWN", ch=self.DM, pid="o" * 26)
+        (e,) = [e for _, e in inbox.Inbox("deployer").unread(ack=True)]
+        self.assertEqual((e["kind"], e["role"], e["text"]), ("message", "owner", "yes, go ahead"))
+        mine = {"id": "b" * 26, "user_id": "BOT", "message": "deploy?", "root_id": "", "channel_id": "C", "create_at": 1,
+                "update_at": 2, "metadata": {"reactions": [{"user_id": "OWN", "emoji_name": "white_check_mark"}]}}
+        x.on_reactions(mine, "deployer", {"rx": {}}, self.DM)
+        (e,) = [e for _, e in inbox.Inbox("deployer").unread(ack=True)]
+        self.assertEqual((e["kind"], e["role"]), ("reaction", "owner"))
+        other = dict(mine, id="c" * 26, metadata={"reactions": [{"user_id": "H1", "emoji_name": "white_check_mark"},
+                                                               {"user_id": "B9", "emoji_name": "+1"}]})
+        x.on_reactions(other, "deployer", {"rx": {}}, self.DM)
+        self.assertEqual(inbox.Inbox("deployer").unread(), [], "a person's or a bot's reaction is not the owner's")
+
+    # ── command posts: only the edge account writes them (commands spec)
+    def command_post(self, user, sub="ask", args=("deployer", "status?"), secret="s", root=""):
+        payload = {"name": "agent", "sub": sub, "args": list(args), "caller": {"id": "OWN", "username": "own"},
+                   "bot": "BOT", "at": int(time.time() * 1000), "root_id": root, "channel_id": "C", "team_id": "T"}
+        payload["sig"] = commands.sign(payload, secret)
+        return {"id": "CP", "user_id": user, "channel_id": "C", "message": "`/agent`", "create_at": 100, "update_at": 100,
+                "props": {"aimost_command": payload}}
+
+    def command_world(self):
+        x = self.world({"EDGE_SECRET": "s"})
+        x.commands_path = self.tmp / "c.json"
+        x.commands = {"done": [], "asked": {}}
+        return x
+
+    def test_a_command_post_by_a_bot_is_not_run(self):
+        for author in ("BOT", "B9", "OWN"):               # the role's own bot, another bot, even the owner's own account
+            with self.subTest(author=author):
+                x = self.command_world()
+                x.on_post(self.command_post(author), "deployer", {"since": 0, "seen": [], "got": []}, self.DM, 50)
+                self.assertEqual(inbox.Inbox("deployer").unread(), [], "a valid signature and the owner as caller change nothing")
+                self.assertEqual(x.commands["done"], ["CP"], "marked done")
+                self.assertEqual([m for m in x.sent if m[0] == "POST"], [], "no reply — no free probe for a session")
+                (r,) = [r for r in self.recs("not-routed") if r["post"] == "CP"][-1:]
+                self.assertEqual((r["data"]["rule"], r["role"], r["post"]), ("command-not-from-edge", "deployer", "CP"))
+
+    def test_the_edges_own_command_post_runs(self):
+        x = self.command_world()
+        x.on_post(self.command_post("EDGE"), "deployer", {"since": 0, "seen": [], "got": []}, self.DM, 50)
+        (e,) = [e for _, e in inbox.Inbox("deployer").unread()]
+        self.assertEqual((e["kind"], e["role"], e["text"]), ("command", "owner", "/agent ask status?"))
+        self.assertEqual([r for r in self.recs("not-routed")], [])
+
+    def test_the_edges_bridge_command_runs_and_replies(self):
+        x = self.command_world()
+        x.on_post(self.command_post("EDGE", sub="mute", args=("deployer",), root="t" * 26), "deployer",
+                  {"since": 0, "seen": [], "got": []}, self.DM, 50)
+        self.assertTrue(any("muted" in (b or {}).get("message", "") for m, _, b in x.sent if m == "POST"), x.sent)
 
     def test_two_roles_are_two_records(self):
         x = self.world()
@@ -625,7 +720,8 @@ class PrefixWorld(IsolatedTest):
 
     ADMIN = True
 
-    ENV = "URL=http://srv\nTEAM=t\nOWNER=ann\nSESSIONS=review,deploy,tool\nBOT_SERVICE=ann-deploy\nCO_OWNERS=*:cathy\n"
+    ENV = ("URL=http://srv\nTEAM=t\nOWNER=ann\nSESSIONS=review,deploy,tool\nBOT_SERVICE=ann-deploy\nCO_OWNERS=*:cathy\n"
+           "EDGE_ACCOUNT=edge\n")
 
     def setUp(self):
         super().setUp()
@@ -690,11 +786,16 @@ class PrefixWorld(IsolatedTest):
         return {str(p.relative_to(self.tmp)): p.read_bytes() for p in sorted(self.tmp.rglob("*"))
                 if p.is_file() and "state/link" not in str(p) and "prefix-suggest" not in str(p)}
 
-    def press(self, x, uid, option, card=None):
+    def press(self, x, uid, option, card=None, record=True):
         card = card or self.cards()[-1]
         by = self.chat.users[uid]["username"]
-        card["props"]["aimost_answers"] = {"1": {"option": option, "by": by, "user_id": uid, "at": int(time.time() * 1000)}}
+        at = int(time.time() * 1000)
+        card["props"]["aimost_answers"] = {"1": {"option": option, "by": by, "user_id": uid, "at": at}}
         card["update_at"] = card["create_at"] + 5
+        if record:             # what the edge writes next to the properties: a post of its own in the card's thread
+            self.chat.post(card["channel_id"], self.chat.edge, "🔒 press recorded", root=card["id"], props={
+                "aimost_press": {"post": card["id"], "kind": "answer", "part": "1", "option": option, "user_id": uid,
+                                 "by": by, "at": at, "hash": "", "author": card["user_id"]}})
         x.on_post(json.loads(json.dumps(card)), card["props"]["agent"], {"since": 0, "seen": [], "got": []},
                   {"type": "D"}, 0)
 
@@ -763,7 +864,8 @@ class PrefixSuggest(PrefixWorld):
         self.assertTrue(unit.startswith("aimost-prefix-rename"))
         self.assertEqual([w for w in self.chat.writes if w[0] == "PUT" and w[1].startswith("/bots/")], [],
                          "the bridge itself renames nothing: the unit does")
-        said = [p for p in self.chat.posts.values() if p["root_id"] == self.cards()[0]["id"]]
+        said = [p for p in self.chat.posts.values() if p["root_id"] == self.cards()[0]["id"]
+                and "aimost_press" not in p["props"]]
         self.assertEqual(len(said), 1, "the owner is told in the card's thread that it started")
         self.press(x, self.ann, 1)
         self.assertEqual(len(self.launched), 1, "a press is taken once")
@@ -774,6 +876,22 @@ class PrefixSuggest(PrefixWorld):
         self.press(x, self.bot["tool"], 1)                     # not even a person
         self.press(x, self.chat.user("mallory"), 1)
         self.assertEqual(self.launched, [])
+
+    def test_a_press_claimed_in_the_properties_without_the_edges_record(self):
+        x = self.link()
+        prefixsuggest.tick(x)
+        self.press(x, self.ann, 1, record=False)               # the card's bot patched its own props to name the owner
+        self.assertEqual(self.launched, [], "nothing runs on a claim")
+        self.press(x, self.ann, 1)
+        self.assertEqual(len(self.launched), 1)
+
+    def test_a_press_on_another_post_with_the_cards_question_id_is_not_the_cards(self):
+        x = self.link()
+        prefixsuggest.tick(x)
+        card = self.cards()[0]
+        other = self.chat.post(card["channel_id"], self.bot["deploy"], "look", props=dict(card["props"]))
+        self.press(x, self.ann, 1, card=self.chat.posts[other])
+        self.assertEqual(self.launched, [], "the owner pressed a post the bot made, not the card")
 
     def test_changed_before_press(self):
         x = self.link()
@@ -1129,7 +1247,8 @@ class Real(IsolatedTest):
     def write_env(self, extra=""):
         self.env.write_text(f"URL={IT['AIMOST_IT_URL']}\nTEAM={IT['AIMOST_IT_TEAM']}\nOWNER=owner\n"
                             f"SESSIONS=alpha,beta,probe\nRELAY=rly\nEDGE_PUBLIC={IT.get('AIMOST_IT_EDGE_PUBLIC', '')}\n"
-                            f"EDGE_SECRET={IT.get('AIMOST_IT_EDGE_SECRET', '')}\n" + extra)
+                            f"EDGE_SECRET={IT.get('AIMOST_IT_EDGE_SECRET', '')}\nEDGE_ACCOUNT={IT.get('AIMOST_IT_EDGE_LOGIN', 'edge')}\n"
+                            + extra)
 
     def start(self):
         """A Link with its first pass done: the boundary is now, later posts are new."""
@@ -1361,14 +1480,15 @@ class Real(IsolatedTest):
         self.assertIn(f"answer to {q['q']} item 1 «deploy now?»: yes", ev[0]["text"])
         self.assertEqual(askstore.asks("alpha")[q["q"]]["state"], "answered")
 
-    def command(self, role, sub, args, at=None, secret=None, root="", caller=None):
+    def command(self, role, sub, args, at=None, secret=None, root="", caller=None, token=None):
         payload = {"name": "agent", "sub": sub, "args": args,
                    "caller": caller or {"id": IT["AIMOST_IT_USER_ID_OWNER"], "username": "owner"}, "bot": self.uid[role],
                    "team_id": IT["AIMOST_IT_TEAM_ID"], "channel_id": self.ch, "root_id": root,
                    "at": int((at or time.time()) * 1000)}
         payload["sig"] = commands.sign(payload, secret or IT["AIMOST_IT_EDGE_SECRET"])
         return owner_api("POST", "/posts", {"channel_id": self.dm(role), "message": f"`/agent {sub}`",
-                                            "props": {"aimost_command": payload}})
+                                            "props": {"aimost_command": payload}},
+                         token=token or IT["AIMOST_IT_EDGE_TOKEN"])      # the edge account writes command posts
 
     def replies(self, pid):
         th = owner_api("GET", f"/posts/{pid}/thread")
@@ -1387,6 +1507,17 @@ class Real(IsolatedTest):
         self.assertEqual(self.reactions(bad["id"], "alpha"), [])
         x.once()
         self.assertEqual(len(self.events("alpha")), 1, "once")
+
+    def test_a_command_post_of_any_other_account_is_not_run(self):
+        self.need_edge()
+        x = self.start()
+        forged = self.command("alpha", "ask", ["alpha", "forged"], token=IT["AIMOST_IT_TOKEN_OWNER"])   # valid signature
+        x.once()
+        self.assertEqual(self.events("alpha"), [])
+        self.assertEqual(self.reactions(forged["id"], "alpha"), [])
+        self.assertEqual(self.replies(forged["id"]), [], "no reply into its thread")
+        self.assertIn("command-not-from-edge", [r["data"].get("rule") for r in trace.read_all()
+                                                if r["code"] == "not-routed" and r["post"] == forged["id"]])
 
     def test_command_closed_to_the_caller(self):
         self.need_edge()

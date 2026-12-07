@@ -77,11 +77,39 @@ class RealEdge(unittest.TestCase):
         a = got["props"]["aimost_answers"]["1"]
         self.assertEqual((a["option"], a["by"], a["user_id"]), (2, "owner", IT["AIMOST_IT_USER_ID_OWNER"]))
         self.assertEqual(got["props"]["aimost_ask"], spec, "the spec survives the redraw")
+        # the press is also a post of the edge account in the thread of a channel the edge is not a member of (Q3), with the
+        # user id of the server's callback
+        th = self.call("GET", f"/posts/{post['id']}/thread")
+        (rec,) = [x for x in th["posts"].values() if (x.get("props") or {}).get("aimost_press")]
+        self.assertEqual((rec["user_id"], rec["channel_id"], rec["root_id"]),
+                         (IT["AIMOST_IT_EDGE_BOT_ID"], self.channel, post["id"]))
+        self.assertEqual({k: rec["props"]["aimost_press"][k] for k in ("kind", "part", "option", "user_id", "author")},
+                         {"kind": "answer", "part": "1", "option": 2, "user_id": IT["AIMOST_IT_USER_ID_OWNER"],
+                          "author": self.bot_id})
+        members = [m["user_id"] for m in self.call("GET", f"/channels/{self.channel}/members", token=self.owner)]
+        self.assertNotIn(IT["AIMOST_IT_EDGE_BOT_ID"], members, "the edge is not a member of that channel")
         self.assertIn("Answered 1 of 2", got["message"])
         # not the addressee: the edge answers ephemerally, the post does not change
         self.press(got, 2, 1, self.colleague)
         again = self.call("GET", f"/posts/{post['id']}")
         self.assertNotIn("2", again["props"]["aimost_answers"])
+
+    def test_a_card_a_bot_edited_is_not_pressed_on(self):
+        from aimost import confirm
+        spec = {"do": "restart", "why": "w", "steps": ["s"], "keeps": "k", "rollback": "r", "commands": [], "merges": []}
+        cid = uuid.uuid4().hex[:8]
+        msg, atts = confirm.render_confirm_spec(cid, spec, [], "deployer", questions.action_url({"EDGE_PUBLIC": self.public}),
+                                                {"secret": self.secret})
+        props = {"attachments": atts, "agent": "deployer", "aimost_confirm_request": cid}
+        p = self.call("POST", "/posts", {"channel_id": self.channel, "message": msg, "props": props})
+        edited = json.loads(json.dumps(atts))
+        edited[0]["actions"][1]["name"] = "✅ Confirm"                              # "Cancel" now reads like "Confirm"
+        self.call("PUT", f"/posts/{p['id']}/patch", {"props": dict(props, attachments=edited)})   # edit_at is set
+        self.assertTrue(self.call("GET", f"/posts/{p['id']}")["edit_at"])
+        self.call("POST", f"/posts/{p['id']}/actions/yes", {}, token=self.owner)
+        th = self.call("GET", f"/posts/{p['id']}/thread")
+        self.assertEqual([x for x in th["posts"].values() if (x.get("props") or {}).get("aimost_press")], [], "no record")
+        self.assertNotIn("aimost_confirm", self.call("GET", f"/posts/{p['id']}")["props"])
 
     def test_owner_key_signs_buttons(self):
         out = self.edge_slash("bot-token", IT["AIMOST_IT_USER_ID_OWNER"], "key")
@@ -233,7 +261,8 @@ class ConfirmThroughEdge(helpers.IsolatedTest):
         (cfg / "bots" / "it").mkdir(parents=True)
         (cfg / "connections" / "it.env").write_text(
             f"URL={IT['AIMOST_IT_URL']}\nTEAM={IT['AIMOST_IT_TEAM']}\nOWNER=owner\nSESSIONS=deployer\n"
-            f"EDGE_PUBLIC={IT['AIMOST_IT_EDGE_PUBLIC']}\nEDGE_SECRET={IT['AIMOST_IT_EDGE_SECRET']}\n")
+            f"EDGE_PUBLIC={IT['AIMOST_IT_EDGE_PUBLIC']}\nEDGE_SECRET={IT['AIMOST_IT_EDGE_SECRET']}\n"
+            f"EDGE_ACCOUNT={IT['AIMOST_IT_EDGE_LOGIN']}\n")
         (cfg / "bots" / "it" / "deployer").write_text(IT["AIMOST_IT_BOT_DEPLOYER"])
         out = {}
 
@@ -265,3 +294,10 @@ class ConfirmThroughEdge(helpers.IsolatedTest):
         self.assertIn("✅ confirmed — @owner", done["message"])
         self.assertIn("**Stays the same:** the data", done["message"], "the edge kept the text the owner saw")
         self.assertNotIn("_One “yes”", done["message"])
+        # the press is a record of the edge account in the DM thread — a DM the edge is not a member of (Q3, a direct message)
+        mark = confirm.peek("deployer", out["id"])
+        rec = mm.api(conn, "GET", f"/posts/{mark['record']}", token=IT["AIMOST_IT_TOKEN_OWNER"])
+        self.assertEqual((rec["user_id"], rec["root_id"], rec["channel_id"]), (IT["AIMOST_IT_EDGE_BOT_ID"], post["id"], dm))
+        self.assertEqual((rec["props"]["aimost_press"]["user_id"], rec["props"]["aimost_press"]["kind"]),
+                         (IT["AIMOST_IT_USER_ID_OWNER"], "confirm"))
+        self.assertIsNone(confirm.spend("deployer", out["id"]), "and the mark checks against it on the real server")
