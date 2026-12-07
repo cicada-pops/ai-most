@@ -81,7 +81,9 @@ PLUGIN_ID = re.compile(r"p\d+s\d+")      # the id ``questions.sink_actions`` giv
 
 
 def points_at_edge(edge: "Edge", url) -> bool:
-    """Whether a URL names the edge's own host and port, in any spelling (scheme, case, path, trailing slash)."""
+    """An extra layer: a URL that names the edge's own host and port, in the spellings of scheme, case, path and trailing
+    slash — not an IP address of it, nor a host with a trailing dot. What protects is the id rule of ``seal``: a sink's
+    button is never signed, whatever it points at."""
     u = str(url or "").strip()
     host = urllib.parse.urlsplit(u if "://" in u else "//" + u)
     mine = urllib.parse.urlsplit(edge.action_url)
@@ -125,14 +127,20 @@ def _load(edge: "Edge") -> dict:
     d.setdefault("served", {})
     d.setdefault("edits", {})
     d.setdefault("specs", {})
+    d.setdefault("snaps", {})
     return d
 
 
 def _save(edge: "Edge", d: dict) -> None:
     now = int(time.time() * 1000)
     d["served"] = {k: v for k, v in d["served"].items() if now - v < SERVED_KEEP_MS}
-    d["edits"] = dict(list(d["edits"].items())[-EDITS_KEEP:])
-    d["specs"] = dict(list(d["specs"].items())[-EDITS_KEEP:])
+    for key in ("edits", "snaps", "specs"):
+        keep = dict(list(d[key].items())[-EDITS_KEEP:])
+        if key == "edits":
+            for gone in sorted(set(d[key]) - set(keep)):
+                edge.log(f"card {gone}: the record of the edge's last write is dropped (cap {EDITS_KEEP}) — a press on it "
+                         "is refused as edited")
+        d[key] = keep
     f = _file(edge)
     f.parent.mkdir(parents=True, exist_ok=True)
     tmp = Path(f"{f}.{os.getpid()}.tmp")
@@ -151,16 +159,56 @@ def remember_spec(edge: "Edge", post_id: str, spec: dict) -> None:
     _save(edge, d)
 
 
-def remember_edit(edge: "Edge", post_id: str, edit_at: int) -> None:
+def _content_hash(post: dict) -> str:
+    """The card's text and props without ``aimost_answers`` — what only the edge writes."""
+    props = {k: v for k, v in (post.get("props") or {}).items() if k != P("answers")}
+    return hashlib.sha256(json.dumps([post.get("message") or "", props], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def _answers(post: dict) -> dict:
+    a = (post.get("props") or {}).get(P("answers"))
+    return a if isinstance(a, dict) else {}
+
+
+def remember_edit(edge: "Edge", post_id: str, edit_at: int, post: Optional[dict] = None) -> None:
+    """The ``edit_at`` of the edge's own write, and — from the post as the server holds it — what the edge wrote: a hash of the
+    content and the answers (``unedited`` lets a plugin's ``done`` mark through, nothing else)."""
     d = _load(edge)
     d["edits"].pop(post_id, None)
     d["edits"][post_id] = int(edit_at or 0)
+    d["snaps"].pop(post_id, None)
+    if post is not None:
+        d["snaps"][post_id] = {"content": _content_hash(post), "answers": _answers(post)}
     _save(edge, d)
 
 
+def _only_done_marks_added(was: dict, now: dict) -> bool:
+    """``now`` differs from ``was`` only by entries a plugin marked ``done``: none removed, no answer the edge took altered."""
+    if any(k not in now for k in was):
+        return False
+    for k, v in now.items():
+        if k in was and was[k] == v:
+            continue
+        if not (isinstance(v, dict) and v.get("done")):
+            return False
+        if k in was and not (isinstance(was[k], dict) and was[k].get("done")):
+            return False                      # a done mark does not rewrite another part's answer
+    return True
+
+
 def unedited(edge: "Edge", post: dict) -> bool:
-    """The post's ``edit_at`` is the one the edge's own last write left (none written: the post was never edited)."""
-    return int(post.get("edit_at") or 0) == int(_load(edge)["edits"].get(post.get("id"), 0))
+    """The post is as the edge's own last write left it: its ``edit_at`` is that write's, or it is newer only because a sink's
+    plugin on the server added ``done`` marks to ``aimost_answers`` (spec: authority) — content, spec and every answer the
+    edge took are as written (none written: the post was never edited)."""
+    d = _load(edge)
+    pid = post.get("id")
+    at = int(post.get("edit_at") or 0)
+    if at == int(d["edits"].get(pid, 0)):
+        return True
+    snap = d["snaps"].get(pid)
+    now = _answers(post)
+    return bool(snap and snap.get("content") == _content_hash(post) and now != (snap.get("answers") or {})
+                and _only_done_marks_added(snap.get("answers") or {}, now))
 
 
 def write(edge: "Edge", post_id: str, message: Optional[str], props: dict) -> dict:
@@ -169,10 +217,9 @@ def write(edge: "Edge", post_id: str, message: Optional[str], props: dict) -> di
     if message is not None:
         body["message"] = message
     out = edge.api("PUT", f"/posts/{post_id}/patch", body) or {}
-    at = out.get("edit_at")
-    if not at:
-        at = (edge.api("GET", f"/posts/{post_id}") or {}).get("edit_at")
-    remember_edit(edge, post_id, at or 0)
+    if not out.get("edit_at") or "props" not in out:
+        out = edge.api("GET", f"/posts/{post_id}") or {}
+    remember_edit(edge, post_id, out.get("edit_at") or 0, out)
     return out
 
 
@@ -262,7 +309,7 @@ def _publish(edge: "Edge", req: dict, message: str, props: dict) -> str:
     if req.get("root_id"):
         post["root_id"] = req["root_id"]
     made = edge.api("POST", "/posts", post) or {}
-    remember_edit(edge, made["id"], made.get("edit_at") or 0)
+    remember_edit(edge, made["id"], made.get("edit_at") or 0, made)
     return made["id"]
 
 
