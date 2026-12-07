@@ -42,6 +42,9 @@ def main(argv: List[str]) -> int:
     p.add_argument("--thread", default="", help="thread root post id")
     p.add_argument("--to", default="", help="logins to mention, comma-separated (only allowed confirmers)")
     p.add_argument("--timeout", type=float, default=confirm.TTL_S, help="seconds to wait (default 900)")
+    p.add_argument("--json", action="store_true",
+                   help='print the press as JSON: {"id","answer","by","user_id","record"} on a yes, '
+                        '{"id","answer","by","user_id"} on a no (exit 1); who pressed comes from the edge\'s record')
     a = p.parse_args(argv)
 
     def fail(msg: str, code: int) -> int:
@@ -63,13 +66,16 @@ def main(argv: List[str]) -> int:
     role = inbox.session_name()
     if not role:
         return fail("no session name (set AIMOST_ROLE or /rename the session)", 2)
+    pressed: dict = {}
     try:
         cid = confirm.request(role, spec, via=a.via, channel=a.channel, thread=a.thread,
                               to=a.to.split(",") if a.to else (), timeout=a.timeout,
-                              log=lambda m: print(f"aimost confirm: {m}", file=sys.stderr))
+                              log=lambda m: print(f"aimost confirm: {m}", file=sys.stderr), pressed=pressed)
     except confirm.ConfirmError as e:
+        if a.json and e.code == 1 and e.press:
+            print(json.dumps(e.press, ensure_ascii=False))
         return fail(str(e), e.code)
     except (mattermost.HTTPError, OSError) as e:
         return fail(f"chat server error: {e}", 4)
-    print(cid)
+    print(json.dumps(pressed, ensure_ascii=False) if a.json else cid)
     return 0
