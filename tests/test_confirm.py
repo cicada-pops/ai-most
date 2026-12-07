@@ -498,10 +498,18 @@ class Json(ChatWorld, IsolatedTest):
         os.environ["AIMOST_ROLE"] = "deployer"
         self.addCleanup(os.environ.pop, "AIMOST_ROLE", None)
         out = {}
+        self.read = threading.Event()     # pressed only after the bridge has read its card
+        read = self.read
+
+        class Err(io.StringIO):
+            def write(self, s):
+                if "waiting for" in s:
+                    read.set()
+                return super().write(s)
 
         def go():
             buf = io.StringIO()
-            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(Err()):
                 out["code"] = cli_confirm.main(["--via", "t", "--timeout", "20", "--spec", str(spec), *args])
             out["stdout"] = buf.getvalue()
         t = threading.Thread(target=go)
