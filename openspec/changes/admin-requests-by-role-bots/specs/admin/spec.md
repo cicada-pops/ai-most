@@ -65,8 +65,8 @@ Test: `tests/test_admin.py` (Flow.test_bot_create_and_enable, Requester.test_bot
 
 ### Requirement: A confirmed self-create holds its token for the requester once
 After a confirmed `bot-create` that creates a new *bot* whose *owner* is the request's *origin* (a self-request; not `--owner`), the *edge* SHALL issue the *bot*'s token and hold it once for the requester in its own state (0600): the value SHALL appear in no journal line and in no chat post.
-The holder SHALL be delivered only by `/agent admin claim <request card id>`, only to the *bot* that called `/agent admin` for that request, only once, and only within the confirmation window; a second claim, a foreign caller or a late one SHALL be refused with a journal line naming the request, never the value.
-When the window passes unclaimed the held token SHALL be revoked and removed; `/bot-token` stays the person's way afterwards.
+The holder SHALL be delivered only by `/agent admin claim <request card id>`, only to the *bot* that called `/agent admin` for that request, only once, and only within the hold time `EDGE_ADMIN_HOLD_S` (by default the confirmation window); a second claim, a foreign caller or a late one SHALL be refused with a journal line naming the request, never the value.
+When the hold time passes unclaimed the held token SHALL be revoked and removed; `/bot-token` stays the person's way afterwards.
 
 #### Scenario: the requester claims its token
 - **WHEN** a `bot-create` request from the *bot* of the role `dev` was confirmed and that *bot* calls `/agent admin claim <request card id>`
@@ -77,7 +77,7 @@ When the window passes unclaimed the held token SHALL be revoked and removed; `/
 - **THEN** a refusal in the response text; the token stays held, no post appears
 
 #### Scenario: nobody claims in time
-- **WHEN** the confirmation window passes after a confirmed create with no claim
+- **WHEN** the hold time passes after a confirmed create with no claim
 - **THEN** the held token is revoked and removed; a later claim says "expired", `/bot-token` still works
 Test: `tests/test_admin.py` (Claim.test_held_once_for_the_requester, Claim.test_claim_once_and_author), `tests/test_admin_it.py` (the same chain over the disposable real Mattermost) — NEW
 
