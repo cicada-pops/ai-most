@@ -47,3 +47,5 @@ Keeping both paths would keep the client-sent `origin` alive, which is the weakn
 Decided (the *owner*, 8 December): it is retired with `bot-delete` on each server once both sides are updated.
 `bot-delete` is the server's own delete, which disables the account: its tokens are revoked first, its old posts in the log channel stay, and a rollback can enable it again within 24 hours.
 Keeping it enabled was the other choice: the *edge* no longer listens to it, but it would stay one more identity with access.
+After the 24 hours the server's system admin erases the account for good (`mmctl user delete`), as the *owner* decided the same day: the server erases its posts with it, so the old request posts it wrote into the log channel go too, while the *edge*'s *[journal](../../../docs/glossary.md#journal)* keeps who asked, who confirmed and what was done.
+The *edge* has no action for that, so it is a step of the rollout, not of the code.
