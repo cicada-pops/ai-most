@@ -102,6 +102,8 @@ def ensure(unit: str, log: Callable[[str], None]) -> None:
     try:
         if _ctl("is-active", "-q", unit).returncode == 0:
             return
+        if running_outside(unit):
+            return             # a daemon started before the unit: a second one is not started next to it (setup --check)
         r = _ctl("start", unit, timeout=START_TIMEOUT_S)
         if r.returncode != 0:
             log(f"the daemon's unit {unit} did not start (exit {r.returncode}): {(r.stderr or '').strip()[:200]} — "
@@ -173,6 +175,18 @@ def _daemon_pids() -> List[int]:
         if b"daemon" in argv and b"run" in argv and any(a.endswith(b"claude") or b"claude-code" in a or
                                                         a.endswith(b"claude.exe") for a in argv[:2]):
             out.append(int(d.name))
+    return out
+
+
+def running_outside(unit: str = UNIT) -> List[int]:
+    """The pids of a Claude Code daemon that runs outside ``unit`` — one started on demand before the unit existed."""
+    out = []
+    for pid in _daemon_pids():
+        try:
+            if f"/{unit}" not in Path(f"/proc/{pid}/cgroup").read_text():
+                out.append(pid)
+        except OSError:
+            continue
     return out
 
 

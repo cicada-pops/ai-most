@@ -366,7 +366,7 @@ The path of an event from the inbox to the verdict "read", by the names in `src/
      The sessions of that daemon are bounded by its own unit instead: `aimost setup` installs `aimost-claude-daemon.service` (`claude daemon run`, `MemoryMax` = the setting `bg-mem`, `MemorySwapMax=0`), and the dispatcher starts it before the launch (`DAEMON_UNIT`).
      The setting `bg-mem` is `AIMOST_BG_MEM`, else the file `<config>/bg-mem`, else `50%` of the machine's memory; a size (`24G`), a share (`40%`) or `off` (no unit, as before).
      `aimost wake bg-mem [<value>]` shows it or sets it, and a new size reaches the running unit at once, so no background session is restarted.
-     A daemon that was already running outside the unit stays there until it is moved: `aimost setup --check` names it with the command, which ends the background sessions it hosts — they come back on their next wake.
+     A daemon that was already running outside the unit stays there until it is moved, and the dispatcher starts no second one next to it: `aimost setup --check` names it with the command, which ends the background sessions it hosts — they come back on their next wake.
      With `warn` or `off` nothing is launched, and `orphan` tells the owner once, or the log says so, as described under `relaunch`.
    - `busy` or `waiting`: nothing is sent; the session's own hooks deliver on its next turn.
 5. **The verdict.** `armed` records the time, the inbox cursor and the way the wake went.
