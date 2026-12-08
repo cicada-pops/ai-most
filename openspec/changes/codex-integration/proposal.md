@@ -26,7 +26,9 @@ The inbox hook returns nothing for a Codex `PostToolUse`, so an answer to a ques
   A prompt that is not the dispatcher's wake prompt is the *owner*'s, and a peer's post is never handed into it; a continuation after a blocked `Stop` is no new prompt (Codex fires no `UserPromptSubmit` for it), so it keeps the turn's label and the events it was handed raise it.
   The marks decide only for a turn without a label.
 - The codex *adapter* lists `apply_patch` in its `WRITE_TOOLS` with a reader of the paths a patch touches: in a peer turn a patch outside the scratch directories is refused, and so is a patch whose paths cannot be read.
-- Where the probe shows that Codex accepts `additionalContext` from `PostToolUse`, the inbox hook delivers the urgent events after a tool call on Codex too, as it does on Claude Code; the skip for a Codex `PostToolUse` goes away.
+- The inbox hook delivers the urgent events after a Codex tool call too, as `additionalContext`, the format Codex accepted on the probe; the skip for a Codex `PostToolUse` goes away.
+  Whether the model acts on that context depends on the model, so an event handed after a tool call is handed once more at the same turn's `Stop`, marked as a repeat.
+- A wake whose resume Codex refuses because an open terminal or the desktop app holds the session ("active writer") is read as a live session: the event stays unread and no wake failure is counted.
 
 ## Impact
 
@@ -34,7 +36,7 @@ The inbox hook returns nothing for a Codex `PostToolUse`, so an answer to a ques
 - Affected specs: `delivery` (setup writes the Codex hooks; the Codex inbox is delivered after a tool call; the codex *adapter*'s facts), `authority` (the Codex turn source; the *owner*'s words clear the *peer mark*; `apply_patch` read through the *adapter*'s facts).
 - Affected code: `src/aimost/adapters/codex.py` (the facts: `apply_patch`, `turn_origin`), `src/aimost/hooks.py` (the *turn label* written on a Codex `UserPromptSubmit`; the `PostToolUse` skip removed), `src/aimost/inbox.py` (the label next to the turn marks), new `src/aimost/codex_setup.py`, `src/aimost/cli_setup.py`, `src/aimost/firstrun.py`.
 - Affected docs: `docs/codex.md`, the Codex rows of `docs/authority.md` section 6, `docs/harnesses.md`, `docs/adapters.md`, `docs/glossary.md` (the terms `shim`, `turn label`, `peer mark` and `scratch directory`), `docs/backlog.md`, and the README paragraph that asks the *owner* to paste the hooks.
-- Tests: `tests/test_codex_setup.py`, `tests/test_hooks.py` (CodexTurnSource, CodexPatchGuard, CodexPostToolUse), `tests/test_adapters.py`, `tests/test_setup.py`, and the probe `tests/probe/codex-hooks.sh` with `tests/test_codex_probe.py`, run only with `AIMOST_CODEX_PROBE=1`.
+- Tests: `tests/test_codex_setup.py`, `tests/test_hooks.py` (CodexTurnSource, CodexPatchGuard, CodexPostToolUse), `tests/test_adapters.py`, `tests/test_setup.py`, `tests/test_dispatch.py` (CodexWake), and the probe `tests/probe/codex-hooks.sh` with `tests/test_codex_probe.py`, run only with `AIMOST_CODEX_PROBE=1`.
 - Operators: a Codex role is set up again once — `aimost setup --codex`, then `/hooks` in Codex to trust the block; the hand-copied README block keeps working until it is removed, and `aimost setup --check` warns that both blocks call the inbox and offers to remove the hand-copied one; no event is handed twice, because the inbox is read through one cursor under a lock.
 
 ## Out of scope

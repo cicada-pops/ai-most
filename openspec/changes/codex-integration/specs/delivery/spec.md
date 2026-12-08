@@ -2,7 +2,7 @@
 
 ### Requirement: Codex uses the same inboxes
 For Codex (hook input with `turn_id`) the role name SHALL come from `AIMOST_ROLE`, and the inbox SHALL be handed over at the start of the turn (UserPromptSubmit), after a tool call where the urgent events of the delivery rule apply (PostToolUse), and at its end (Stop).
-After a tool call the hook SHALL answer in the shape the probe recorded Codex hands to the model (`hookSpecificOutput.additionalContext`); whether the model acts on it is the model's, so an event handed there SHALL be handed again at the turn's `Stop` when the session has not read its inbox since.
+After a tool call the hook SHALL answer in the shape the probe recorded Codex hands to the model (`hookSpecificOutput.additionalContext`); whether the model acts on it is the model's, so an event handed there SHALL be handed once more at the same turn's `Stop`, under a line saying it came after a tool call; because handing moves the read cursor, the hook SHALL keep the ids it handed after the turn's tool calls, by `turn_id`, and drop a record of another turn unread.
 The hook input of a subagent's tool call (`agent_id` in the input) is passed over, as it is on Claude Code.
 
 An agent outside Claude Code SHALL be woken through the *[wake registry](../../../../../docs/glossary.md#wake-registry)*: by a *[harness adapter](../../../../../docs/glossary.md#adapter)* that names its harness — the bundled `codex` one — or by its own `cmd` entry (which gets the role, the number of events and a prompt) where the *bridge* ships no *adapter* for the harness.
@@ -21,7 +21,7 @@ Test: `tests/test_dispatch.py` (CodexWake.test_an_active_writer_is_a_live_sessio
 
 #### Scenario: an answer arrives while a Codex session works
 - **WHEN** a Codex role is working, and an `answer` arrives in its inbox
-- **THEN** it is in the session's context after its next tool call, in the shape Codex's `PostToolUse` accepts, a peer's post in an *owner*'s turn is not handed over, and if the session ends the turn without reading its inbox the answer is handed again at `Stop`
+- **THEN** it is in the session's context after its next tool call, in the shape Codex's `PostToolUse` accepts, a peer's post in an *owner*'s turn is not handed over, and at the same turn's `Stop` the answer is handed once more, marked as a repeat; at the `Stop` of a later turn it is not
 Test: `tests/test_hooks.py` (CodexPostToolUse) — NEW
 
 ### Requirement: An adapter names the harness facts the guards rest on

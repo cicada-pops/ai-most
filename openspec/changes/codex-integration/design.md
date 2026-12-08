@@ -43,10 +43,10 @@ Today the *adapter* names `WRITE_TOOLS = {"Bash": "shell"}`, an empty `READ_TOOL
 
 ### D1. The probe is a script and a checker, run by the maintainer
 
-`tests/probe/codex-hooks.sh` makes a throwaway git repository under `mktemp -d`, registers a recording hook for `UserPromptSubmit`, `PreToolUse` (matcher `.*`), `PostToolUse` and `Stop` through `-c hooks.<Event>=…` session flags — never in `~/.codex` — and runs `codex exec --dangerously-bypass-hook-trust -s workspace-write` with a short scripted prompt that edits a file, runs a shell command and calls one more tool, then `codex exec resume` of the same session.
-The recording hook writes each input to `<probe dir>/<event>-<n>.json`, answers the first `Stop` with `{"decision": "block", "reason": "<marker>"}`, and answers the first `PostToolUse` with `hookSpecificOutput.additionalContext` holding a marker the scripted prompt asks the model to repeat.
-`tests/test_codex_probe.py` reads the records and checks P1–P4, P7, P9 and P10; it is skipped unless `AIMOST_CODEX_PROBE=1`, so the suite never spends a model turn.
-P5, P6 and P8 need the interactive CLI or the *owner*'s own trust, and are a written checklist in the same script's header: the maintainer answers them by hand, no test reads them, and the pending-row check below covers only the rows the test checks.
+`tests/probe/codex-hooks.sh` runs inside the stand's container (`tests/integration/codex`), makes a throwaway git repository there, registers the recording hook `tests/probe/codex-rec.py` for `UserPromptSubmit`, `PreToolUse` (matcher `.*`), `PostToolUse` and `Stop` through `-c hooks.<Event>=…` session flags — never in `$CODEX_HOME` — and runs `codex exec --dangerously-bypass-hook-trust` with a short scripted prompt that edits a file with `apply_patch`, runs a shell command and asks the model to repeat any secret word its context gave it, then `codex exec resume` of the same session.
+The recording hook appends each input, with the role it inherited and whether it could write under the state directory, as one line of `probe.jsonl` (`$PROBE_REC`); it answers the first `Stop` with `{"decision": "block", "reason": "<marker>"}` and the first `PostToolUse` with `hookSpecificOutput.additionalContext` holding the secret word.
+`tests/test_codex_probe.py` reads that file and checks P1–P4, P7, P9 and P10; it is skipped unless `AIMOST_CODEX_PROBE=1` and `AIMOST_CODEX_PROBE_REC` names the file, so the suite never spends a model turn.
+P5, P6 and P8 need the interactive CLI or the *owner*'s own trust, and are a written checklist in the same script's header: the maintainer runs them by hand and writes the answer into this design, which no test reads.
 The bypass flag is used by the probe alone, in its throwaway directory; nothing the *[bridge](../../../docs/glossary.md#bridge)* ships passes it.
 The procedure is re-run on a new Codex release.
 
@@ -86,8 +86,8 @@ The guards need nothing new: the peer guard already holds on `peer` and clears t
 Fallback is the seam's: with no label for the current `turn_id` — the hook block not trusted, an older *bridge*, a failed write — the marks decide exactly as today, which fails closed.
 A Codex `turn_id` is per turn, so an interrupted turn that never reached `Stop` leaves a label of an older turn that nothing reads.
 The rollout file is not read like a Claude transcript: its records are another format the *bridge* would track release by release, and the hook input already carries the prompt.
-P4 and P5 decide two boundary cases: whether a Stop continuation fires `UserPromptSubmit` at all, and whether a message the *owner* types into a running turn does.
-The stand answered P4 (08.12): a continuation fires no `UserPromptSubmit` and keeps its `turn_id`, so the `continuation` source is never seen and the label of a continued turn is raised only by the events its `Stop` hands, as above.
+P4 and P5 decided two boundary cases: whether a Stop continuation fires `UserPromptSubmit` at all, and whether a message the *owner* types into a running turn does.
+The stand answered both (08.12): a continuation fires no `UserPromptSubmit` and keeps its `turn_id`, so a continued turn keeps its label, raised only by the events its `Stop` hands; a typed message fires `UserPromptSubmit` under the running `turn_id`, which is why it relabels the turn `owner`.
 
 ### D5. `apply_patch` in the codex adapter's `WRITE_TOOLS`
 
@@ -100,8 +100,10 @@ P3 records the exact `tool_input` shape; the reader is written against the recor
 ### D6. Urgent events after a Codex tool call
 
 The inbox hook returns nothing for a Codex `PostToolUse` today.
-P9 showed that Codex hands `hookSpecificOutput.additionalContext` to the model before its next step, and that whether the model acts on it depends on the model: the local model did, `gpt-6.2-sol` did not mention it.
-So the skip is removed and the hook returns the same `additionalContext` JSON it returns for Claude Code, with the delivery rules unchanged — answers, messages and reactions after the next tool call, the rest at `Stop`, no peer text in an *owner*'s turn — and an event handed there is handed again at the turn's `Stop` when the session has not read its inbox since, so a model that ignores the context does not lose it.
+P9 showed that Codex accepts a `PostToolUse` answer `hookSpecificOutput.additionalContext` without error, and that the model's words cannot prove the delivery: the local model used it on its next step, `gpt-6.2-sol` did not mention it.
+So the skip is removed and the hook returns the same `additionalContext` JSON it returns for Claude Code, with the delivery rules unchanged — answers, messages and reactions after the next tool call, the rest at `Stop`, no peer text in an *owner*'s turn — and an event handed there is handed once more at the same turn's `Stop`, so a model that ignores the context does not lose it.
+Handing moves the inbox's read cursor, so the cursor cannot tell a repeat is due: the hook writes the ids it handed after the turn's tool calls to `<marks>/<role>.after-tool` = `{"turn_id", "ids"}` by atomic replace, and the turn's `Stop` hands those events again under a line saying they came after a tool call and may already be done, then deletes the file; a file of another `turn_id` is dropped unread.
+The repeat costs one more model step on a turn that got urgent events, the price of not losing one to a model that reads no developer context.
 The hook input of a subagent's tool call (`agent_id` in the input) is passed over on Codex as it is on Claude Code, where a subagent shares the session id and would eat the session's events.
 The setup writes the handler with `additionalContextLimit` `0`, since a batch cut at the default limit would lose an event.
 
