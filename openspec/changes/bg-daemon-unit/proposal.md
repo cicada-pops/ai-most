@@ -9,9 +9,9 @@ On 08.12 the daemon of the author's machine sat in the scope of one wake; a cap 
 
 ## What changes
 
-- `aimost setup` installs the user unit `aimost-claude-daemon.service`: it runs `claude daemon run` under `MemoryMax` from the setting `bg-mem` (default `48G`) and `MemorySwapMax=0`, restarted when it exits.
+- `aimost setup` installs the user unit `aimost-claude-daemon.service`: it runs `claude daemon run` under `MemoryMax` from the setting `bg-mem` (default `50%` of the machine's memory) and `MemorySwapMax=0`, restarted when it exits.
   The cap bounds the background sessions together, at a size the *[owner](../../../docs/glossary.md#owner)* chose.
-- The cap is a setting: the file `<config>/bg-mem` holds a size (`32G`) or `off`, `AIMOST_BG_MEM` overrides it, and `aimost wake bg-mem [<size>|off]` shows or sets it.
+- The cap is a setting: the file `<config>/bg-mem` holds a size (`32G`), a share of the memory (`40%`) or `off`, `AIMOST_BG_MEM` overrides it, and `aimost wake bg-mem [<size>|off]` shows or sets it.
   A new size applies at once to the running unit (`systemctl --user set-property`) and to its file, so no background session is restarted; `off` leaves the unit out and resumes sessions as today.
 - Before it resumes a role of the `claude` *[adapter](../../../docs/glossary.md#adapter)*, the dispatcher starts that unit when it is not active, so the client finds the daemon already in the unit and does not start one of its own.
   The launch itself stays a scope without a cap: it holds only the client.
