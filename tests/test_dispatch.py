@@ -1614,7 +1614,7 @@ class Scope(DispatchTest):
         self.assertNotIn("MemorySwapMax", " ".join(argv))
         self.assertEqual(argv[argv.index("--") + 1:][:2], [os.environ["AIMOST_CLAUDE_BIN"], "--bg"])
 
-    def daemon_calls(self, active_rc=3, start_rc=0, bg_mem=None):
+    def daemon_calls(self, active_rc=3, start_rc=0, bg_mem=None, outside=()):
         """The systemctl calls around one resume of a ``claude`` role, the unit's file in place."""
         from aimost import bgdaemon, install
         install.unit_dir().mkdir(parents=True, exist_ok=True)
@@ -1637,7 +1637,8 @@ class Scope(DispatchTest):
         mine = lambda argv, **kw: run(argv, **kw) if argv and argv[0] in ("systemd-run", install.systemctl()) \
             else real(argv, **kw)  # noqa: E731
         with mock.patch.object(dispatch, "_scope_available", return_value=True), \
-                mock.patch.object(dispatch.subprocess, "run", mine):
+                mock.patch.object(dispatch.subprocess, "run", mine), \
+                mock.patch.object(bgdaemon, "running_outside", return_value=list(outside)):
             self.once()
         return [a[:1] + [x for x in a[1:] if x != "--user"] for a in got]
 
@@ -1661,6 +1662,12 @@ class Scope(DispatchTest):
         self.assertTrue([a for a in calls if a[0] == "systemd-run"], "the role is still resumed")
         log = (paths.inbox_dir() / "dispatch.log").read_text()
         self.assertEqual(log.count(bgdaemon.UNIT), 1, log)
+
+    def test_a_daemon_running_outside_the_unit_is_not_doubled(self):
+        from aimost import install
+        calls = self.daemon_calls(outside=[4242])
+        self.assertFalse([a for a in calls if a[0] == install.systemctl() and "start" in a], "no second daemon")
+        self.assertTrue([a for a in calls if a[0] == "systemd-run"], "the role is still resumed")
 
     def test_with_the_cap_off_no_unit_is_started(self):
         from aimost import install
