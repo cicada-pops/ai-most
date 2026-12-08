@@ -52,7 +52,7 @@ def _member(api: Api, channel_id: str, me: str) -> None:
         api("GET", f"/channels/{channel_id}/members/{me}")
     except urllib.error.HTTPError as e:
         if e.code == 404:
-            raise urllib.error.HTTPError(e.url, 403, "not a member of the channel", e.hdrs, None)
+            raise urllib.error.HTTPError(e.filename, 403, "not a member of the channel", e.hdrs, None)
         raise
 
 
