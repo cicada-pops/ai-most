@@ -153,7 +153,7 @@ class Real(IsolatedTest):
     def test_no_admin_token(self):
         r = self.aimost("bot", "add", "scout", "--desc", "x", "--via", "it")
         self.assertEqual(r.returncode, 2)
-        self.assertIn("no bot of the admin role", r.stderr, "no admin token — the bot is asked for through the edge")
+        self.assertIn("/bot add", r.stderr, "no admin token and no bot of the asking role — the first bot is ordered in the chat")
 
     def rm(self, *args):
         return self.aimost("bot", "rm", *args, "--via", "it",
@@ -582,12 +582,12 @@ class Rename(RenameBase):
         self.assertIn("disabled", self.refused(10))
 
     def test_cli_exit_on_an_edge_answer_that_is_not_the_dry_run(self):
-        """A mismatching command token or no answer is no success: exit 2 or 3, no `--local` advice."""
-        from aimost_admin import request
-        for edge, code in (("admin: the command token does not match — refused.", 2),
-                           ("no answer — see the request thread", 3), ("something unexpected", 2)):
+        """The old command's answer (an edge newer than this bridge's request) or no answer is no success: exit 2 or 3,
+        no `--local` advice."""
+        from aimost_admin import executor, request
+        for edge, code in ((executor.OLD_COMMAND, 2), (request.NO_ANSWER, 3), ("something unexpected", 2)):
             out, err = io.StringIO(), io.StringIO()
-            with mock.patch.object(request, "send", lambda conn, req, **kw: f"admin: request {'p' * 26} in ~log; edge: {edge}"), \
+            with mock.patch.object(request, "send", lambda conn, req, **kw: f"admin: request {'p' * 26} by @x; edge: {edge}"), \
                     mock.patch.object(cli_bot.connections, "bot", lambda c, n: None), \
                     mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
                 rc = cli_bot.main(["rename", "ext-ai", "ai-delegate", "--apply", "--via", "probe"])
@@ -899,7 +899,7 @@ class RenameLocal(RenameBase):
     """The local half of a rename: order, resume, neighbours (status spec: "A rename moves the role's local state in a
     fixed order and resumes")."""
 
-    ENV = ("URL=u\nTEAM=t\nOWNER=ann\nSESSIONS=x,ext-ai,review\nEXCLUDE=ext-ai\nADMIN_BOT=ext-ai\n"
+    ENV = ("URL=u\nTEAM=t\nOWNER=ann\nSESSIONS=x,ext-ai,review\nEXCLUDE=ext-ai\n"
            "CO_OWNERS=ext-ai:bob,review:eve\nCONFIRMERS=ext-ai:ann,review:bob\n"
            "HOURS=mon-fri 10-19;ext-ai:sat,sun 11-18;review:*\nCHANNEL_OWNERS=ops:ext-ai,dev:review\n"
            "BOT_SHARED=ext-*:ext-ai\nTHREAD_ROUTE=ext-ai=cmd a,review=cmd b\nBOT_SERVICE=ann-ext-ai,ann-hook\n")
@@ -1082,10 +1082,17 @@ class RenameLocal(RenameBase):
         self.assertIn("inbox log: moved", out)
         self.assertIn("activity: moved", out)
 
+    def test_a_leftover_admin_bot_line_is_not_a_role_key(self):
+        """``ADMIN_BOT`` is read by nothing since a role's own bot asks the edge (admin spec): a rename leaves such a line
+        as it stands, for ``aimost setup --check`` to name."""
+        self.env_file.write_text(self.ENV + "ADMIN_BOT=ext-ai\n")
+        self.rename(apply=True)
+        self.assertIn("\nADMIN_BOT=ext-ai\n", self.env_file.read_text())
+
     def test_connection_file_entries_in_place(self):
         self.rename(apply=True)
         self.assertEqual(self.env_file.read_text(), (
-            "URL=u\nTEAM=t\nOWNER=ann\nSESSIONS=x,ai-delegate,review\nEXCLUDE=ai-delegate\nADMIN_BOT=ai-delegate\n"
+            "URL=u\nTEAM=t\nOWNER=ann\nSESSIONS=x,ai-delegate,review\nEXCLUDE=ai-delegate\n"
             "CO_OWNERS=ai-delegate:bob,review:eve\nCONFIRMERS=ai-delegate:ann,review:bob\n"
             "HOURS=mon-fri 10-19;ai-delegate:sat,sun 11-18;review:*\nCHANNEL_OWNERS=ops:ai-delegate,dev:review\n"
             "BOT_SHARED=ext-*:ai-delegate\nTHREAD_ROUTE=ai-delegate=cmd a,review=cmd b\n"

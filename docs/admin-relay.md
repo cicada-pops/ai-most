@@ -1,6 +1,6 @@
 # Setting up the server side — from an empty Mattermost to `/new-bot`
 
-This is the path **the first person on a server** walks once: chat flags → edge → admin bot → slash command → check.
+This is the path **the first person on a server** walks once: chat flags → edge → log channel → slash commands → check.
 After it, everyone else lives by the README: a session asks `/new-bot <role> — <what it does>`, an admin presses ✅, the role appears.
 A person's day-to-day commands are at the end of this page.
 
@@ -8,8 +8,10 @@ Who plays what:
 
 * **bridge** — runs on an owner's machine (`aimost link serve`), posts, asks, keeps role bots' tokens;
 * **edge** — a small HTTP server next to the Mattermost server (a container in its compose, or a systemd unit); it is the only party holding chat-admin rights, and it executes an admin action only after the confirmer presses a button on *its* post;
-* **admin role bot** — posts requests and the slash call into a private log channel;
+* **the asking role's own bot** — the bot of the session that asks: it writes the request into its direct message with the *[edge account](glossary.md#edge-account)* and calls `/agent admin` there, the way it asks the edge for a card; no separate admin bot and no extra token exist;
 * **confirmer** — a person (by default the edge owner, `EDGE_ADMIN_CONFIRMERS`) whose press authorizes one action once.
+
+Who asks — the *[origin](glossary.md#origin)* — is never a field of the request: the edge reads the calling bot's *[bot owner](glossary.md#bot-owner)* from the server.
 
 The point of the relay: **no admin secret lives on any owner's machine.** `aimost bot add`/`bot rm` without an admin token send a *request*; the same commands with a token (`AIMOST_ADMIN_TOKEN` or `<config>/admin/<connection>`, 0600) execute directly — use that only where you own the server and accept the secret on disk.
 
@@ -18,11 +20,8 @@ Keep one scratch file open while setting up — several steps produce a value th
 
 | value | produced by | used by |
 | --- | --- | --- |
-| `EDGE_PAT` | step 2 | steps 5, 6 |
-| admin bot's **user id** | step 3 | step 6 (`EDGE_ADMIN_REQUESTER`) |
-| admin bot's **token** | step 3 | your machine (`~/.config/aimost/bots/<conn>/admin`) |
-| `admin-log` channel **id** | step 4 | step 6 (`EDGE_ADMIN_LOG_CHANNEL`) |
-| `EDGE_ADMIN_CMD_TOKEN` | step 5 | step 6 |
+| `EDGE_PAT` | step 2 | steps 4, 5 |
+| `admin-log` channel **id** | step 3 | step 5 (`EDGE_ADMIN_LOG_CHANNEL`) |
 
 ## Step 1 — server settings
 
@@ -63,45 +62,44 @@ mmctl roles system_admin chat-edge                                    # system r
 mmctl token generate chat-edge aimost --json                          # → save as EDGE_PAT
 ```
 
-## Step 3 — the admin role's bot (chicken and egg: this one bot you make by hand)
-
-Name it `<OWNER>-admin` — the default naming `aimost bot add` uses for your role bots; nothing depends on the name itself.
-
-```bash
-mmctl bot create <OWNER>-admin --display-name "ai-most admin" --json
-# → "user_id": save as EDGE_ADMIN_REQUESTER
-mmctl token generate <OWNER>-admin aimost --json
-# → the token: on YOUR machine, `~/.config/aimost/bots/<connection>/admin`, mode 0600 — the file name is the role
-```
-
-## Step 4 — the private log channel
+## Step 3 — the private log channel
 
 ```bash
 mmctl channel create <team>:admin-log --private --display-name "ai-most admin log" --json   # → "id" → EDGE_ADMIN_LOG_CHANNEL
-mmctl channel users add <team>:admin-log <OWNER>-admin chat-edge <confirmer-login>
+mmctl channel users add <team>:admin-log chat-edge <confirmer-login>
 ```
 
-## Step 5 — the slash commands
+Only the edge and the confirmers read it: the edge copies each request there and posts its *[request card](glossary.md#request-card)* under it; a role's bot is not a member and never needs to be.
 
-Run on your machine; `AIMOST_PLUGINS=admin` is what makes the `/admin` command exist in the registry at all.
-`EDGE_PUBLIC` and `EDGE_SLASH_SECRET` must match what the edge will get in step 6.
+## Step 4 — the slash commands
+
+Run on your machine; `AIMOST_PLUGINS=admin` is what adds the verb `admin` to `/agent` in the registry.
+`EDGE_PUBLIC` and `EDGE_SLASH_SECRET` must match what the edge will get in step 5.
 
 ```bash
 export AIMOST_PLUGINS=admin AIMOST_MM_TOKEN=$EDGE_PAT AIMOST_MM_URL=$SITE \
        EDGE_PUBLIC=chat-edge:8767 EDGE_SLASH_SECRET=$(openssl rand -hex 20)
 aimost commands register --team <team> --create
-# created /admin
-# EDGE_ADMIN_CMD_TOKEN=AbCdEf…          ← save for step 6
+# created /agent   (… and the rest)
 ```
+
+The URL of each command carries a key made from `EDGE_SLASH_SECRET`; no command token is needed.
+The old `/admin` is still registered for one release: it only answers that admin requests go through `/agent admin`.
 
 Re-running `--create` updates the same commands (`mmctl command` has no delete — never re-create by hand, the trigger word stays taken).
 Keep `EDGE_SLASH_SECRET` — it keys the command URLs, and the bridge side needs the same value as `EDGE_SLASH_SECRET` only via the edge.
 
-## Step 6 — the edge config and deployment
+## Step 5 — the edge config and deployment
 
 Start from the template `src/aimost/data/config/edge.env.example` (every variable explained there); the admin part takes the values you saved:
 
-EDGE_ADMIN_CMD_TOKEN=<step 5>   EDGE_ADMIN_REQUESTER=<step 3 id>   EDGE_ADMIN_LOG_CHANNEL=<step 4 id> EDGE_ADMIN_CONFIRMERS=<confirmer user ids, comma-separated> AIMOST_PLUGINS=admin            EDGE_ADMIN_SECRET=$(openssl rand -hex 20) EDGE_ADMIN_STATE=/edge-data     # a volume: journal, copies, holds — the journal is what makes a press single-use
+```
+EDGE_ADMIN_LOG_CHANNEL=<step 3 id>
+EDGE_ADMIN_CONFIRMERS=<confirmer user ids, comma-separated>
+AIMOST_PLUGINS=admin
+EDGE_ADMIN_SECRET=$(openssl rand -hex 20)
+EDGE_ADMIN_STATE=/edge-data     # a volume: journal, copies, holds — the journal is what makes a press single-use
+```
 
 Run it as a container in Mattermost's compose (same network, so `EDGE_MM_URL` is the app service and `EDGE_PUBLIC` is this service's name):
 
@@ -131,7 +129,7 @@ User=aimost-edge
 Restart=always
 ```
 
-## Step 7 — start it and check
+## Step 6 — start it and check
 
 ```bash
 docker compose up -d chat-edge            # or systemctl enable --now aimost-edge
@@ -141,13 +139,18 @@ curl -s http://chat-edge:8767/version     # → {"version": "0.1.x", "prefix": "
 The edge checks its rights on startup: an admin line `no rights to manage the system` in its log means step 2's roles did not apply — fix before going on.
 A bridge and an edge from different code lines speak different prop prefixes and questions simply never answer — the `prefix` above must match the bridges (`AIMOST_PROPS_PREFIX`).
 
-## Step 8 — the connection on your machine
+## Step 7 — the connection on your machine
 
-`~/.config/aimost/connections/<name>.env`: `OWNER`, `TEAM` as usual; `ADMIN_BOT` (default `admin` — the step-3 token file name) and `ADMIN_CHANNEL` (default `admin-log`) only if you chose other names.
-Also `EDGE_ACCOUNT=<login>` — the account of step 2 that the edge runs as; then `aimost setup` resolves it once to an id.
-The bridge accepts a button press and a command post only from that account, so without the line no confirmation, answer or command arrives.
+`~/.config/aimost/connections/<name>.env`: `OWNER`, `TEAM` as usual, and `EDGE_ACCOUNT=<login>` — the account of step 2 that the edge runs as; then `aimost setup` resolves it once to an id.
+The bridge accepts a button press and a command post only from that account, so without the line no confirmation, answer or command arrives; an admin request goes into the direct message with it.
 
-## Step 9 — end-to-end check
+A request is sent by the asking session's own bot, so the machine needs one bot first.
+Order it as a person, in the chat: `/bot add <role> "<purpose>"`, a confirmer presses ✅, `/bot-token <bot>` gives its token, put it into `~/.config/aimost/bots/<name>/<role>` (0600) and run `aimost bot add <role> --admit`.
+Every later bot this machine asks for from the terminal.
+
+## Step 8 — end-to-end check
+
+Run it in a session of the role whose bot you made in step 7 (or with `AIMOST_ROLE=<role>`):
 
 ```bash
 aimost bot add probe --desc "setup probe" --wait     # the card appears in ~admin-log; a confirmer presses ✅
@@ -155,7 +158,8 @@ aimost bot add probe --desc "setup probe" --wait     # the card appears in ~admi
 aimost bot rm probe                                  # and retires it through the same relay
 ```
 
-If `--wait` sits: the card without buttons → step 7 (edge unreachable); buttons that refuse every press → the presser is not in `EDGE_ADMIN_CONFIRMERS` («your press does not count»).
+While it waits, a status line of the edge in the session's thread (or the bot's direct message with you) links the card and says until when ✅ can be pressed.
+If `--wait` exits 2 naming `/bot add`: the session's role has no bot on this machine — step 7. If it sits: no status line → step 6 (edge unreachable); buttons that refuse every press → the presser is not in `EDGE_ADMIN_CONFIRMERS` («your press does not count»).
 
 ## Day to day
 
@@ -169,6 +173,7 @@ aimost bot rm <role>                              # retire: revoke tokens → di
 
 From a Claude Code session: `/new-bot <role> — <what it does>` runs the `--wait` line and reports in the thread.
 For a bot of another person (`--owner`) nobody issues a token automatically — that person, the bot owner, takes `/bot-token` by hand.
+`aimost admin request --spec <file>` asks for any other action the same way: as the session's own bot, the status line in the session's thread (`--channel`, `--thread` name another place).
 
 People ask from the chat too, with no machine: `/bot add`, `/bot prefix`, `/user invite` and `/post delete <link or post id>… "<why>"`.
 The edge forms the request itself, with the caller the server names as its origin, and the confirmer presses ✅ on the same request card.
@@ -180,32 +185,50 @@ Who may ask for what is `EDGE_ADMIN_ORIGINS` in the edge's config, for example `
 title: A bot for a new role through the admin relay
 ---
 sequenceDiagram
-    participant A as requester's agent (aimost CLI)
+    participant A as asking session (aimost CLI, the role's own bot)
+    participant D as the bot's DM with the edge account
     participant E as edge
-    participant M as admins' chat (card + ✅)
-    A->>E: bot-create request (admin plugin)
-    E->>M: dry-run card in the thread
-    Note over M: any confirmer presses ✅ (one action, 15 min)
-    E->>E: create the bot, issue the token, hold it once for the requester (0600, window-bound)
-    A->>E: /admin claim #60;request post id#62;
+    participant L as admin-log (request card + ✅)
+    participant T as the session's thread
+    A->>D: request post {action, target, why, place}
+    A->>E: /agent admin #60;post id#62; (in that DM)
+    E->>E: checks: a bot, its own post, 60 s, once, a member of place — origin = its bot owner
+    E->>L: the request and its request card (dry run, buttons)
+    E->>T: status line: waiting for ✅ until HH:MM, link to the card
+    E-->>A: request card id, status line id
+    A->>D: delete the request post
+    Note over L: a confirmer presses ✅ (one action, 15 min)
+    E->>E: create the bot, issue the token, hold it once for the bot that asked
+    E->>T: the status line says done
+    A->>E: /agent admin claim #60;request card id#62;
     E-->>A: the token (command response only, never a post, one time)
     A->>A: write the token file (0600), add SESSIONS, restart the bridge
-    A->>M: report "the bot is live" in the thread
 ```
 
-The confirmation post is single-use (nonce + fingerprint in `EDGE_ADMIN_STATE`), expires in 15 minutes, and a press executes exactly that dry run; the hold of a new bot's token lives `EDGE_ADMIN_HOLD_S` (default 900 s) and after that the token is revoked — `/bot-token` remains.
-A failure mid-execution journals a copy (`backup/…json`) — `/admin rollback <id of the result post>` within 24 h undoes reversible steps; irreversible actions (`ADMIN_IRREVERSIBLE`) say so on the button post.
+The request card is single-use (nonce + fingerprint in `EDGE_ADMIN_STATE`), expires in 15 minutes, and a press executes exactly that dry run; the hold of a new bot's token lives `EDGE_ADMIN_HOLD_S` (default 900 s) and after that the token is revoked — `/bot-token` remains.
+The status line is edited to `done N of M`, `partial N of M`, `declined` or `error` when the action ends and to `expired` on a press after the window; the edge runs no timer, so a line still waiting after its time reads as expired.
+A failure mid-execution journals a copy (`backup/…json`) — `/agent admin rollback <id of the result post>`, sent by the bot of the person who asked, undoes reversible steps within 24 h; irreversible actions say so on the card.
+
+## Updating from the admin bot
+
+Before this version a separate `admin` bot asked for everyone, with its own command token.
+Update the edge and the bridges together, run one `aimost bot add <probe> --desc "probe" --wait`, then:
+
+* retire the `admin` bot on the server: `mmctl bot delete <its login>` disables it and revokes its tokens; it can be enabled again for 24 hours, after that a system admin erases it for good (`mmctl user delete <its login>`), and its old posts in the log channel go with it — the edge's journal keeps who asked and what was done;
+* remove `EDGE_ADMIN_REQUESTER` and `EDGE_ADMIN_CMD_TOKEN` from the edge's environment: nothing reads them;
+* on each machine, `aimost setup --check` names a leftover `admin` token file or `ADMIN_BOT` line as unused, with the command that removes it.
 
 ## Gotchas collected the hard way
 
 * `POST /bots` 403 from the edge while `GET /bots` works → the edge account is a **bot** (step 2 says human).
 * The edge starts and exits with `EDGE_OWNER=… not found` → `EDGE_OWNER` is a login, not an id; the account must exist.
-* `EDGE_ADMIN_CONFIRMERS`/`EDGE_ADMIN_REQUESTER`/`EDGE_ADMIN_LOG_CHANNEL` take **ids**; a login there fails with 403/refused.
+* `EDGE_ADMIN_CONFIRMERS`/`EDGE_ADMIN_LOG_CHANNEL` take **ids**; a login there fails with 403/refused.
   Every ✅ by a person not in `EDGE_ADMIN_CONFIRMERS` says «only a confirmer presses this».
-* The request `origin` must be allowed for the action (`bot-create` is for the connection owner only; `EDGE_ADMIN_ORIGINS` widens it).
+* The *origin* — the bot owner of the asking bot — must be allowed for the action (by default only `EDGE_OWNER`; `EDGE_ADMIN_ORIGINS` widens it); a bot that belongs to another bot or to nobody is refused.
+* A request written anywhere but the bot's direct message with the edge account is refused: where people read, it would notify them of a post deleted a second later.
 * A bridge and an edge from different code lines → different prop prefixes; questions never answer.
   Compare `GET /version` with the bridge.
 * Disabling `EnableUserAccessTokens` revokes the edge's PAT (bot tokens survive) — the edge dies with `401`.
-* The admin button post lives 15 minutes; after that press nothing — make a fresh request.
+* The request card lives 15 minutes; after that press nothing — make a fresh request.
 * A retire executed on the chat server host revokes the tokens there but leaves the role's token file and `SESSIONS` line on every machine that copied it — the owner's bridge then carries a dead token.
   The bridge warns and skips such a role instead of taking down the whole connection (an outage on 01.12 started exactly this way); run `aimost bot rm <role> --forget` on those machines anyway.

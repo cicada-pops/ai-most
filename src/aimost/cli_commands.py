@@ -60,19 +60,15 @@ def _register(a: argparse.Namespace) -> int:
     team = mattermost.api(conn, "GET", f"/teams/name/{a.team}")
     have = mattermost.api(conn, "GET", f"/commands?team_id={team['id']}&custom_only=true") or []
     existing = {c["trigger"]: c for c in have if not c.get("delete_at")}
-    admin_cmd = os.environ.get("AIMOST_ADMIN_COMMAND", "admin")
     for body in registrations:
         body["team_id"] = team["id"]
         old = existing.get(body["trigger"])
         if old:
-            made = mattermost.api(conn, "PUT", f"/commands/{old['id']}", dict(old, **body)) or {}
+            mattermost.api(conn, "PUT", f"/commands/{old['id']}", dict(old, **body))
             print(f"updated /{body['trigger']}")
         else:
-            made = mattermost.api(conn, "POST", "/commands", body) or {}
+            mattermost.api(conn, "POST", "/commands", body)
             print(f"created /{body['trigger']}")
-        if body["trigger"] == admin_cmd and made.get("token"):
-            # the server's own token of the command: the edge checks every call against EDGE_ADMIN_CMD_TOKEN
-            print(f"EDGE_ADMIN_CMD_TOKEN={made['token']}")
     return 0
 
 

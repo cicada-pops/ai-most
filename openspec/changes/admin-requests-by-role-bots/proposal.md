@@ -25,7 +25,7 @@ A separate requesting *bot* adds a secret on disk and a second identity, and pro
 
 ## Impact
 
-- Affected specs: `admin` (who asks, the log channel, the claim).
+- Affected specs: `admin` (who asks, the log channel, the claim, the rollback), `status` (no `ADMIN_BOT` in a rename; the prefix suggestion *card* asks as its own *bot*).
 - Affected code: `src/aimost_admin/request.py`, `src/aimost_admin/executor.py`, `src/aimost/edgecmds.py` (the `/agent admin` route), `src/aimost/cli_bot.py`, `src/aimost/cli_admin.py`, `src/aimost/firstrun.py`, `src/aimost/prefixsuggest.py`, `src/aimost/botadmin.py`, `src/aimost/data/config/edge.env.example`.
 - Affected docs: `docs/admin-relay.md` (step 3, the admin *bot* made by hand, goes), `README.md`, `docs/glossary.md`.
 - Tests: `tests/test_admin.py`, `tests/test_admin_it.py`, `tests/test_botadmin.py`, `tests/test_setup.py`, `tests/integration/up.sh`, `tests/integration/edge-up.sh`.

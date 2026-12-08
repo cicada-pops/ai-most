@@ -12,7 +12,8 @@ State: ``<state>/prefix-suggest/<connection>.json`` — ``old``, ``new``, ``pair
 fingerprint), ``q`` and ``post`` (the card), ``answer`` (``""`` | ``rename`` | ``not-now``). One card per ``old → new``.
 
 ``python -m aimost.prefixsuggest --via C --role R --channel CH --root POST -- <command…>`` is the unit's body: it runs
-the command and posts its outcome in the card's thread with the role's token read before the run (the run may rename it).
+the command as the role ``R`` (``AIMOST_ROLE``: without an admin token the rename's request is sent by that role's own
+bot) and posts its outcome in the card's thread with the role's token read before the run (the run may rename it).
 """
 
 from __future__ import annotations
@@ -111,13 +112,12 @@ def dry_run(link, old: str, new: str) -> Tuple[str, List[dict], str]:
     this machine's roles and the edge reads the batch at the press."""
     conn, login = link.c, link.ctx.owner_login
     tok = botadmin.admin_token_file(conn)      # the unit's way: its environment carries no AIMOST_ADMIN_TOKEN (``launch``)
-    if not tok and not connections.bot(conn, conn.get("ADMIN_BOT") or "admin"):
-        # the press's command sends the one request through the admin role's bot (the edge takes it from that bot only):
-        # without it the button would lead to exit 2, so the card offers none and says what is missing
-        return "", [], (f"this machine holds neither an admin token nor a bot of the admin role "
-                        f"(`{conn.get('ADMIN_BOT') or 'admin'}`) — the press could not send the request; give it one, or "
-                        f"run `aimost bot rename --all {old} {new} --apply` where the admin token is")
     role = _poster_role(link, [])
+    if not tok and not role:
+        # the press's command sends the one request as the card's bot (the unit runs it with that role): a machine with
+        # no bot at all has no card to press either
+        return "", [], (f"this machine holds neither an admin token nor a bot — run "
+                        f"`aimost bot rename --all {old} {new} --apply` where the admin token is")
 
     def api(method: str, path: str, body: object = None):
         return mattermost.api(conn, method, path, body, token=tok or link.bots[role])
@@ -319,7 +319,8 @@ def main(argv: List[str]) -> int:
         print("aimost.prefixsuggest: the connection, the role's token, the channel and the command are all required",
               file=sys.stderr)
         return 2
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    # the request goes as the card's bot: the role is the asking session's for `aimost bot rename --all … --apply`
+    r = subprocess.run(cmd, capture_output=True, text=True, env=dict(os.environ, AIMOST_ROLE=o["--role"]))
     old, new = cmd[cmd.index("--all") + 1:cmd.index("--all") + 3]
     try:
         mattermost.api(conn, "POST", "/posts", {"channel_id": o["--channel"], "root_id": o["--root"],

@@ -1,17 +1,23 @@
 """The admin executor in the edge (admin spec).
 
-A role (its bot — ``EDGE_ADMIN_REQUESTER``) posts a request into the log channel (``EDGE_ADMIN_LOG_CHANNEL``, private) with
-props ``<prefix>_admin`` {action, target, why, origin} and calls ``/<command> <post id>`` (``AIMOST_ADMIN_COMMAND``, default
-``admin``). The edge makes a dry run with its own rights and posts into the log channel: the plan first, then the
-fingerprint and who asks; the buttons are signed with ``EDGE_ADMIN_SECRET``, which exists only in the edge's environment.
-Execution — only on a press by a user from ``EDGE_ADMIN_CONFIRMERS`` on THAT edge post (its fingerprint and nonce equal the
-button's), within 15 minutes, once, with the same fingerprint on a second dry run. Backups, the journal, rollback data — in
-``EDGE_ADMIN_STATE`` (``backup/``, ``undo/``, ``journal.jsonl``, ``used/``, ``held/``). No journal line — no execution.
-After a confirmed self-create the new bot's token is held once for the requester (``/admin claim``, ``EDGE_ADMIN_HOLD_S``).
-``EDGE_ADMIN_CMD_TOKEN`` — the slash command's token Mattermost sends. Who may ask for what — ``EDGE_ADMIN_ORIGINS``
-(``<action>=<origin>|<origin>;…``, ``*`` for every action); by default only the edge owner (``EDGE_OWNER``). An origin ``*``
-— any person; then ``bot-create``, ``bot-enable``, ``bot-delete`` and ``bot-rename`` serve only the asker's own bot (owner = who asks),
-and ``bot-prefix-rename`` only the asker's own bots,
+A role's own bot asks: it writes a request post (props ``<prefix>_admin`` {action, target, why, place}) into its direct
+message with the edge account, with ``place`` = {channel_id, root_id?} naming the role's channel and thread, and calls
+``/agent admin <post id>`` there. The edge checks the call as it checks a card request (the caller is a bot and wrote the
+post, the post is in the channel of the call — the caller's direct message with the edge account —, at most 60 seconds old
+and served once), and that the caller is a member of ``place``. The *origin* — who asks — is the login of the person who
+owns the calling bot (its ``owner_id`` on the server); a request's own ``origin`` field is never read. The edge then makes
+a dry run with its own rights and posts the request and its request card into the log channel (``EDGE_ADMIN_LOG_CHANNEL``,
+private): the plan first, then the fingerprint and who asks; the buttons are signed with ``EDGE_ADMIN_SECRET``, which exists
+only in the edge's environment. Into ``place`` it posts one status line (props ``<prefix>_admin_status`` {card, result,
+until}) and edits it when the action ends. Execution — only on a press by a user from ``EDGE_ADMIN_CONFIRMERS`` on THAT edge
+post (its fingerprint and nonce equal the button's), within 15 minutes, once, with the same fingerprint on a second dry run.
+Backups, the journal, rollback data — in ``EDGE_ADMIN_STATE`` (``backup/``, ``undo/``, ``journal.jsonl``, ``used/``,
+``held/``, ``status/``). No journal line — no execution. After a confirmed self-create the new bot's token is held once for
+the bot that asked (``/agent admin claim <request card id>``, ``EDGE_ADMIN_HOLD_S``). The old slash command ``/admin``
+(``AIMOST_ADMIN_COMMAND``) only answers that requests go through ``/agent admin``. Who may ask for what —
+``EDGE_ADMIN_ORIGINS`` (``<action>=<origin>|<origin>;…``, ``*`` for every action); by default only the edge owner
+(``EDGE_OWNER``). An origin ``*`` — any person; then ``bot-create``, ``bot-enable``, ``bot-delete`` and ``bot-rename`` serve
+only the asker's own bot (owner = who asks), and ``bot-prefix-rename`` only the asker's own bots,
 unless the asker is also named in the list.
 
 The edge can form a request itself: ``command_request`` takes the caller from a slash command callback (``/bot add``,
@@ -86,12 +92,16 @@ NOTHING_HELD = "nothing is held for that request"
 EMAIL_RX = re.compile(r"[A-Za-z0-9._%+'-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
 ANY = "*"  # in EDGE_ADMIN_ORIGINS: any person; a bot is then created, enabled or retired only for the person who asks
 CLOSED_HINT = "a private channel: people are added to private channels by their members — ask a member of that channel"
-REQ, CONFIRM, RESULT = P("admin"), P("admin_confirm"), P("admin_result")
-# The answers a requester's CLI tells apart (``request.refusal``): the one success of a request and the refusal of a
-# wrong command token; the refusal of a check starts with ``REFUSED_AS``.
+REQ, CONFIRM, RESULT, STATUS = P("admin"), P("admin_confirm"), P("admin_result"), P("admin_status")
+REQUEST_MAX_AGE_MS = 60_000             # a request post older than this is not served (as a card request)
+# The answers a requester's CLI tells apart (``request.refusal``): the one success of a request; the refusal of a check
+# starts with ``REFUSED_AS``.
 DRY_RUN_READY = "admin: dry run ready"
-TOKEN_MISMATCH = "admin: the command token does not match — refused."
 REFUSED_AS = "admin: refused — "
+OLD_COMMAND = ("admin requests go through `/agent admin` now: the asking role's own bot sends them — update the bridge "
+               "(`aimost`) on the asking machine; nothing was read or done")
+# the status line's words for each outcome (``result`` in its props)
+STATUS_WORDS = {"declined": "declined", "error": "error", "expired": "expired"}
 
 ACTIONS_HELP = """posts-delete            target {"post_ids": [id…≤100]} — permanent delete; a root takes its thread replies
 system-messages-delete  target {"team", "channel", "since": ms, "until": ms, "types": [system_…]?} — permanent delete
@@ -197,19 +207,22 @@ def parse_origins(value: str, owner: str) -> Dict[str, Tuple[str, ...]]:
     return out
 
 
-def validate(req, origins: Optional[Dict[str, Tuple[str, ...]]] = None):
+def validate(req, origins: Optional[Dict[str, Tuple[str, ...]]] = None, need_origin: bool = True):
     """Check and normalize a request {action, target, why, origin} → (action, target); else Refused. ``origins`` None —
-    the form only (the requester's side does not know the server's list)."""
+    the form only (the requester's side does not know the server's list); ``need_origin`` False — the requester's form,
+    which carries no origin (the edge takes it from the server)."""
     if not isinstance(req, dict):
         raise Refused("the request is not an object")
     a = req.get("action")
     if a not in ACTIONS:
         raise Refused(f"action {code(a, 40)} is not in the list")
-    if not isinstance(req.get("origin"), str) or not NAME.fullmatch(req["origin"]):
+    if not need_origin:
+        req = dict(req, origin=None)
+    elif not isinstance(req.get("origin"), str) or not NAME.fullmatch(req["origin"]):
         raise Refused("origin — who asked first, a login")
     if a == "user-invite" and origins is not None and req["origin"] not in origins.get(a, ()) and ANY in origins.get(a, ()):
         raise Refused("user-invite does not accept the origin `*` (any person): name the people who may invite in EDGE_ADMIN_ORIGINS")
-    if origins is not None and req["origin"] not in origins.get(a, ()) and ANY not in origins.get(a, ()):
+    if origins is not None and need_origin and req["origin"] not in origins.get(a, ()) and ANY not in origins.get(a, ()):
         raise Refused(f"{a} is asked only by {', '.join(origins.get(a, ())) or 'nobody'}, not {code(req['origin'], 40)}")
     _line(req.get("why"), "why", MAX_WHY)
     t = req.get("target")
@@ -271,12 +284,12 @@ def validate(req, origins: Optional[Dict[str, Tuple[str, ...]]] = None):
         tok = t.get("token")
         if not isinstance(tok, str) or not BOT_PREFIX.fullmatch(tok) or tok in RESERVED_PREFIXES:
             raise Refused("token — a short name like `ep`, not a word of the command")
-        if one("claimant") != req["origin"]:
+        if need_origin and one("claimant") != req["origin"]:
             raise Refused("a claim is bound for the person who asks, not for a neighbor")
         cid = t.get("claimant_id")
         if not isinstance(cid, str) or not ID.fullmatch(cid):
             raise Refused("claimant_id — the user id from the callback")
-        return a, {"token": tok, "claimant": req["origin"], "claimant_id": cid}
+        return a, {"token": tok, "claimant": req["origin"] if need_origin else one("claimant"), "claimant_id": cid}
     if a == "bot-rename":
         old, new = one("username"), one("new_username")
         if old == new:
@@ -370,6 +383,8 @@ class Admin:
         self.batch: List[dict] = []                 # a prefix rename's pairs with ``done``, as far as the last execute() got
         self.batch_failed: Optional[dict] = None    # the pair that did not read back
         self.no_hold = False                        # a command-formed self-create: the person holds no bot to claim with
+        self.asked: dict = {}                       # what a refused `/agent admin` call's journal line names
+        self.last_card: Tuple[str, int] = ("", 0)   # the request card the last dry run posted, and its window's end (ms)
         self._made: set = set()                     # ids of accounts this edge made (user-invite): its own to set a password for
         self.created: Optional[dict] = None         # the account of the last user-invite execute(): user id, login
         self.fresh_password: Optional[str] = None   # the password of the account the press made: delivered, then dropped
@@ -1019,8 +1034,6 @@ class Admin:
         owners = [x for x in self.env.get("EDGE_CHANNEL_OWNERS", "").replace(" ", "").split(",") if x.endswith(":" + old)]
         if owners:
             lines.append("Residue for the edge's admin — EDGE_CHANNEL_OWNERS names the old login: " + ", ".join(owners))
-        if self.env.get("EDGE_ADMIN_REQUESTER", "").strip() == u["id"]:
-            lines.append("Residue for the edge's admin — EDGE_ADMIN_REQUESTER is this bot's id, so it needs no change")
         return {"lines": lines, "resolved": [u["id"], own, old, new, move_display],
                 "data": {"bot": u["id"], "owner": own, "old": old, "new": new, "display": shown, "move_display": move_display,
                          **({"drop": True} if drop else {})}}
@@ -1149,9 +1162,6 @@ class Admin:
                if any(x.endswith(":" + pr["old"]) for pr in pairs)]
         if own:
             lines.append("Residue for the edge's admin — EDGE_CHANNEL_OWNERS names old logins: " + ", ".join(own))
-        if any(self.env.get("EDGE_ADMIN_REQUESTER", "").strip() == pr["id"] for pr in pairs):
-            lines.append("Residue for the edge's admin — EDGE_ADMIN_REQUESTER is a bot of this batch by id, so it needs "
-                         "no change")
         return {"lines": lines, "resolved": [oid, old, new, [[x["id"], x["old"], x["new"], x["move_display"], x["disabled"]]
                                                              for x in pairs]],
                 "data": {"owner": oid, "prefix": old, "new_prefix": new, "pairs": pairs}}
@@ -1469,31 +1479,39 @@ class Admin:
         self.held = {"bot": bot_username, "bid": bid, "token": tok, "token_id": tid, "at": int(time.time())}
         self.held_note = "token held for the requester, once"
 
-    def claim(self, form: Dict[str, str], args: List[str]) -> str:
-        """``/admin claim <request post id>`` — the held token to the requester's bot, once, within the window. The
-        response reaches only the caller (a command response, never a post); refusals name the request, never a value."""
-        uid = form.get("user_id", "")
-        want = self.env.get("EDGE_ADMIN_CMD_TOKEN", "")
-        if not want or not hmac.compare_digest(str(form.get("token", "")).encode(), want.encode()):
-            self.journal(action="bot-claim", result="refused", why="command token", requester=uid)
-            return TOKEN_MISMATCH
+    def claim(self, call, args: List[str]) -> str:
+        """``/agent admin claim <request card id>`` — the held token to the bot that asked, once, within the hold time.
+        The response reaches only the caller (a command response, never a post); refusals name the request card, never
+        a value."""
+        uid = call.user_id
+        card_id = args[1] if len(args) > 1 else None
         try:
             self.secret()
-            caller = self.caller(uid)
-            if len(args) < 2 or not ID.fullmatch(args[1]):
-                raise Refused("the request post id is needed")
-            pid = args[1]
+            if not (call.caller or {}).get("is_bot"):
+                raise Refused("a held token is claimed by the bot that asked — a person takes a token with `/bot-token`")
+            if not card_id or not ID.fullmatch(card_id):
+                raise Refused("the request card id is needed")
+            self.action = None
+            try:
+                card = self.api("GET", f"/posts/{card_id}")
+            except urllib.error.HTTPError as e:
+                if e.code in (403, 404):
+                    raise Refused(NOTHING_HELD)
+                raise
+            pid = ((card.get("props") or {}).get(CONFIRM) or {}).get("post")
+            if card.get("user_id") != self.edge.me() or not isinstance(pid, str) or not ID.fullmatch(pid):
+                raise Refused(NOTHING_HELD)
             f = os.path.join(self.state, HELD, pid + ".json")
             if not os.path.exists(f):
-                raise Refused("nothing is held for that request")
-            post = self.api("GET", f"/posts/{pid}")
-            if post.get("user_id") != uid:
-                raise Refused("only the requester's bot that sent that request may claim")
+                raise Refused(NOTHING_HELD)
+            req = (self.api("GET", f"/posts/{pid}").get("props") or {}).get(REQ) or {}
+            if req.get("requester") != uid:
+                raise Refused("only the bot that asked for this request may claim")
             move = f + ".claimed"
             try:                                    # the move is the single use: a second claim finds no file
                 os.replace(f, move)
             except OSError:
-                raise Refused("nothing is held for that request")
+                raise Refused(NOTHING_HELD)
             try:
                 with open(move, encoding="utf-8") as fh:
                     held = json.load(fh)
@@ -1509,14 +1527,13 @@ class Admin:
                 os.remove(move)
                 raise Refused("expired — `/bot-token` is the way now")
             os.remove(move)
-            self.journal(action="bot-claim", target=pid, requester=caller.get("username"), result="claimed",
-                         bot=held.get("bot"))
+            self.journal(action="bot-claim", target=card_id, requester=(call.caller or {}).get("username"),
+                         result="claimed", bot=held.get("bot"))
             return (f"held for @{code(held.get('bot'), 64)} — one time. The file goes in 0600, the value stays yours:\n"
                     f"```\n{held['token']}\n```")
         except Refused as e:
-            self.journal(action="bot-claim", target=(args[1] if len(args) > 1 else None), requester=uid,
-                         result="refused", why=str(e))
-            return f"admin: refused — {e}"
+            self.journal(action="bot-claim", target=card_id, requester=uid, result="refused", why=str(e))
+            return f"{REFUSED_AS}{e}"
 
     # ── user-invite: the limits, the claim, the status, the watch ─────────────────────────────────────────────────
     def _env_int(self, name: str, default: int) -> int:
@@ -1876,7 +1893,7 @@ class Admin:
         elif rollback:
             tail = "this is a rollback: there is no rollback of it"
         else:
-            tail = f"rollback — `/{command_name()} rollback <id of this post>`, 24 h"
+            tail = "rollback — `/agent admin rollback <id of this post>` by the asking bot, 24 h"
         who = ", ".join("@" + self._uname(i, {}) for i in self.confirmers()) or "nobody (EDGE_ADMIN_CONFIRMERS is empty)"
         return "\n".join([f"🛠 **admin · {action}:** {first}", *rest, tail, f"Fingerprint: `{fp[:16]}`",
                           f"Asks: {code(req.get('origin'), 40)} · bot @{caller} · why: {code(req.get('why'))}",
@@ -1891,52 +1908,217 @@ class Admin:
             acts.append({"id": aid, "name": name, "integration": {"url": url, "context": c}})
         return [{"actions": acts}]
 
-    def caller(self, uid: str) -> dict:
-        want = self.env.get("EDGE_ADMIN_REQUESTER", "").strip()
-        if not want:
-            raise Refused("admin is not set up on the server: no EDGE_ADMIN_REQUESTER")
-        self.action = None
-        caller = self.api("GET", f"/users/{uid}") if ID.fullmatch(uid or "") else {}
-        if uid != want or not caller.get("is_bot"):
-            raise Refused(f"/{command_name()} is called only by the admin role's bot")
-        return caller
-
     def command(self, form: Dict[str, str], args: List[str]) -> str:
+        """The old ``/admin``: it reads nothing and does nothing — it names the new way (admin spec)."""
+        return OLD_COMMAND
+
+    # ── `/agent admin`: a role's own bot asks ─────────────────────────────────────────────────────────────────────
+    def agent(self, call) -> str:
+        """``/agent admin <request post id>`` | ``claim <request card id>`` | ``rollback <result post id>``."""
         self._begin()                           # this Admin is shared: nothing of an earlier operation is carried over
-        if args and args[0] == "claim":
-            return self.claim(form, args)
-        uid = form.get("user_id", "")
-        want = self.env.get("EDGE_ADMIN_CMD_TOKEN", "")
-        if not want or not hmac.compare_digest(str(form.get("token", "")).encode(), want.encode()):
-            self.journal(action=None, result="refused", why="command token", requester=uid)
-            return TOKEN_MISMATCH
+        args = list(call.args or [])
         if not args or args[0] == "help":
-            return HELP()
+            return AGENT_HELP
+        if args[0] == "claim":
+            return self.claim(call, args)
+        self.asked = {}                         # what the refusal's journal line can name: the action, the origin
         try:
             self.secret()
-            log_ch = self.log_channel()
-            caller = self.caller(uid)
-            rollback = args[0] == "rollback"
-            pid = args[1] if rollback and len(args) > 1 else args[0]
-            if not ID.fullmatch(pid):
-                raise Refused("a post id is needed")
-            post = self.api("GET", f"/posts/{pid}")
-            if rollback:
-                me = self.api("GET", "/users/me")["id"]
-                res = (post.get("props") or {}).get(RESULT)
-                if post.get("user_id") != me or post.get("channel_id") != log_ch or not isinstance(res, dict):
-                    raise Refused("this is not an admin result post")
-                if res.get("result") not in ("done", "partial", "error"):
-                    raise Refused("nothing to roll back: the action was not executed")
-            else:
-                if post.get("user_id") != uid:
-                    raise Refused("the request is posted by the same bot that calls the command")
-                if post.get("channel_id") != log_ch:
-                    raise Refused("a request — only in the admin log channel")
-            return self._ask(post, rollback, caller.get("username"))
+            self.log_channel()
+            if args[0] == "rollback":
+                return self._agent_rollback(call, args[1] if len(args) > 1 else "")
+            return self._agent_request(call, args[0])
         except Refused as e:
-            self.journal(action=(args[0] if args else None), requester=uid, result="refused", why=e.detail or str(e))
-            return f"admin: refused — {e}"
+            self.journal(**{"action": None, **self.asked}, requester=call.user_id, result="refused",
+                         why=e.detail or str(e))
+            return f"{REFUSED_AS}{self._cl(str(e))}"
+
+    def _asker(self, call) -> str:
+        """The origin of a bot's request: the login of the person who owns the calling bot, read from the server."""
+        if not (call.caller or {}).get("is_bot"):
+            raise Refused("an admin request is asked by a bot — a person orders a bot in the chat with `/bot add`")
+        self.action = None
+        try:
+            owner = (self.api("GET", f"/bots/{call.user_id}") or {}).get("owner_id") or ""
+            person = self.api("GET", f"/users/{owner}") if ID.fullmatch(owner) and owner != call.user_id else {}
+        except urllib.error.HTTPError as e:
+            if e.code not in (403, 404):
+                raise
+            person = {}
+        if not person.get("id") or person.get("is_bot") or not NAME.fullmatch(str(person.get("username") or "")):
+            raise Refused("a request comes from a person's bot — this bot belongs to no person")
+        self.asked["origin"] = person["username"]
+        return person["username"]
+
+    def _edge_dm(self, channel_id: str, uid: str) -> bool:
+        """The channel is the direct message of ``uid`` with the edge account."""
+        self.action = None
+        try:
+            if (self.api("GET", f"/channels/{channel_id}") or {}).get("type") != "D":
+                return False
+            for who in (uid, self.edge.me()):
+                self.api("GET", f"/channels/{channel_id}/members/{who}")
+        except urllib.error.HTTPError as e:
+            if e.code in (403, 404):
+                return False
+            raise
+        return True
+
+    def _place(self, place, uid: str) -> dict:
+        """``place`` of a request: a channel the caller is a member of and, when given, a thread of that channel."""
+        cid = place.get("channel_id") if isinstance(place, dict) else None
+        if not isinstance(cid, str) or not ID.fullmatch(cid):
+            raise Refused("the request names no place — {channel_id, root_id?} of the role's channel and thread")
+        self.action = None
+        try:
+            self.api("GET", f"/channels/{cid}/members/{uid}")
+        except urllib.error.HTTPError as e:
+            if e.code not in (403, 404):
+                raise
+            raise Refused("the caller is not a member of the request's place")
+        root = place.get("root_id") or ""
+        if not root:
+            return {"channel_id": cid}
+        if not isinstance(root, str) or not ID.fullmatch(root):
+            raise Refused("the place's root_id is a post id")
+        try:
+            rp = self.api("GET", f"/posts/{root}")
+        except urllib.error.HTTPError as e:
+            if e.code not in (403, 404):
+                raise
+            raise Refused("the place's thread is not found")
+        if rp.get("channel_id") != cid or rp.get("delete_at"):
+            raise Refused("the place's thread is not in the place's channel")
+        return {"channel_id": cid, "root_id": rp.get("root_id") or rp["id"]}
+
+    def _agent_request(self, call, rid: str) -> str:
+        """The checks of a card request, the place, the origin from the server; then the dry run, the request and its
+        card in the log channel, and the status line in the place."""
+        from aimost import edgecards
+        if not ID.fullmatch(rid or ""):
+            raise Refused("a request post id is needed")
+        if not (call.caller or {}).get("is_bot"):
+            raise Refused("an admin request is asked by a bot — a person orders a bot in the chat with `/bot add`")
+        self.action = None
+        try:
+            post = self.api("GET", f"/posts/{rid}")
+        except urllib.error.HTTPError as e:
+            if e.code not in (403, 404):
+                raise
+            raise Refused("the request post is not found")
+        if post.get("user_id") != call.user_id:
+            raise Refused("the request was written by another account than the caller")
+        if not call.channel_id or post.get("channel_id") != call.channel_id:
+            raise Refused("the request is not in the channel of the call")
+        if not self._edge_dm(call.channel_id, call.user_id):
+            raise Refused("a request is written into the caller's direct message with the edge account — where people "
+                          "read, it would notify them of a post deleted a second later")
+        if post.get("delete_at"):
+            raise Refused("the request is deleted")
+        if int(self.clock() * 1000) - int(post.get("create_at") or 0) > REQUEST_MAX_AGE_MS:
+            raise Refused("the request is older than 60 seconds")
+        body = (post.get("props") or {}).get(REQ)
+        if not isinstance(body, dict):
+            raise Refused("the post is not an admin request")
+        if isinstance(body.get("action"), str):
+            self.asked["action"] = body["action"][:40]
+        place = self._place(body.get("place"), call.user_id)
+        try:
+            edgecards.serve_once(self.edge, rid)
+        except edgecards.Refused as e:
+            raise Refused(str(e))
+        origin = self._asker(call)
+        req = {"action": body.get("action"), "target": body.get("target"), "why": body.get("why"), "origin": origin}
+        action, target = validate(req, self.origins())
+        if action == "user-invite":
+            raise Refused(INVITE_ONLY)
+        plan = self.plan(action, target, origin)
+        name = (call.caller or {}).get("username") or call.user_name or "?"
+        req = dict(req, why=str(req["why"]).strip())
+        self.action = None
+        logged = self.api("POST", "/posts", {
+            "channel_id": self.log_channel(), "props": {REQ: dict(req, via="agent", requester=call.user_id, place=place)},
+            "message": f"🛠 admin request: **{action}** — {code(req['why'])} (asks {code(origin, 40)}, bot @{name})"})
+        self._ask(logged, False, name, plan)
+        card, until = self.last_card
+        line = self._status_post(logged["id"], action, place, card, until)
+        return f"{DRY_RUN_READY}, request card {card} waits for a press; status line {line or 'not posted'}."
+
+    def _agent_rollback(self, call, rid: str) -> str:
+        """A rollback of a result, asked by the bot of the person who asked for the action (or of the edge owner)."""
+        self.asked["action"] = "rollback"
+        origin = self._asker(call)
+        if not ID.fullmatch(rid or ""):
+            raise Refused("a post id is needed")
+        self.action = None
+        post = self.api("GET", f"/posts/{rid}")
+        res = (post.get("props") or {}).get(RESULT)
+        if post.get("user_id") != self.edge.me() or post.get("channel_id") != self.log_channel() \
+                or not isinstance(res, dict):
+            raise Refused("this is not an admin result post")
+        if res.get("result") not in ("done", "partial", "error"):
+            raise Refused("nothing to roll back: the action was not executed")
+        if origin not in (str((res.get("request") or {}).get("origin") or ""), self.edge.owner_login):
+            raise Refused("a rollback is asked by the bot of the person who asked for the action")
+        return self._ask(post, True, (call.caller or {}).get("username") or "?")
+
+    def _link(self, card: str) -> str:
+        """The request card's link a person opens: ``<SiteURL>/<team>/pl/<id>``; the bare id when they are unknown."""
+        try:
+            site = (self.edge.api("GET", "/config/client?format=old") or {}).get("SiteURL") or ""
+        except Exception:
+            site = ""
+        if not site:
+            try:
+                site = ((self.edge.api("GET", "/config") or {}).get("ServiceSettings") or {}).get("SiteURL") or ""
+            except Exception:
+                site = ""
+        try:
+            tid = (self.edge.api("GET", f"/channels/{self.log_channel()}") or {}).get("team_id") or ""
+            team = (self.edge.api("GET", f"/teams/{tid}") or {}).get("name") or ""
+        except Exception:
+            team = ""
+        return f"{site.rstrip('/')}/{team}/pl/{card}" if site and team else f"request card {card}"
+
+    def _status_file(self, request_id: str) -> str:
+        return os.path.join(self.state, "status", request_id + ".json")
+
+    def _status_post(self, request_id: str, action: str, place: dict, card: str, until: int) -> Optional[str]:
+        """One line of the edge in the request's place; recorded by the request post id for the edit at the end."""
+        link = self._link(card)
+        hhmm = time.strftime("%H:%M", time.localtime(until / 1000))
+        self.action = None
+        try:
+            p = self.api("POST", "/posts", {"channel_id": place["channel_id"], "root_id": place.get("root_id") or "",
+                                            "message": f"🛠 {action} — waiting for ✅ until {hhmm}: {link}",
+                                            "props": {STATUS: {"card": card, "result": "waiting", "until": until}}})
+            os.makedirs(os.path.dirname(self._status_file(request_id)), exist_ok=True)
+            with open(self._status_file(request_id), "w", encoding="utf-8") as f:
+                json.dump({"post": p["id"], "action": action, "card": card, "link": link}, f)
+            return p["id"]
+        except Exception as e:
+            self.edge.log(f"admin: the status line of {request_id} not posted ({type(e).__name__})")
+            self.journal(action=action, target=request_id, result="status: error", why=type(e).__name__)
+            return None
+
+    def status_end(self, request_id: str, result: str, done: int = 0, total: int = 0) -> None:
+        """Edit the status line of a request to its outcome: done, partial N of M, declined, error, expired."""
+        try:
+            with open(self._status_file(request_id), encoding="utf-8") as f:
+                st = json.load(f)
+        except (OSError, ValueError):
+            return                                  # a request the edge formed itself, or one from before: no line
+        words = (f"done {done} of {total}" if result == "done" else f"partial {done} of {total}"
+                 if result == "partial" else STATUS_WORDS.get(result, result))
+        self.action = None
+        try:
+            line = self.api("GET", f"/posts/{st['post']}")
+            props = dict(line.get("props") or {})
+            props[STATUS] = dict(props.get(STATUS) or {}, result=result)
+            self.api("PUT", f"/posts/{st['post']}/patch",
+                     {"message": f"🛠 {st.get('action')} — {words}: {st.get('link')}", "props": props})
+        except Exception as e:
+            self.edge.log(f"admin: the status line of {request_id} not edited ({type(e).__name__})")
 
     def command_request(self, req: dict, by: str) -> Tuple[str, str]:
         """A request the edge forms itself from a slash command (``/bot add``): the asker is the person the callback
@@ -2011,7 +2193,8 @@ class Admin:
         self.journal(action=action, target=post["id"], requester=caller_name, origin=req.get("origin"), dry=True,
                      fingerprint=fp, result="asked", confirm_post=p.get("id"),
                      **({"token": target["token"]} if action == "bot-prefix-claim" else {}))
-        return f"{DRY_RUN_READY}, confirmation post {p.get('id')} waits for a press."
+        self.last_card = (p.get("id") or "", (ctx["at"] + TTL_S) * 1000)
+        return f"{DRY_RUN_READY}, request card {p.get('id')} waits for a press."
 
     def edge_formed(self, post: dict) -> None:
         """A person is created only from a request the edge itself wrote from a slash command: the post is the edge's
@@ -2141,6 +2324,8 @@ class Admin:
                 raise Refused("only a confirmer presses this — the press does not count")
             if time.time() - float(ctx.get("at") or 0) > TTL_S:
                 self.expire_confirm(body)
+                if not ctx.get("rb"):
+                    self.status_end(str(ctx.get("post") or ""), "expired")
                 raise Refused("15 minutes passed — ask again")
             if not re.fullmatch(r"[0-9a-f]{16}", str(ctx.get("nonce"))):
                 raise Refused("the button signature does not match")
@@ -2161,13 +2346,15 @@ class Admin:
                 by = self._uname(user, {})
                 self.journal(action=None, target=ctx.get("post"), confirmed_by=by, fingerprint=ctx.get("fp"),
                              result="declined")
+                if not ctx.get("rb"):
+                    self.status_end(ctx["post"], "declined")
                 return {"update": {"message": (own.get("message") or "") + f"\n\n❌ declined by @{by}",
                                    "props": {"attachments": []}}}
             # the owner's checks come before the nonce is spent: a press that does not count (a confirmer who is not the
             # owner) leaves the card alive for the press that does; a changed fingerprint kills the card, as before
             post, req, action, target, plan = self.card_plan(ctx, user)
             res = (post.get("props") or {}).get(RESULT) or {}
-            self.no_hold = bool((req or {}).get("via")) and not ctx.get("rb")
+            self.no_hold = (req or {}).get("via") == "command" and not ctx.get("rb")
             self.spend(ctx["nonce"])
             by = self._uname(user, {})
             fp = self.fp(action, target, plan["resolved"])
@@ -2231,7 +2418,7 @@ class Admin:
                         json.dump(self.held, fh, ensure_ascii=False)
                     self.journal(action=action, target=ctx["post"], origin=req.get("origin"), result="held",
                                  bot=self.held["bot"])
-                    line += f" · {self.held_note}: `/admin claim {ctx['post']}`"
+                    line += f" · {self.held_note}: `/agent admin claim {own['id']}`"
                 except OSError as e:
                     try:                    # the bot exists; the orphan token is revoked, the person's way still works
                         old, self.action = self.action, "bot-claim"
@@ -2277,6 +2464,8 @@ class Admin:
                 self.announce_owner(plan, target)
             if action == "bot-prefix-claim" and (req or {}).get("via") == "command" and result == "done":
                 self.announce_claim(plan, target)
+            if not ctx.get("rb"):
+                self.status_end(ctx["post"], result, done, total)
             answer = {"update": {"message": msg, "props": props}}
             if delivery:
                 answer["ephemeral_text"] = delivery          # the chat shows it to the presser only and stores no post
@@ -2304,12 +2493,12 @@ def command_name(conn: Optional[dict] = None) -> str:
     return "admin"
 
 
-def HELP() -> str:
-    n = command_name()
-    return (f"`/{n} <request post id>` — a dry run and a post with buttons for the confirmer · "
-            f"`/{n} rollback <result post id>` — a rollback · "
-            f"`/{n} claim <request post id>` — the token of a confirmed self-create, once, to the requester's bot. "
-            "The request is made by `aimost admin request`, `aimost bot add`, or the chat's `/bot add`.")
+AGENT_HELP = ("`/agent admin <request post id>` — a role's bot asks: the request post is its own, in its direct message with "
+              "the edge account, at most 60 seconds old; the edge posts the request card into the log channel and a "
+              "status line into the request's place · `/agent admin claim <request card id>` — the token of a confirmed "
+              "self-create, once, to the bot that asked · `/agent admin rollback <result post id>` — a rollback, asked by "
+              "the bot of the person who asked. The request is made by `aimost admin request` or `aimost bot add`; a "
+              "person orders a bot with `/bot add`.")
 
 
 _ADMINS: Dict[int, Admin] = {}
@@ -2323,8 +2512,13 @@ def admin(edge) -> Admin:
 
 
 def handler(call) -> str:
-    """The slash command (an edge command): the core already resolved the caller; the executor checks the rest."""
-    return admin(call.edge).command(call.form, call.args)
+    """The old slash command ``/admin``: it only names the new way."""
+    return OLD_COMMAND
+
+
+def agent_handler(call) -> str:
+    """``/agent admin …`` (an edge command, peers only): the core resolved the caller; the executor checks the rest."""
+    return admin(call.edge).agent(call)
 
 
 def sweep(edge, clock=None) -> Dict[str, int]:

@@ -19,7 +19,9 @@ STALE = "0.9.8"
 CACHED = "0.9.9"
 
 
-class FirstRun(IsolatedTest):
+class Machine(IsolatedTest):
+    """A machine with one connection ``w`` and the role ``review``; the plugin installed, the units not yet written."""
+
     def setUp(self):
         super().setUp()
         cfg = self.tmp / "config"
@@ -53,6 +55,14 @@ class FirstRun(IsolatedTest):
         bad = firstrun.check(out=out.append)
         return bad, out
 
+    def units_current(self):
+        for u in install.CORE_UNITS:
+            (self.units / u).write_text(install.render(
+                (install.DATA / "systemd" / u).read_text(),
+                dict(install.values(), PYTHONPATH=str(self.cached / "src"))))
+
+
+class FirstRun(Machine):
     def test_clean_machine_passes(self):
         for u in install.CORE_UNITS:
             (self.units / u).write_text(install.render(
@@ -148,33 +158,47 @@ class FirstRun(IsolatedTest):
         self.assertTrue(any("aimost bot add review --admit --via w" in line for line in out), out)
 
 
-    def test_admin_bot_is_not_a_role(self):
-        """The admin relay's bot posts requests for people to press; it is no session: not asked into SESSIONS, not
-        into wake.list, and --fix does not add it."""
-        for u in install.CORE_UNITS:
-            (self.units / u).write_text(install.render(
-                (install.DATA / "systemd" / u).read_text(),
-                dict(install.values(), PYTHONPATH=str(self.cached / "src"))))
+
+
+class AdminLeftover(Machine):
+    """Admin requests come from the asking role's own bot (admin spec): the token file of the retired ``admin`` bot and an
+    ``ADMIN_BOT`` line are read by nothing; ``--check`` names them as unused with the command that removes them, and
+    nothing asks through them."""
+
+    def test_a_leftover_admin_token_file(self):
+        self.units_current()
         (self.tmp / "config" / "bots" / "w" / "admin").write_text("tok")
         (self.tmp / "wake.list").write_text("review\n")
         bad, out = self.lines()
         self.assertEqual(bad, 0, out)
-        self.assertFalse(any("admin" in line for line in out), out)
+        (line,) = [x for x in out if "admin" in x]
+        self.assertIn("unused", line)
+        self.assertIn(str(self.tmp / "config" / "bots" / "w" / "admin"), line)
+        self.assertIn("aimost bot rm admin --forget --via w", line, "the command that removes it")
         firstrun.fix(out=lambda s: None)
-        self.assertEqual(sorted(wake_registry.load(self.tmp / "wake.list").entries), ["review"])
+        self.assertEqual(sorted(wake_registry.load(self.tmp / "wake.list").entries), ["review"],
+                         "not a role to wake: --fix adds nothing for it")
 
-    def test_admin_bot_named_by_the_connection(self):
-        """ADMIN_BOT names another bot as the admin relay's; that one is skipped, a bot called admin is a role then."""
-        for u in install.CORE_UNITS:
-            (self.units / u).write_text(install.render(
-                (install.DATA / "systemd" / u).read_text(),
-                dict(install.values(), PYTHONPATH=str(self.cached / "src"))))
-        (self.tmp / "config" / "connections" / "w.env").write_text(
-            "URL=http://127.0.0.1:1\nTEAM=t\nOWNER=o\nSESSIONS=review\nADMIN_BOT=relay\n")
+    def test_a_leftover_admin_bot_line(self):
+        self.units_current()
+        env = self.tmp / "config" / "connections" / "w.env"
+        env.write_text(env.read_text() + "ADMIN_BOT=relay\n")
         (self.tmp / "config" / "bots" / "w" / "relay").write_text("tok")
         (self.tmp / "wake.list").write_text("review\n")
         bad, out = self.lines()
         self.assertEqual(bad, 0, out)
+        said = "\n".join(out)
+        self.assertIn(f"ADMIN_BOT=relay in {env} is unused", said)
+        self.assertIn(f"sed -i '/^ADMIN_BOT=/d' {env}", said, "the command that removes the line")
+        self.assertIn("aimost bot rm relay --forget --via w", said, "and the token file it named")
+
+    def test_nothing_asks_through_it(self):
+        from aimost_admin import request
+        (self.tmp / "config" / "bots" / "w" / "admin").write_text("tok")
+        conn = dict(json.loads(json.dumps({"NAME": "w", "TEAM": "t", "OWNER": "o"})))
+        with self.assertRaises(request.RequestError) as e:
+            request.asking_bot(conn, role="")
+        self.assertEqual(e.exception.code, 2, "no role, no request — the admin bot's token is not a way to ask")
 
 
 class NoPluginMachine(IsolatedTest):

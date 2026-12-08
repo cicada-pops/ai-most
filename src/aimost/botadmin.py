@@ -444,7 +444,7 @@ def _sessions_has(conn: Connection, role: str) -> bool:
 
 # the connection file: which keys name a role, and where in an entry the role stands
 #   plain — the entry is the role; head — the role stands before the first separator; tail — after it
-_ENV_KEYS = {"SESSIONS": ("plain", ","), "EXCLUDE": ("plain", ","), "RELAY": ("plain", ","), "ADMIN_BOT": ("plain", ","),
+_ENV_KEYS = {"SESSIONS": ("plain", ","), "EXCLUDE": ("plain", ","), "RELAY": ("plain", ","),
              "CO_OWNERS": ("head:", ","), "CONFIRMERS": ("head:", ","), "HOURS": ("head:", ";"),
              "CHANNEL_OWNERS": ("tail:", ","), "BOT_SHARED": ("tail:", ","), "THREAD_ROUTE": ("head=", ","),
              "BOT_SERVICE": ("login", ",")}
@@ -917,7 +917,7 @@ def rename_residue(conn: Connection, old: str, new: str, ol: str, nl: str, here:
                    + ", ".join(pats))
     out.append("the bot's description" + (f" names the old role `{old}` — rewrite it" if old in description else
                                            f" — if it names the old role `{old}`, rewrite it"))
-    out.append(f"the edge's settings that name the old login `{ol}` (EDGE_CHANNEL_OWNERS, EDGE_ADMIN_REQUESTER) — "
+    out.append(f"the edge's settings that name the old login `{ol}` (EDGE_CHANNEL_OWNERS) — "
                "for the edge's admin")
     out.append("`aimost agents publish` — the directory shows the new login from its next publication")
     if not here:
@@ -1069,7 +1069,7 @@ def drop_residue(conn: Connection, role: str, ol: str, nl: str, here: bool, pref
     out = [f"later `aimost bot rm {role} --shared` and `aimost bot rename {role} <new name> --shared`: the rule "
            f"`<prefix>-<role>` no longer finds this bot",
            "`aimost agents publish` — the directory shows the bot as \"shared\" (it reads the owner from the prefix)",
-           f"the edge's settings that name the old login `{ol}` (EDGE_CHANNEL_OWNERS, EDGE_ADMIN_REQUESTER) — for the edge's admin",
+           f"the edge's settings that name the old login `{ol}` (EDGE_CHANNEL_OWNERS) — for the edge's admin",
            "the bot's description" + (f" names the prefix — rewrite it" if ol in description else
                                       f" — if it names the prefix `{ol}`, rewrite it"),
            "a bridge not run by the user units (started by hand) learns the new login only at its next start — restart it"]
@@ -1413,7 +1413,7 @@ def _batch_residue(conn: Connection, changing) -> List[str]:
             if r not in out and not any(w in r for w in ("directory shows", "edge's settings", "description")):
                 out.append(r)
     out.append("the bots' descriptions — if one names a role by the old prefix, rewrite it")
-    out.append("the edge's settings that name an old login (EDGE_CHANNEL_OWNERS, EDGE_ADMIN_REQUESTER) — for the edge's admin")
+    out.append("the edge's settings that name an old login (EDGE_CHANNEL_OWNERS) — for the edge's admin")
     out.append("`aimost agents publish` — the directory shows the new logins from its next publication")
     return out
 

@@ -474,10 +474,10 @@ class Mode(IsolatedTest):
 
 
 class Register(Base):
-    """``aimost commands register --create`` hands the operator the one value the edge cannot derive: the server's
-    own token of the admin command (EDGE_ADMIN_CMD_TOKEN)."""
+    """``aimost commands register --create`` creates or updates the commands; the edge reads no command token (the admin
+    plugin's requests go through `/agent admin`, keyed like every command by the URL)."""
 
-    def test_create_prints_the_admin_command_token(self):
+    def test_create_prints_no_command_token(self):
         import contextlib
         import io
         import os
@@ -502,7 +502,8 @@ class Register(Base):
             self.assertEqual(cli_commands.main(["register", "--team", "t", "--create"]), 0)
         text = out.getvalue()
         self.assertIn("created /unfollow", text)
-        self.assertIn("EDGE_ADMIN_CMD_TOKEN=tok" + "x" * 23, text)
+        self.assertNotIn("EDGE_ADMIN_CMD_TOKEN", text)
+        self.assertNotIn("tok" + "x" * 23, text, "no command token is handed out: nothing reads it")
         self.assertTrue(any(m == "POST" and p == "/commands" for m, p, _ in calls))
 
     def test_register_only_one_trigger(self):

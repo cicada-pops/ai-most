@@ -1,7 +1,9 @@
-"""The admin relay over a REAL Mattermost (admin spec): the whole `/new-bot` chain with no mocks — the CLI asks,
-the edge dry-runs and posts, the ✅ is pressed on the edge exactly as the chat server presses it, the edge creates the
-bot (two-step) and holds the token, the CLI claims it once and self-configures; a decline creates nothing; a hold
-that nobody claims expires and the token is revoked. The `/bot add` chain runs with no bridge process at all: the
+"""The admin relay over a REAL Mattermost (admin spec): the whole `/new-bot` chain with no mocks — the CLI asks as the
+session's own bot (`deployer`, owned by `owner`) through `/agent admin` in its direct message with the edge account, the
+edge dry-runs and posts the request card into the log channel and a status line into the bot's direct message with its
+owner, the ✅ is pressed on the edge exactly as the chat server presses it, the edge creates the bot (two-step) and holds
+the token, the CLI reads the status line, claims the token once and self-configures; a decline creates nothing; a hold
+that nobody claims expires and the token is revoked. No admin bot exists on the stand. The `/bot add` chain runs with no bridge process at all: the
 edge is up, every answer to the person is posted by code."""
 
 from __future__ import annotations
@@ -27,24 +29,44 @@ from aimost_admin import executor, request
 
 
 @requires_mattermost
-@unittest.skipUnless(IT.get("AIMOST_IT_ADMIN_BOT_TOKEN"), "old it.env — re-run tests/integration/up.sh")
+@unittest.skipUnless(IT.get("AIMOST_IT_EDGE_BOT_ID"), "no edge on the stand — re-run tests/integration/edge-up.sh")
 class Chain(IsolatedTest):
-    """The connection, the log channel and the press as a person makes them — the base of the chain tests."""
+    """The connection, the asking role's bot (`deployer`), the log channel and the press as a person makes them — the
+    base of the chain tests."""
 
     def setUp(self):
         super().setUp()
         cfg = self.tmp / "config"
         (cfg / "connections").mkdir(parents=True)
         (cfg / "connections" / "itworld.env").write_text(
-            f"URL={IT['AIMOST_IT_URL']}\nTEAM={IT['AIMOST_IT_TEAM']}\nOWNER=owner\n"
-            f"ADMIN_BOT=itadmin\nADMIN_CHANNEL=admin-log\n")
+            f"URL={IT['AIMOST_IT_URL']}\nTEAM={IT['AIMOST_IT_TEAM']}\nOWNER=owner\nSESSIONS=deployer\n"
+            f"EDGE_ACCOUNT={IT.get('AIMOST_IT_EDGE_LOGIN', 'edge')}\n")
         bots = cfg / "bots" / "itworld"
         bots.mkdir(parents=True)
-        (bots / "itadmin").write_text(IT["AIMOST_IT_ADMIN_BOT_TOKEN"])
-        for k, v in (("AIMOST_CONFIG_DIR", str(cfg)), ("AIMOST_NO_RESTART", "1")):
+        (bots / "deployer").write_text(IT["AIMOST_IT_BOT_DEPLOYER"])
+        for k, v in (("AIMOST_CONFIG_DIR", str(cfg)), ("AIMOST_NO_RESTART", "1"), ("AIMOST_ROLE", "deployer")):
             os.environ[k] = v
             self.addCleanup(os.environ.pop, k, None)
         self.conn = connections.connections()["itworld"]
+
+    def agent_admin(self, words):
+        """``/agent admin <words>`` as the asking bot, in its direct message with the edge account."""
+        me = IT["AIMOST_IT_BOT_ID_DEPLOYER"]
+        dm = mattermost.api(self.conn, "POST", "/channels/direct", [me, IT["AIMOST_IT_EDGE_BOT_ID"]],
+                            token=IT["AIMOST_IT_BOT_DEPLOYER"])["id"]
+        return mattermost.api(self.conn, "POST", "/commands/execute", {
+            "channel_id": dm, "team_id": IT["AIMOST_IT_TEAM_ID"], "command": f"/agent admin {words}"},
+            token=IT["AIMOST_IT_BOT_DEPLOYER"]).get("text") or ""
+
+    def status_lines(self):
+        """The edge's status lines in the asking bot's direct message with its owner, newest first."""
+        dm = mattermost.api(self.conn, "POST", "/channels/direct",
+                            [IT["AIMOST_IT_BOT_ID_DEPLOYER"], IT["AIMOST_IT_USER_ID_OWNER"]],
+                            token=IT["AIMOST_IT_BOT_DEPLOYER"])["id"]
+        posts = mattermost.api(self.conn, "GET", f"/channels/{dm}/posts?per_page=50",
+                               token=IT["AIMOST_IT_BOT_DEPLOYER"])["posts"]
+        rows = [p for p in posts.values() if executor.STATUS in (p.get("props") or {})]
+        return sorted(rows, key=lambda p: -p["create_at"])
 
     # the channel as an operator sees it
     def log_posts(self):
@@ -105,11 +127,14 @@ class AdminChain(Chain):
         # the edge said so on the post, the value is in no post, and the claim was single-use
         fresh = mattermost.api(self.conn, "GET", f"/posts/{confirm['id']}", token=IT["AIMOST_IT_TOKEN_OWNER"])
         self.assertIn("✅ done", fresh["message"])
-        self.assertIn("/admin claim", fresh["message"], "the held token is announced to the thread, without its value")
+        self.assertIn(f"/agent admin claim {confirm['id']}", fresh["message"],
+                      "the held token is announced to the thread, without its value")
         self.assertNotIn(tok, "\n".join((p.get("message") or "") for p in self.log_posts()), "no post carries it")
-        pid = next(p["id"] for p in self.log_posts()
-                   if "**bot-create**" in (p.get("message") or "") and f"role bot {bot}" in (p.get("message") or ""))
-        again = request.claim(self.conn, pid)
+        line = next(p for p in self.status_lines() if p["props"][executor.STATUS]["card"] == confirm["id"])
+        self.assertEqual((line["user_id"], line["props"][executor.STATUS]["result"]), (IT["AIMOST_IT_EDGE_BOT_ID"], "done"),
+                         "the edge's status line in the bot's direct message with its owner says done")
+        self.assertIn("Asks: `owner` · bot @deployer", confirm["message"], "the origin is the bot owner of the asking bot")
+        again = request.claim(self.conn, confirm["id"])
         self.assertIn("nothing is held", again, "once")
         mattermost.api(self.conn, "POST", f"/bots/{me['id']}/disable", token=IT["AIMOST_IT_TOKEN_OWNER"])
 
@@ -137,7 +162,7 @@ class AdminChain(Chain):
         bot_id = mattermost.api(self.conn, "GET", f"/users/username/{bot}",
                                 token=IT["AIMOST_IT_TOKEN_OWNER"])["id"]
         time.sleep(12)                       # the stand sets EDGE_ADMIN_HOLD_S=10
-        late = request.claim(self.conn, ids["request"])
+        late = request.claim(self.conn, ids["card"])
         self.assertIn("expired", late)
         live = [t for t in mattermost.api(self.conn, "GET", f"/users/{bot_id}/tokens", token=IT["AIMOST_IT_TOKEN_OWNER"])
                 if t.get("is_active")]
@@ -193,7 +218,7 @@ class BotAddChat(IsolatedTest):
                 break
             time.sleep(0.3)
         self.assertIn("✅ done", fresh["message"])
-        self.assertNotIn("/admin claim", fresh["message"], "no hold: a chat person has no bot to claim with")
+        self.assertNotIn("admin claim", fresh["message"], "no hold: a chat person has no bot to claim with")
 
         uid = self.api(IT["AIMOST_IT_TOKEN_OWNER"], "GET", f"/users/username/{bot}")["id"]
         self.assertEqual(self.api(IT["AIMOST_IT_TOKEN_OWNER"], "GET", f"/bots/{uid}")["owner_id"],
@@ -367,11 +392,9 @@ class RenameChain(Chain):
         raise AssertionError("the card never reported")
 
     def rollback(self, card, timeout=25):
-        """As the requester does it: `/admin rollback <result post>` posts a new confirmation, pressed like any."""
+        """As the requester does it: `/agent admin rollback <result post>` posts a new confirmation, pressed like any."""
         seen = {p["id"] for p in self.log_posts() if executor.CONFIRM in (p.get("props") or {})}
-        text = mattermost.api(self.conn, "POST", "/commands/execute", {
-            "channel_id": IT["AIMOST_IT_ADMIN_CHANNEL"], "command": f"/{executor.command_name(self.conn)} rollback {card['id']}"},
-            token=IT["AIMOST_IT_ADMIN_BOT_TOKEN"]).get("text") or ""
+        text = self.agent_admin(f"rollback {card['id']}")
         self.assertIn("dry run ready", text)
         deadline = time.time() + timeout
         while time.time() < deadline:

@@ -4,9 +4,10 @@
   aimost bot add <role> --enable [--prefix <p>] [--shared] [--via C]   the role's bot is disabled — enable it
   aimost bot add <role> --admit [--via C]      the token is in <config>/bots/<conn>/<role> (0600): admit the session
   aimost bot add <role> --desc "…" --wait [--timeout <s>] [--shared] [--channel <c>]… [--via C]
-      ask and wait in one breath: the request card goes to the admins, and on their ✅ the edge holds the new bot's
-      token for this machine once — this command claims it, writes the token file (0600, the value never printed) and
-      admits the role itself. Without a press within the window: exit 2, nothing written, ``/bot-token`` still works.
+      ask and wait in one breath: the request card goes to the admins, the edge's status line in the asking session's
+      thread says how it ends, and on their ✅ the edge holds the new bot's token once for the bot that asked — this
+      command claims it as that bot, writes the token file (0600, the value never printed) and admits the role itself.
+      Without a press within the window: exit 2, nothing written, ``/bot-token`` still works.
   aimost bot rm <role> [--shared] [--prefix <p>] [--via C]   retire the bot: revoke its tokens and disable it
   aimost bot rm <role> --forget [--shared] [--prefix <p>] [--via C]   local cleanup only: token file gone, out of SESSIONS
   aimost bot rename --all <old prefix> <new prefix> [--apply] [--local] [--owner-id <id>] [--via C]
@@ -33,7 +34,9 @@
 
 With an admin token (``AIMOST_ADMIN_TOKEN`` or ``<config>/admin/<connection>``) the bot is created, retired and cleaned
 here. Without one the bot is ASKED for: a ``bot-create`` / ``bot-enable`` / ``bot-delete`` request of the ``admin`` plugin
-(``aimost admin``), executed by the edge after the confirmer's press; the owner then takes the token with
+(``aimost admin``), sent by the asking session's role's own bot (``AIMOST_ROLE`` or the session's name; the edge takes who
+asks from that bot's owner) and executed by the edge after the confirmer's press; without a bot of the asking role the
+command exits 2 and names ``/bot add`` in the chat, the way to a machine's first bot. The owner then takes the token with
 ``/bot-token <bot>``, puts it into the token file and runs ``--admit`` — or after a retire runs ``rm --forget``.
 ``--enable`` enables only a bot of the edge owner. A retry is safe. A retired bot is disabled — the server's delete
 (Mattermost 12 has no delete over REST): the account and its posts stay. A retired role keeps its inbox and its threads.
@@ -58,7 +61,7 @@ from typing import List
 
 from . import botadmin, confirm, connections, mattermost
 
-POLL_S = 3       # how often --wait looks at the confirmation post
+POLL_S = 3       # how often --wait looks at the status line
 
 
 def _err(msg: str, code: int) -> int:
@@ -257,39 +260,47 @@ def _ask(conn, role: str, o: dict, shared: bool, chans, enable: bool, wait: bool
     return _wait(conn, role, name, ids, timeout or confirm.TTL_S)
 
 
+def _asking_token(conn):
+    """The asking role's own bot's token, or None — a token to read the plan with."""
+    from aimost_admin import request
+    try:
+        return request.asking_bot(conn)[1]
+    except request.RequestError:
+        return None
+
+
 def _wait(conn, role: str, name: str, ids: dict, timeout: int) -> int:
-    """--wait: watch the confirmation post until the edge answers, claim the held token once, configure this side.
-    The value goes straight into the token file (0600) — never to the output."""
-    from aimost_admin import executor, request
-    if not ids.get("confirm"):
-        return _err("the edge did not name a confirmation post — see the request thread", 3)
-    tok = connections.bot(conn, conn.get("ADMIN_BOT") or "admin")
-    if not tok:
-        return _err(f"no bot of the admin role on connection {conn['NAME']}", 3)
+    """--wait: watch the edge's status line until it says how the request ended, claim the held token once as the bot
+    that asked, configure this side. The value goes straight into the token file (0600) — never to the output. The
+    request card itself lies in the private log channel, which the asking bot cannot read."""
+    from aimost_admin import request
+    if not ids.get("card") or not ids.get("status"):
+        return _err("the edge named no request card or status line — nothing to wait for", 3)
     deadline = time.monotonic() + timeout
     while True:
         try:
-            post = mattermost.api(conn, "GET", f"/posts/{ids['confirm']}", token=tok)
+            st = request.status(conn, ids["status"])
+        except request.RequestError as e:
+            return _err(str(e), e.code)
         except mattermost.HTTPError as e:
             return _err(f"the chat answered {e.code} — the request stands", 3)
         except OSError as e:
             return _err(f"the chat is unreachable ({type(e).__name__}) — the request stands", 3)
-        res = (post.get("props") or {}).get(executor.RESULT)
-        msg = post.get("message") or ""
-        if isinstance(res, dict):
-            if res.get("result") == "done":
-                break
-            return _err(f"the edge did not finish ({res.get('result')}) — nothing is claimed", 1)
-        if "declined" in msg:
+        res = st.get("result")
+        if res == "done":
+            break
+        if res == "declined":
             return _err("the admins declined the request — nothing was created", 1)
-        if "deadline has passed" in msg:
+        if res in ("partial", "error"):
+            return _err(f"the edge did not finish ({res}) — nothing is claimed", 1)
+        if res == "expired" or (isinstance(st.get("until"), int) and time.time() * 1000 > st["until"]):
             return _err("the confirmation window passed — ask again", 2)
         if time.monotonic() >= deadline:
             return _err(f"nothing was pressed within {timeout} s — the request stands; after a press the owner "
                         f"takes the token with /bot-token {name}", 2)
         time.sleep(POLL_S)
     try:
-        text = request.claim(conn, ids["request"])
+        text = request.claim(conn, ids["card"])
     except request.RequestError as e:
         return _err(str(e), e.code)
     m = re.search(r"```\n([^`\n]+)\n```", text)
@@ -384,7 +395,7 @@ def _drop_prefix(conn, role: str, prefix: str, apply: bool, local: bool, admin) 
             print("aimost bot: " + botadmin.drop_prefix(conn, api_with(admin), role, prefix, apply=apply))
             return 0
         ol, nl = botadmin.drop_names(conn, role, prefix)
-        tok = botadmin._own_token(conn, role, role) or connections.bot(conn, conn.get("ADMIN_BOT") or "admin")
+        tok = botadmin._own_token(conn, role, role) or _asking_token(conn)
         api = api_with(tok) if tok else None
         if not apply:
             try:
@@ -425,10 +436,10 @@ def _drop_prefix(conn, role: str, prefix: str, apply: bool, local: bool, admin) 
 
 
 def _ask_rename(conn, old: str, new: str, apply: bool, flags: dict) -> int:
-    """No admin token: the plan reads with a token this machine has (the role's own, else the admin role's bot); with
+    """No admin token: the plan reads with a token this machine has (the role's own, else the asking role's bot); with
     ``--apply`` the local checks run first, then the ``bot-rename`` request goes to the edge."""
     ol, nl = botadmin.rename_names(conn, old, new, **flags)
-    tok = botadmin._own_token(conn, old, new) or connections.bot(conn, conn.get("ADMIN_BOT") or "admin")
+    tok = botadmin._own_token(conn, old, new) or _asking_token(conn)
     api = (lambda m, p, b=None: mattermost.api(conn, m, p, b, token=tok)) if tok else None
     if not apply:
         try:
@@ -479,9 +490,8 @@ def _rename_all(conn, old: str, new: str, apply: bool, local: bool, admin, api_w
             return _err(f"bad prefix {x!r}", 2)
     if old == new:
         return _err(f"the new prefix is the old one ({old}) — nothing to rename", 2)
-    # the admin role's bot, else any bot of this machine: `GET /users/{id}` answers every bot token (design Q13), and the
-    # prefix card of the bridge offers its button on a machine whose roles are the only bots it has
-    tok = connections.bot(conn, conn.get("ADMIN_BOT") or "admin") or next(iter(connections.bots(conn).values()), None)
+    # the asking role's bot, else any bot of this machine: `GET /users/{id}` answers every bot token (design Q13)
+    tok = _asking_token(conn) or next(iter(connections.bots(conn).values()), None)
     api = (lambda m, p, b=None: mattermost.api(conn, m, p, b, token=tok)) if tok else None
     by_id = botadmin.owner_by_id(conn, api, owner_id, new) if owner_id else None
     if not apply:

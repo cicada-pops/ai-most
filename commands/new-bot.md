@@ -18,4 +18,6 @@ presses ✅ the command claims the bot's token and admits the role — nobody wa
 4. Report in the current chat thread when the session has one, otherwise in the terminal: the success line names the
    bot's login. Exit 1 — the admins declined, or the edge did not finish; exit 2 — the confirmation window passed:
    run the same command again once the need stands, or the owner takes the token with `/bot-token <bot>` after a press.
+   Exit 2 naming `/bot add` — this session's role has no bot of its own, and the request is sent by that bot: say so;
+   the owner orders the first bot in the chat with `/bot add`.
 5. Do not invent the role name, do not retry in a loop without being asked, do not edit the connection files by hand.

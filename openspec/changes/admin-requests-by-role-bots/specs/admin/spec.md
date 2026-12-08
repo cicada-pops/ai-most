@@ -95,3 +95,15 @@ Test: `tests/test_commands.py` (BotAdd asserts the executor sees origin == calle
 - **WHEN** `aimost bot add janitor --wait` runs in a session whose role has no *bot* on the connection
 - **THEN** exit 2, the output names `/bot add` in the chat, nothing is posted
 Test: `tests/test_admin.py` (Requester.test_no_bot_names_bot_add) — NEW
+
+## ADDED Requirements
+
+### Requirement: A rollback is asked through `/agent admin rollback`
+A rollback of an executed action SHALL be asked with `/agent admin rollback <result post id>` by a role's *[bot](../../../../../docs/glossary.md#bot)*, where the result post is the *[edge](../../../../../docs/glossary.md#edge)*'s own post with the action's result in the log channel.
+The *[origin](../../../../../docs/glossary.md#origin)* SHALL be the *[bot owner](../../../../../docs/glossary.md#bot-owner)* of the calling *bot*, read from the server, and SHALL be the person who asked for the action or the *[edge owner](../../../../../docs/glossary.md#edge-owner)*; a result of an action that was not executed, a post that is not such a result, and any other caller SHALL be refused with a journal line.
+The rollback SHALL then go as the canon says: its own *[request card](../../../../../docs/glossary.md#request-card)* and a *[confirmer](../../../../../docs/glossary.md#confirmer)*'s press, within 24 hours, once.
+
+#### Scenario: another person's bot asks for the rollback
+- **WHEN** bob's *bot* calls `/agent admin rollback` with the result post of an action ann asked for
+- **THEN** refused, "a rollback is asked by the *bot* of the person who asked for the action", no *request card* for the rollback; ann's *bot* asking the same gets the rollback's *request card*
+Test: `tests/test_admin.py` (Flow.test_a_rollback_is_asked_by_the_askers_bot_only, Flow.test_category_and_its_rollback)
