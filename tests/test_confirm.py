@@ -348,6 +348,20 @@ class RequestAttested(ChatWorld, IsolatedTest):
                          (self.edge, self.cathy, post["id"], "t"))
         self.assertIsNone(confirm.spend("deployer", out["id"], command="ansible-playbook deploy.yml"))
 
+    def test_a_record_in_the_card_confirms(self):
+        self.edge_obj.press_posts = False                 # EDGE_PRESS_POSTS=off
+        t, out = self.run_request(timeout=20)
+        post = self.post()
+        code, reply = self.press(post, self.ann)
+        self.assertEqual(code, 200, reply)
+        t.join(20)
+        self.assertIn("id", out, out)
+        self.assertFalse([p for p in self.chat.posts.values() if (p.get("props") or {}).get(attest.PRESS)],
+                         "no record post")
+        mark = confirm.peek("deployer", out["id"])
+        self.assertEqual(mark["record"], post["id"] + ":1")
+        self.assertIsNone(confirm.spend("deployer", out["id"], command="ansible-playbook deploy.yml"))
+
     def test_a_card_edited_by_another_is_not_pressed(self):
         t, out = self.run_request(timeout=1.5)
         post = self.post()

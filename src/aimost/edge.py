@@ -24,6 +24,8 @@ Environment:
     EDGE_OWNER           login whose bots alone may carry buttons signed with EDGE_SECRET
     EDGE_SLASH_SECRET    key of slash command URLs (falls back to EDGE_SECRET)
     EDGE_OWNER_TTL_S     cache of a bot's owner (300)
+    EDGE_PRESS_POSTS     ``off`` — the record of a press on a card goes into the card's own ``aimost_presses`` instead of a
+                         post in its thread (``on`` by default); a press on a bot's post (the pin) is always a post
     EDGE_RELOAD_S        how often the edge checks its own code and re-executes on change (1; 0 — never)
     EDGE_UNFOLLOW_EVERY_S  period of the /unfollow sweep (900; 0 — no sweep thread)
     EDGE_LOOP            ``off`` — no loop arbiter; EDGE_LOOP_EVERY_S (20), EDGE_LOOP_LIMIT (6), EDGE_LOOP_RENEW_S (6 h),
@@ -104,6 +106,7 @@ class Edge:
         self.card_secret = e.get("EDGE_CARD_SECRET", "")
         self.data_dir = Path(e.get("EDGE_DATA_DIR") or self.keys_file.parent)
         self.owner_ttl = float(e.get("EDGE_OWNER_TTL_S", "300"))
+        self.press_posts = (e.get("EDGE_PRESS_POSTS") or "on").strip().lower() != "off"
         self._conn = {"URL": self.mm_url, "BOT_TOKEN": self.token}
         self._call = call
         self._log = log
@@ -334,14 +337,16 @@ class Edge:
             return 403, {}
         return edgecards.dialog(self, st, body)
 
-    def record_press(self, post_id: str, uid: str, user: str, kind: str, **fields) -> Optional[dict]:
+    def record_press(self, post_id: str, uid: str, user: str, kind: str, props: Optional[dict] = None,
+                     **fields) -> Optional[dict]:
         """Post the record of a press as the edge account, in the thread of the pressed post (spec: edge, "The edge records
         presses next to the server"; ``attest``): the post's id, the pressing user's id from the server's callback, the hash
         of the post's text, the id of its author and — on a card — the bot that asked for it (``requester``), all read from
         the server now, never from the button's context; for a confirmation the command block and the rule line the presser
         saw. A confirmation, an answer, a question about a card or a discussion counts only on a card of the edge account
         itself; the pin's presses — only on a bot's post. None — not recorded: the press is refused ("press again"), nothing
-        else is written."""
+        else is written. With ``EDGE_PRESS_POSTS=off`` and ``props`` (the card's props the caller writes next), a press on
+        a card is recorded in their ``aimost_presses`` instead of a post: the caller's write of the choice carries it."""
         try:
             post = self.api("GET", f"/posts/{post_id}") or {}
             card = attest.card_of(post, self.me())
@@ -363,6 +368,9 @@ class Edge:
                 digest = attest.text_hash(message)
             rec = dict({"post": post["id"], "kind": kind, "user_id": uid, "by": user, "at": _now_ms(), "hash": digest,
                         "author": post.get("user_id") or ""}, **({"requester": card["requester"]} if card else {}), **fields)
+            if card and props is not None and not self.press_posts:
+                props[attest.PRESSES] = list(props.get(attest.PRESSES) or []) + [rec]
+                return rec
             out = {"channel_id": post["channel_id"], "root_id": post.get("root_id") or post["id"],
                    "message": f"🔒 press recorded: @{user} · {kind}", "props": {attest.PRESS: rec}}
             self.api("POST", "/posts", out)

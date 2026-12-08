@@ -503,7 +503,7 @@ def _press_confirm(edge: "Edge", post: dict, props: dict, ctx: dict, uid: str, u
                                        "Write your opinion in the thread."}
     if props.get(P("confirm")):
         return 200, {"ephemeral_text": ANSWERED}
-    rec = edge.record_press(post["id"], uid, user, "confirm", id=ctx["id"], answer=ctx["answer"])
+    rec = edge.record_press(post["id"], uid, user, "confirm", props, id=ctx["id"], answer=ctx["answer"])
     if not rec:
         return 200, {"ephemeral_text": NOT_RECORDED}
     done = {"answer": ctx["answer"], "by": user, "user_id": uid, "id": ctx["id"], "at": rec["at"]}
@@ -517,7 +517,7 @@ def _press_discuss(edge: "Edge", post: dict, props: dict, uid: str, user: str):
     dm = dict(props.get(P("discuss")) or {})
     if uid in dm:
         return 200, {"ephemeral_text": "The discussion is already open — in your DM with the session's bot."}
-    rec = edge.record_press(post["id"], uid, user, "discuss")
+    rec = edge.record_press(post["id"], uid, user, "discuss", props)
     if not rec:
         return 200, {"ephemeral_text": NOT_RECORDED}
     dm[uid] = {"at": rec["at"], "by": user}
@@ -528,7 +528,7 @@ def _press_discuss(edge: "Edge", post: dict, props: dict, uid: str, user: str):
 
 def _press_decline(edge: "Edge", post: dict, props: dict, spec: dict, meta: dict, uid: str, user: str):
     from .edge import NOT_RECORDED
-    rec = edge.record_press(post["id"], uid, user, "answer", declined=True)
+    rec = edge.record_press(post["id"], uid, user, "answer", props, declined=True)
     if not rec:
         return 200, {"ephemeral_text": NOT_RECORDED}
     props["attachments"] = []
@@ -584,7 +584,7 @@ def _press_part(edge: "Edge", post: dict, props: dict, spec: dict, meta: dict, c
             raise ValueError
     except (KeyError, ValueError, TypeError):
         return 200, {"ephemeral_text": NOT_RECORDED}
-    rec = edge.record_press(post["id"], uid, user, "answer", part=str(n), option=m)
+    rec = edge.record_press(post["id"], uid, user, "answer", props, part=str(n), option=m)
     if not rec:
         return 200, {"ephemeral_text": NOT_RECORDED}
     _answered(edge, post, props, spec, meta, str(n), {"option": m}, uid, user, rec)
@@ -631,8 +631,10 @@ def dialog(edge: "Edge", st: dict, body: dict):
             return 200, {"errors": {"question": f"only {', '.join('@' + x for x in to)} may ask about this card"}}
         if not text:
             return 200, {"errors": {"question": "empty question"}}
-        if not edge.record_press(post_id, uid, user, "question", text=text):
+        if not edge.record_press(post_id, uid, user, "question", props, text=text):
             return 200, {"errors": {"question": NOT_RECORDED}}
+        if not edge.press_posts:
+            write(edge, post_id, None, props)          # the record in the card is the only change a question makes
         return 200, {}
     spec = props.get(P("ask")) or {}
     if not spec:
@@ -648,7 +650,7 @@ def dialog(edge: "Edge", st: dict, body: dict):
     if not text:
         return 200, {"errors": {"answer": "empty answer"}}
     part = str(st["part"])
-    rec = edge.record_press(post_id, uid, user, "answer", part=part, text=text)
+    rec = edge.record_press(post_id, uid, user, "answer", props, part=part, text=text)
     if not rec:
         return 200, {"errors": {"answer": NOT_RECORDED}}
     _answered(edge, post, props, spec, meta, part, {"text": text}, uid, user, rec)

@@ -77,6 +77,9 @@ The card is a post of the [edge account](glossary.md#edge-account), never of the
 When the wait ends with a press, `aimost confirm --json` prints who pressed — the login and id from the edge account's record, never from the card — so a tool that runs a step of a particular person checks it was that person; `--to` only mentions.
 With the edge down, the confirmation is refused with exit code 3 before anything is shown to the owner.
 The edge records the press as a post of its own account in the card's thread, with the pressing user's id taken from the chat server's callback, and the bridge, which reads that record from the server, writes a mark with a fresh id that names the record.
+Where the edge runs with `EDGE_PRESS_POSTS=off`, the record goes into the card itself instead — its own list `aimost_presses`, written in the same change that shows the choice — and the thread gets no "🔒 press recorded" line; the record is as trusted, because no role's bot can change the edge account's card, and the bridge reads records from both places, never from a list on anyone else's post.
+Turn the setting off only after the bridges of the server run a release after 0.2.1: an older bridge reads only record posts and takes the presses as missing.
+The buttons of the pin "Waiting for you" sit on a bot's post, so their presses keep a post.
 A property of the card, a typed "yes" and a reaction never confirm: only the edge's record of a button press does.
 The session repeats the command with `AIMOST_CONFIRM=<id>` in front, and before the command runs the hook reads the record from the server again.
 The card shows the `commands` of the spec in a code block, so the owner sees what will run.
