@@ -27,6 +27,9 @@ What only a model turn can show is a probe question (P1–P10), answered by grou
 - Codex runs its commands through a login shell, which rebuilds `PATH`: a `PATH` set only in the environment of the Codex process does not reach the session's commands, and the first answer failed with `aimost: command not found` until `aimost` stood in a directory of the login `PATH`.
   `aimost setup --codex` checks that `aimost` resolves in a login shell (`bash -lc 'command -v aimost'`) and names the fix where it does not.
 
+- In the desktop app (its Codex view, `gpt-6.2-sol`), once the hooks were trusted, a turn the person started with an unrelated prompt received the waiting chat event as developer context, and the model answered the person and left the event alone; the post still got ✅.
+  A Stop continuation reaches the model as a prompt (P2), which a wake-by-prompt already shows the model acts on; whether the inbox hook should hand events of an *owner*'s turn on `Stop` rather than on `UserPromptSubmit` for Codex is open question Q4.
+
 ## What the seam already gives
 
 The facts the guards read — `WRITE_TOOLS`, `READ_TOOLS`, `role_of`, `turn_origin`, `refuse` — live in `src/aimost/adapters/codex.py`, the hook command takes `--harness`, the peer guard runs on every tool and refuses an unlisted one in a peer turn, and the *owner* extends the read list in `<config>/peer-tools`.
@@ -128,3 +131,4 @@ The setup writes the handler with `additionalContextLimit` `0`, since a batch cu
 - Q1. Decided 07.12: `--remove` does not refuse: it removes the *bridge*'s block and names, by their position, the *owner*'s groups that follow it and will need to be trusted again in `/hooks`.
 - Q2. Decided 07.12: `--check` reads `hooks.state` where the Python it runs on can read TOML (3.11 and later) and tells trusted from untrusted; elsewhere it says it cannot tell and names `/hooks`.
 - Q3. Decided 07.12: a turn the dispatcher's wake prompt started is labelled `unknown`, so the marks decide it, as today.
+- Q4. Open (the stand, 08.12): in a turn the *owner* started, Codex may answer the prompt and leave the events handed on `UserPromptSubmit` alone; handing them on that turn's `Stop` instead, as a continuation the model reads as a prompt, would make them a request of their own — at the cost of one more model step per such turn.
