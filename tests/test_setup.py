@@ -529,13 +529,26 @@ class CodexCheck(IsolatedTest):
     def hooks(self):
         return json.loads((self.home / "hooks.json").read_text())
 
+    def codex_role(self):
+        (self.tmp / "wake.list").write_text('version = 1\n\n[[entry]]\nname = "cx"\nadapter = "codex"\n')
+
     def test_missing_block(self):
+        self.codex_role()
         bad, out = self.lines()
         self.assertEqual(bad, 1)
         self.assertTrue(any("✗" in x and "aimost setup --codex" in x for x in out), out)
         out2 = []
         firstrun.check(out=out2.append)
         self.assertTrue(any("aimost setup --codex" in x for x in out2), "the first-run check carries the Codex lines")
+
+    def test_missing_block_without_a_codex_role_is_not_a_fault(self):
+        (self.tmp / "wake.list").write_text('version = 1\n\n[[entry]]\nname = "cl"\n')
+        bad, out = self.lines()
+        self.assertEqual(bad, 0, out)
+        self.assertTrue(any("✓" in x and "no role of the wake list runs on it" in x for x in out), out)
+        os.environ["AIMOST_DEFAULT_ADAPTER"] = "codex"
+        self.addCleanup(os.environ.pop, "AIMOST_DEFAULT_ADAPTER", None)
+        self.assertEqual(self.lines()[0], 1, "an unlisted role may run on Codex: the hooks are needed")
 
     def test_no_codex(self):
         os.environ["AIMOST_CODEX_BIN"] = str(self.tmp / "no-codex")
@@ -547,6 +560,7 @@ class CodexCheck(IsolatedTest):
         self.assertFalse([x for x in out2 if "codex" in x.lower() and "adapter" not in x], out2)
 
     def test_codex_home_alone_is_codex(self):
+        self.codex_role()
         os.environ["AIMOST_CODEX_BIN"] = str(self.tmp / "no-codex")
         bad, out = self.lines()
         self.assertEqual(bad, 1)

@@ -22,6 +22,7 @@ from itenv import IT, requires_mattermost
 
 from aimost import (askstore, cli_bot, commands, connections, dispatch, heartbeat, hours, inbox, link, linkctx, paths,
                     prefixsuggest, services, trace)
+from aimost import attest
 from aimost import mattermost as mm
 from aimost_admin import request
 
@@ -278,6 +279,30 @@ class EdgeCards(IsolatedTest):
     def test_the_same_shape_from_another_author_is_an_ordinary_post(self):
         x, seen = self.feed(self.card(author="H1"))
         self.assertEqual(seen, [], "a person's post with the property is not a card")
+
+
+class EdgeStatusLine(IsolatedTest):
+    """(delivery) the edge's status line of an admin request is the edge's service line: no role is woken by it and no
+    peer mark is set — the asking bot reads it through the API."""
+
+    CH = {"type": "O", "name": "ops"}
+
+    def line(self, author="EDGE"):
+        return {"id": "S1", "user_id": author, "channel_id": "C", "root_id": "R0", "message": "🛠 posts-delete — waiting",
+                "create_at": 10, "update_at": 10,
+                "props": {"aimost_admin_status": {"card": "K1", "result": "waiting", "until": 99}}}
+
+    def test_the_edges_status_line_is_not_a_message(self):
+        x = fake_link()
+        x.relevant = mock.Mock(side_effect=AssertionError("a status line must not be routed"))
+        x.on_post(self.line(), "deployer", {"since": 0, "seen": []}, self.CH, 0)
+        x.relevant.assert_not_called()
+
+    def test_only_the_edges_line_is_a_status_line(self):
+        self.assertTrue(attest.is_status_post(self.line(), "EDGE"))
+        self.assertTrue(attest.is_edge_post(self.line(), "EDGE"), "not a person taking part in the thread")
+        self.assertFalse(attest.is_status_post(self.line(author="H1"), "EDGE"), "a person's post of the same shape")
+        self.assertFalse(attest.is_status_post(self.line(), ""))
 
 
 class Trace(IsolatedTest):

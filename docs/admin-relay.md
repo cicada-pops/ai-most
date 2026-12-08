@@ -194,7 +194,7 @@ sequenceDiagram
     A->>E: /agent admin #60;post id#62; (in that DM)
     E->>E: checks: a bot, its own post, 60 s, once, a member of place — origin = its bot owner
     E->>L: the request and its request card (dry run, buttons)
-    E->>T: status line: waiting for ✅ until HH:MM, link to the card
+    E->>T: status line: waiting for ✅ until N min (until HH:MM UTC), link to the card
     E-->>A: request card id, status line id
     A->>D: delete the request post
     Note over L: a confirmer presses ✅ (one action, 15 min)

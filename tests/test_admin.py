@@ -148,8 +148,10 @@ class Flow(World):
         ctx = card["props"]["attachments"][0]["actions"][0]["integration"]["context"]
         until = (ctx["at"] + executor.TTL_S) * 1000
         self.assertEqual(line["props"][P("admin_status")], {"card": card["id"], "result": "waiting", "until": until})
-        hhmm = time.strftime("%H:%M", time.localtime(until / 1000))
-        self.assertEqual(line["message"], f"🛠 posts-delete — waiting for ✅ until {hhmm}: https://chat.test/t/pl/{card['id']}")
+        hhmm = time.strftime("%H:%M", time.gmtime(until / 1000))
+        mins = executor.TTL_S // 60
+        self.assertRegex(line["message"], rf"^🛠 posts-delete — waiting for ✅ for ({mins}|{mins - 1}) min \(until {hhmm} UTC\): "
+                                          rf"https://chat.test/t/pl/{card['id']}$", "the term both ways: the edge's zone is UTC")
         self.assertIn(pid, self.c.posts, "the edge deletes no post it did not write: the asking bot deletes its own")
         self.press()
         line = self.c.posts[line["id"]]

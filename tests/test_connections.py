@@ -69,6 +69,30 @@ class OwnConnection(Conf):
         self.assertIsNone(cn.own_connection("stranger"))
 
 
+class AskingConnection(Conf):
+    """Without --via a role's request goes through the connection where the asking role has its bot, not merely the
+    machine's default (a default server where the role has no bot sent ``bot add`` there, 09.12)."""
+
+    def setUp(self):
+        super().setUp()
+        self.conn("home", SESSIONS="asker,both")
+        self.conn("work", SESSIONS="other,both")
+        self.botfile("home", "asker")
+        self.botfile("home", "both")
+        self.botfile("work", "both")
+        self.default("work")
+
+    def test_the_server_where_the_role_has_its_bot(self):
+        self.assertEqual(cn.asking_name("asker"), "home", "the default has no bot of the role")
+
+    def test_the_default_when_the_role_has_a_bot_there(self):
+        self.assertEqual(cn.asking_name("both"), "work")
+
+    def test_the_default_without_a_role_or_a_bot(self):
+        self.assertEqual(cn.asking_name(""), "work")
+        self.assertEqual(cn.asking_name("stranger"), "work")
+
+
 class Admission(Conf):
     def test_names_patterns_star_exclude(self):
         c = {"NAME": "w", "SESSIONS": "a, review-*", "EXCLUDE": "review-bad"}

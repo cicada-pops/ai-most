@@ -40,6 +40,7 @@ command exits 2 and names ``/bot add`` in the chat, the way to a machine's first
 ``/bot-token <bot>``, puts it into the token file and runs ``--admit`` — or after a retire runs ``rm --forget``.
 ``--enable`` enables only a bot of the edge owner. A retry is safe. A retired bot is disabled — the server's delete
 (Mattermost 12 has no delete over REST): the account and its posts stay. A retired role keeps its inbox and its threads.
+Without ``--via`` the connection is the one where the asking role has its own bot, else the machine's default.
 Exit codes: 1 the role already has a bot, 2 usage, 3 no token received / the chat refused the write,
 4 the name is a person's account, 5 the team refused the bot, 6 ``--owner`` is not a person,
 7 the name is a bot owned by someone else. ``rm`` also exits 2 for a role whose bot lost its prefix (use ``--shared``). With ``--wait``: 1 the admins declined or the edge did not finish,
@@ -59,9 +60,14 @@ import sys
 import time
 from typing import List
 
-from . import botadmin, confirm, connections, mattermost
+from . import botadmin, confirm, connections, inbox, mattermost
 
 POLL_S = 3       # how often --wait looks at the status line
+
+
+def _default_via() -> str:
+    """Without ``--via``: the connection where this session's role has its own bot (the one that asks), else the default."""
+    return connections.asking_name(inbox.session_name()) or ""
 
 
 def _err(msg: str, code: int) -> int:
@@ -78,7 +84,7 @@ def main(argv: List[str]) -> int:
         print(__doc__)
         return 2
     role, rest = argv[1], argv[2:]
-    o = {"desc": "", "owner": "", "prefix": "", "via": connections.default_name() or "", "timeout": ""}
+    o = {"desc": "", "owner": "", "prefix": "", "via": _default_via(), "timeout": ""}
     shared, chans, enable, admit, wait = False, [], False, False, False
     while rest:
         a = rest[0]
@@ -167,7 +173,7 @@ def _rm(argv: List[str]) -> int:
         print(__doc__)
         return 2
     role, rest = argv[1], argv[2:]
-    o = {"prefix": "", "via": connections.default_name() or ""}
+    o = {"prefix": "", "via": _default_via()}
     shared, forget_only = False, False
     while rest:
         a = rest[0]
@@ -318,7 +324,7 @@ def _rename(argv: List[str]) -> int:
     if any(a in ("-h", "--help") for a in argv):
         print(__doc__)
         return 2
-    o = {"prefix": "", "via": connections.default_name() or "", "owner-id": ""}
+    o = {"prefix": "", "via": _default_via(), "owner-id": ""}
     shared = apply = local = every = drop = False
     rest, vals = argv[1:], []
     while rest:
