@@ -1131,6 +1131,10 @@ class PostDelete(IsolatedTest):
                 time.sleep(0.4)
             raise AssertionError("never happened: " + what)
 
+        # the stand's server keeps API post deletion off; the executor refuses a permanent delete then — turn it on here
+        was = ((self.call(owner, "GET", "/config")[1] or {}).get("ServiceSettings") or {}).get("EnableAPIPostDeletion")
+        self.assertEqual(self.call(owner, "PUT", "/config/patch", {"ServiceSettings": {"EnableAPIPostDeletion": True}})[0], 200)
+        self.addCleanup(self.call, owner, "PUT", "/config/patch", {"ServiceSettings": {"EnableAPIPostDeletion": bool(was)}})
         a = self.call(owner, "POST", "/posts", {"channel_id": agents, "message": f"oops {self.sfx} a"})[1]["id"]
         b = self.call(owner, "POST", "/posts", {"channel_id": agents, "message": f"oops {self.sfx} b"})[1]["id"]
         _, hidden = self.call(owner, "POST", "/channels", {"team_id": self.team, "name": f"hid{self.sfx}",
