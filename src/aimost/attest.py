@@ -39,6 +39,7 @@ from . import mattermost, paths
 from .names import P
 
 PRESS = P("press")
+PRESSES = P("presses")              # a card's own list of press records (EDGE_PRESS_POSTS=off)
 CARD = P("card")                    # props of a card the edge account published (below)
 CARD_REQUEST = P("card_request")    # props of the post a bot writes to ask the edge for a card
 _CACHE: Dict[tuple, str] = {}        # (connection, login, remembered id) → the id the server confirmed; this process only
@@ -124,7 +125,8 @@ def resolve_edge(conn: dict, call: Callable[[str, str], object]) -> str:
 def records(posts: Iterable[dict], edge: str, post_id: str) -> List[dict]:
     """The attested presses of a post among the posts of its thread: those authored by the edge account (its id), whose
     ``aimost_press`` names the post; oldest first. Each is the record's content plus ``record`` (the record post's id) and
-    ``record_at`` (the server's time of it, ms). Nothing is attested without an edge id."""
+    ``record_at`` (the server's time of it, ms). A card of the edge account adds the records of its own list (``in_card``).
+    Nothing is attested without an edge id."""
     out = []
     if not edge:
         return out
@@ -134,7 +136,19 @@ def records(posts: Iterable[dict], edge: str, post_id: str) -> List[dict]:
         rec = (x.get("props") or {}).get(PRESS)
         if isinstance(rec, dict) and rec.get("post") == post_id:
             out.append(dict(rec, record=x.get("id"), record_at=x.get("create_at") or 0))
+        if x.get("id") == post_id and card_of(x, edge):
+            out += in_card(x)
     return sorted(out, key=lambda r: (r["record_at"], r["record"] or ""))
+
+
+def in_card(card: dict) -> List[dict]:
+    """The records an edge card keeps in its own ``aimost_presses`` (EDGE_PRESS_POSTS=off), as ``records`` gives them: the
+    id ``<card>:<n>`` (n from 1) and the edge's ``at`` as the time. The caller has checked that the edge wrote the post."""
+    lst = (card.get("props") or {}).get(PRESSES)
+    if not isinstance(lst, list):
+        return []
+    return [dict(r, record=f"{card['id']}:{n}", record_at=r.get("at") or 0) for n, r in enumerate(lst, 1)
+            if isinstance(r, dict) and r.get("post") == card["id"]]
 
 
 def thread_of(call: Callable[..., object], post_id: str) -> List[dict]:

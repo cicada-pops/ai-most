@@ -9,7 +9,7 @@ A pin press is on a *bot*'s post, which the *bot* may change, so it keeps its po
 
 ### D2. One write
 The entry is added in the patch that already writes the displayed choice (`aimost_answers`, `aimost_confirm`), so the *card* never shows a choice without its record or the reverse.
-The *[edge](../../../docs/glossary.md#edge)* reads the props fresh, appends, patches, and keeps the returned `edit_at`, under one lock per *card*: two presses at once append both.
+The *[edge](../../../docs/glossary.md#edge)* reads the props fresh, appends, patches, and keeps the returned `edit_at`; the *edge* serves one request at a time, so two presses at once are two writes in a row and both entries stay.
 
 ### D3. Ids and time
 A record post's id and `create_at` come from the server; an entry has neither, so its id is `<card post id>:<n>` and its time is the *edge*'s `at`.

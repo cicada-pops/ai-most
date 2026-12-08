@@ -116,7 +116,7 @@ def on_post(conn: dict, post: dict, who: Optional[str] = None, force: bool = Fal
     their request, count; ``force`` — look at the records although the props show no mark (a question about a card leaves
     only a record)."""
     props = post.get("props") or {}
-    if not force and not any(props.get(k) for k in MARK_PROPS):
+    if not force and not any(props.get(k) for k in MARK_PROPS + (attest.PRESSES,)):   # a card's own records, too
         return
     ctx = context(conn)
     if not ctx.bots:

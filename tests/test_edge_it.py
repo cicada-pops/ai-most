@@ -97,6 +97,42 @@ class RealEdge(unittest.TestCase):
         again = self.call("GET", f"/posts/{post['id']}")
         self.assertNotIn("2", again["props"]["aimost_answers"])
 
+    def test_a_press_without_a_record_post(self):
+        """EDGE_PRESS_POSTS=off on the real server: the record goes into the card, no post appears in its thread, and the
+        edge's own write leaves the card pressable (an edge of this test's own, beside the stand's)."""
+        import tempfile
+        from aimost import attest, edge as edgemod, edgecards
+        with tempfile.TemporaryDirectory() as td:
+            e = edgemod.Edge(env={"EDGE_MM_URL": IT["AIMOST_IT_URL"], "EDGE_BOT_TOKEN": IT["AIMOST_IT_EDGE_TOKEN"],
+                                  "EDGE_MASTER": IT["AIMOST_IT_EDGE_MASTER"], "EDGE_PUBLIC": self.public,
+                                  "EDGE_KEYS_FILE": f"{td}/edge-keys.json", "EDGE_PRESS_POSTS": "off"})
+            spec = {"context": "deploy?", "to": ["owner"],
+                    "parts": [{"title": "now?", "text": "", "options": ["yes", "no"]},
+                              {"title": "notify?", "text": "", "options": ["yes", "no"]}]}
+            payload = {"kind": "ask", "q": "ask-" + uuid.uuid4().hex[:8], "spec": spec, "to": ["owner"], "mention": [],
+                       "ask_button": False}
+            req = self.call("POST", "/posts", {"channel_id": self.channel, "message": "card request",
+                                               "props": {"agent": "deployer", attest.CARD_REQUEST: payload}})
+            form = {"user_id": self.bot_id, "user_name": "deployer", "team_id": IT["AIMOST_IT_TEAM_ID"],
+                    "channel_id": self.channel, "root_id": "", "text": f"card {req['id']}"}
+            code, r = e.handle(f"/agent?k={e.slash_key('agent')}", urllib.parse.urlencode(form).encode())
+            self.assertEqual(code, 200, r)
+            card_id = r["text"].split()[-1]
+            card = self.call("GET", f"/posts/{card_id}")
+            for part in (1, 2):
+                ctx = {"q": payload["q"], "part": part, "option": 1, "card": card["props"]["aimost_card"]["nonce"]}
+                ctx["csig"] = edgecards.sign(e, ctx)
+                code, r = e.handle_action({"user_id": IT["AIMOST_IT_USER_ID_OWNER"], "post_id": card_id,
+                                           "trigger_id": "T", "context": ctx})
+                self.assertEqual((code, r), (200, {}), f"part {part}")
+            th = self.call("GET", f"/posts/{card_id}/thread")
+            self.assertEqual([x for x in th["posts"].values() if (x.get("props") or {}).get("aimost_press")], [],
+                             "no record post")
+            recs = attest.records(th["posts"].values(), IT["AIMOST_IT_EDGE_BOT_ID"], card_id)
+            self.assertEqual([(r["record"], r["part"], r["user_id"]) for r in recs],
+                             [(card_id + ":1", "1", IT["AIMOST_IT_USER_ID_OWNER"]),
+                              (card_id + ":2", "2", IT["AIMOST_IT_USER_ID_OWNER"])])
+
     def test_a_card_a_bot_drew_is_not_pressed_on(self):
         from aimost import confirm
         spec = {"do": "restart", "why": "w", "steps": ["s"], "keeps": "k", "rollback": "r", "commands": [], "merges": []}

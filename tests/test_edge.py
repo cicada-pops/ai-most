@@ -453,6 +453,46 @@ class PressRecords(World):
         self.assertEqual(self.mm.posts["PA"]["props"]["aimost_waiting_drop"]["ask-9"]["at"], recs[1]["at"])
 
 
+    def test_a_record_in_the_card_when_posts_are_off(self):
+        e = self.edge(EDGE_PRESS_POSTS="off")
+        self.mm.posts["CA"]["message"] = "deploy?"
+        self.press(e, "CA", {"q": "ask-1", "part": 1, "option": 2}, user="UA")
+        self.assertEqual(self.records(), [], "no post in the thread")
+        props = self.mm.posts["CA"]["props"]
+        (rec,) = props["aimost_presses"]
+        self.assertEqual((rec["post"], rec["kind"], rec["part"], rec["option"], rec["user_id"], rec["requester"]),
+                         ("CA", "answer", "1", 2, "UA", "BA"))
+        self.assertEqual(props["aimost_answers"]["1"]["at"], rec["at"], "the choice and its record in one write")
+        self.press(e, "CA", {"q": "ask-1", "part": 2, "option": 1}, user="UA")
+        self.assertEqual([r["part"] for r in self.mm.posts["CA"]["props"]["aimost_presses"]], ["1", "2"])
+        recs = attest.records(self.mm.posts.values(), "uEDGE", "CA")
+        self.assertEqual([r["record"] for r in recs], ["CA:1", "CA:2"])
+
+    def test_a_confirmation_and_a_question_about_a_card_with_posts_off(self):
+        e = self.edge(EDGE_PRESS_POSTS="off")
+        st = {"post_id": "CA", "q": "ask-1", "agent": "deployer", "card": "n1", "kind": "ask-about"}
+        st["sig"] = e.state_sig(st)
+        code, r = e.handle_dialog({"state": json.dumps(st), "user_id": "UA", "submission": {"question": "why?"}})
+        self.assertEqual((code, r), (200, {}))
+        self.confirm_card()
+        self.press(e, "CA", self.confirm_ctx(), user="UA")
+        self.assertEqual(self.records(), [])
+        kinds = [(r["kind"], r.get("text") or r.get("answer")) for r in self.mm.posts["CA"]["props"]["aimost_presses"]]
+        self.assertEqual(kinds, [("question", "why?"), ("confirm", "yes")])
+        self.assertTrue(self.mm.posts["CA"]["props"]["aimost_confirm"])
+
+    def test_the_card_stays_pressable_after_its_own_record(self):
+        e = self.edge(EDGE_PRESS_POSTS="off")
+        self.press(e, "CA", {"q": "ask-1", "part": 1, "option": 1})
+        code, r = self.press(e, "CA", {"q": "ask-1", "part": 2, "option": 1})
+        self.assertEqual((code, r), (200, {}), "the edge's own write left the card unedited")
+
+    def test_a_pin_press_is_posted_with_posts_off(self):
+        e = self.edge(EDGE_SECRET="s3", EDGE_PRESS_POSTS="off")
+        self.press(e, "PA", {"kind": "waiting-drop", "q": "ask-9", "asker": "devops", "secret": "s3"})
+        self.assertEqual([r["props"][attest.PRESS]["kind"] for r in self.records()], ["waiting-drop"])
+        self.assertNotIn("aimost_presses", self.mm.posts["PA"]["props"])
+
 CONFIRM_SPEC = {"do": "deploy api", "why": "asked", "steps": ["one"], "keeps": "data", "rollback": "undo",
                 "mrs": [], "merges": [], "commands": ["ansible-playbook deploy.yml"]}
 ASK_SPEC = {"context": "c", "to": ["bob"], "parts": [{"title": "p1", "text": "", "options": ["yes", "no"]}]}

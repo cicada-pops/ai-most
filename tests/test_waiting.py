@@ -880,6 +880,14 @@ class QuestionButton(ChatWorld, IsolatedTest):
         waiting.on_post(self.conn(), json.loads(json.dumps(self.chat.posts[pid])), force=True)
         self.assertEqual(self.events(), [], "once")
 
+    def test_a_question_kept_in_the_card_reaches_the_session_without_force(self):
+        pid = self.question(card=True)
+        rec = {"post": pid, "kind": "question", "text": "which hosts?", "user_id": self.ann, "by": "ann", "at": 5}
+        self.chat.posts[pid]["props"]["aimost_presses"] = [rec]            # EDGE_PRESS_POSTS=off: the card changed
+        waiting.on_post(self.conn(), json.loads(json.dumps(self.chat.posts[pid])))
+        (e,) = self.events()
+        self.assertEqual((e["kind"], e["text"]), ("question", "which hosts?"))
+
     def test_a_stranger_may_not_ask(self):
         pid = self.question(card=True)
         self.press_record(pid, "question", uid=self.eve, text="which hosts?")

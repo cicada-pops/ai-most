@@ -29,6 +29,16 @@ class Records(ChatWorld, IsolatedTest):
         self.assertEqual([(r["option"], r["user_id"]) for r in got], [(1, self.ann)])
         self.assertEqual(self.chat.posts[got[0]["record"]]["user_id"], self.edge)
 
+    def test_a_press_list_on_a_bot_post_is_not_a_record(self):
+        pid = self.question(card=False)                                   # drawn by the role's bot itself
+        rec = {"post": pid, "kind": "answer", "part": "1", "option": 1, "user_id": self.ann, "at": 1}
+        self.chat.posts[pid]["props"]["aimost_presses"] = [rec]           # the bot's own post: it may write anything
+        self.assertEqual(self.presses(pid), [])
+        self.chat.posts[pid]["user_id"] = self.edge                       # the edge's post, but not a card
+        self.assertEqual(self.presses(pid), [])
+        self.chat.posts[pid]["props"]["aimost_card"] = {"kind": "ask", "q": "q1", "requester": self.bot}
+        self.assertEqual([(r["record"], r["user_id"]) for r in self.presses(pid)], [(pid + ":1", self.ann)])
+
     def test_a_record_names_one_post_and_no_edge_id_attests_nothing(self):
         a, b = self.question(), self.question()
         self.press_record(a, "answer", part="1", option=1)
