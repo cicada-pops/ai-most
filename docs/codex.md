@@ -69,6 +69,8 @@ Codex's own flags go into `--args`, one per occurrence (for example `--args -s -
 - A post of the owner to the role's bot: 📬 → 👀, the session resumed, answered in the thread, asked a question with buttons, and the owner's press woke it again with the answer.
 - A hook's `Stop` answer `decision: block` continues the turn under the same turn id; the continuation fires no `UserPromptSubmit`.
 - In the desktop app the bridge's hooks were listed under Settings → Hooks, untrusted and switched off, until "Trust all".
+- In the desktop app, once trusted, the `UserPromptSubmit` hook of a turn the person started handed the waiting chat event to the session (📬 → 👀 → 🔨 → ✅ on the post); `gpt-6.2-sol` answered the person's own prompt and did not act on the event, so nothing came back to the thread.
+  The ✅ says the turn that received the event ended, not that the event was answered: in the app, write to the session about the chat event, or let the bridge resume it.
 
 ## Not yet verified
 
