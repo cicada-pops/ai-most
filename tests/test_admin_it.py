@@ -1094,3 +1094,53 @@ class UserInvite(IsolatedTest):
         self.assertTrue(any(f"@{b}" in n for n in notes) and not any(f"@{a}" in n for n in notes), notes)
         for pw in list(passwords.values()) + [new]:
             self.assertNotIn(pw, json.dumps(log_posts()))
+
+
+@unittest.skipUnless(IT.get("AIMOST_IT_EDGE_BOT_ID"), "no edge on the stand — re-run tests/integration/edge-up.sh")
+class PostDelete(IsolatedTest):
+    """``/post delete`` over the stand with no bridge process (commands spec): a named person asks, the edge forms the
+    request and the card, the confirmer presses as the chat server does, and the posts are gone; a post of a channel the
+    asker is not in is refused with the words a missing post gets."""
+
+    setUp, call, cleanup, revoke = UserInvite.setUp, UserInvite.call, UserInvite.cleanup, UserInvite.revoke
+
+    def test_deletion_on_a_real_server(self):
+        col, owner = IT["AIMOST_IT_TOKEN_COLLEAGUE"], self.admin
+        agents = IT["AIMOST_IT_CHANNEL_AGENTS"]
+
+        def cmd(token, text):
+            return (self.call(token, "POST", "/commands/execute", {"channel_id": agents, "command": text})[1] or {}).get("text", "")
+
+        def log_posts():
+            return list(self.call(owner, "GET", f"/channels/{IT['AIMOST_IT_ADMIN_CHANNEL']}/posts?per_page=200")[1]["posts"].values())
+
+        def wait(what, ok, timeout=25):
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                got = ok()
+                if got:
+                    return got
+                time.sleep(0.4)
+            raise AssertionError("never happened: " + what)
+
+        a = self.call(owner, "POST", "/posts", {"channel_id": agents, "message": f"oops {self.sfx} a"})[1]["id"]
+        b = self.call(owner, "POST", "/posts", {"channel_id": agents, "message": f"oops {self.sfx} b"})[1]["id"]
+        _, hidden = self.call(owner, "POST", "/channels", {"team_id": self.team, "name": f"hid{self.sfx}",
+                                                           "display_name": f"hid{self.sfx}", "type": "P"})
+        self.addCleanup(self.call, owner, "DELETE", f"/channels/{hidden['id']}")
+        h = self.call(owner, "POST", "/posts", {"channel_id": hidden["id"], "message": "hidden words"})[1]["id"]
+        site = (self.call(owner, "GET", "/config/client?format=old")[1] or {}).get("SiteURL", "").rstrip("/")
+        self.assertIn("not open to you", cmd(IT["AIMOST_IT_TOKEN_OUTSIDER"], f'/post delete {a} "spam"'))
+        self.assertEqual(cmd(col, f'/post delete {h} "spam"'), cmd(col, f'/post delete {"z" * 26} "spam"'),
+                         "a hidden post and a missing one get the same words")
+        first = f"{site}/{IT['AIMOST_IT_TEAM']}/pl/{a}" if site else a
+        out = cmd(col, f'/post delete {first} {b} "pasted by mistake"')
+        m = re.search(r"request `([a-z0-9]{26})`", out)
+        self.assertTrue(m, out)
+        rid = m.group(1)
+        self.assertEqual(self.call(owner, "GET", f"/posts/{a}")[0], 200, "nothing is deleted before the press")
+        card = wait("the card", lambda: next(
+            (p for p in log_posts() if (p.get("props") or {}).get(executor.CONFIRM, {}).get("post") == rid), None))
+        self.assertIn("colleague", card["message"])
+        self.assertEqual(self.call(owner, "POST", f"/posts/{card['id']}/actions/adminyes", {})[0], 200)
+        wait("the posts gone", lambda: all(self.call(owner, "GET", f"/posts/{x}")[0] == 404 for x in (a, b)))

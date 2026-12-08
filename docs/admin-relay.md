@@ -170,6 +170,11 @@ aimost bot rm <role>                              # retire: revoke tokens → di
 From a Claude Code session: `/new-bot <role> — <what it does>` runs the `--wait` line and reports in the thread.
 For a bot of another person (`--owner`) nobody issues a token automatically — that person, the bot owner, takes `/bot-token` by hand.
 
+People ask from the chat too, with no machine: `/bot add`, `/bot prefix`, `/user invite` and `/post delete <link or post id>… "<why>"`.
+The edge forms the request itself, with the caller the server names as its origin, and the confirmer presses ✅ on the same request card.
+Who may ask for what is `EDGE_ADMIN_ORIGINS` in the edge's config, for example `posts-delete=alice|bob;user-invite=alice` (by default only `EDGE_OWNER` asks).
+`/post delete` asks to delete posts — anyone's, at most 100, deleted for good with a copy in the edge's state; the asker must be a member of the channel of every post, and a post they cannot read is answered as missing.
+
 ```mermaid
 ---
 title: A bot for a new role through the admin relay

@@ -71,7 +71,7 @@ class Registry(Base):
                                ("agent", "who"): "edge", ("agent", "waiting"): "bridge", ("agent", "mute"): "bridge",
                                ("agent", "follow"): "bridge", ("agent", "mode"): "bridge", ("agent", "hours"): "bridge",
                                ("agent", "ask"): "session", ("agent", "card"): "edge", ("bot", "add"): "edge", ("bot", "prefix"): "edge",
-                               ("user", "invite"): "edge"})
+                               ("user", "invite"): "edge", ("post", "delete"): "edge"})
 
     def test_help_lists_only_what_the_caller_may_use(self):
         self.mm.user("UH", "nobots")
@@ -94,7 +94,7 @@ class Registry(Base):
 
     def test_registration_urls_are_keyed(self):
         regs = {r["trigger"]: r for r in commands.registration("edge:1", "sl4sh", "T")}
-        self.assertEqual(sorted(regs), ["agent", "bot", "bot-token", "unfollow", "user"])
+        self.assertEqual(sorted(regs), ["agent", "bot", "bot-token", "post", "unfollow", "user"])
         self.assertEqual(regs["agent"]["url"], f"http://edge:1/agent?k={commands.slash_key('sl4sh', 'agent')}")
         self.assertEqual(regs["agent"]["method"], "P")
         self.assertEqual(self.e.handle("/agent?k=" + commands.slash_key("other", "agent"), b"user_id=UO")[0], 403)
@@ -773,3 +773,90 @@ class UserInvite(test_admin.World):
         self.assertIn("No /user commands are open to you", self.say(self.robot, "help"))
         self.assertEqual(self.cards(), [])
         self.assertIn("Unknown subcommand", self.say(self.carol, "remove x"))
+
+
+class PostDelete(test_admin.World):
+    """``/post delete`` (commands spec): a person asks the edge to delete posts; the edge forms the ``posts-delete``
+    request itself from the callback. The executor side (the copy, the press, the delete) is tested in test_admin."""
+
+    def setUp(self):
+        super().setUp()
+        self.carol = self.c.user("carol")
+        self.dave = self.c.user("dave")
+        self.env.update(EDGE_ADMIN_CONFIRMERS=self.ann, EDGE_ADMIN_ORIGINS="posts-delete=carol")
+        self.make_edge()
+        self.ops = self.c.channel(self.team, "it-ops", "O", {self.carol, self.bob})
+        self.hidden = self.c.channel(self.team, "hidden", "P", {self.bob})
+        self.p1 = self.c.post(self.ops, self.bob, "a password: hunter2")
+        self.p2 = self.c.post(self.ops, self.bob, "and again")
+        self.ph = self.c.post(self.hidden, self.bob, "hidden words")
+        self.robot = self.c.user("carol-bot", bot=True, owner=self.carol)
+
+    def say(self, user, text, plugins="admin", **form):
+        form = {"user_id": user, "user_name": self.c.users[user]["username"], "team_id": self.team,
+                "channel_id": self.ops, "text": text, **form}
+        with patch.dict(os.environ, {"AIMOST_PLUGINS": plugins}):
+            return commands.run(self.e, "post", form)
+
+    def requests(self):
+        return [p for p in self.c.posts.values() if (p["props"] or {}).get(P("admin"))]
+
+    def test_the_command_forms_the_request(self):
+        link = f"https://chat.test/t/pl/{self.p1}"
+        out = self.say(self.carol, f'delete {link} {self.p2} {self.p1} "a password pasted by mistake"',
+                       user_name="mallory")
+        self.assertIn("recorded", out.lower())
+        self.assertIn("15 minutes", out)
+        req = self.requests()
+        self.assertEqual(len(req), 1)
+        self.assertIn(req[0]["id"], out)
+        spec = req[0]["props"][P("admin")]
+        self.assertEqual((spec["action"], spec["origin"], spec["via"]), ("posts-delete", "carol", "command"))
+        self.assertEqual(spec["target"], {"post_ids": [self.p1, self.p2]}, "a link and an id; the same post counts once")
+        self.assertIn("a password pasted by mistake", spec["why"])
+        self.assertIn(self.p1, self.c.posts, "nothing is deleted before the press")
+        card = [p for p in self.c.posts.values() if (p["props"] or {}).get(P("admin_confirm"))]
+        self.assertEqual(len(card), 1)
+        self.assertIn("carol", card[0]["message"], "the card names the asker")
+        self.press(card[0])
+        self.assertNotIn(self.p1, self.c.posts)
+        self.assertNotIn(self.p2, self.c.posts)
+
+    def test_an_unreadable_post_is_not_described(self):
+        missing = "z" * 26
+        a = self.say(self.carol, f'delete {self.p1} {self.ph} "spam"')
+        b = self.say(self.carol, f'delete {self.p1} {missing} "spam"')
+        self.assertEqual(a, b, "a hidden post and a missing one get the same answer")
+        self.assertIn("post 2 is not found or not visible to you", a)
+        self.assertNotIn("hidden", a)
+        self.assertEqual(self.requests(), [])
+
+    def test_usage(self):
+        for text in (f"delete {self.p1}", 'delete "why"', "delete " + " ".join(f"{n:026d}" for n in range(101)) + ' "why"',
+                     f'delete https://other.example/t/pl/{self.p1} "why"', f'delete {self.p1} ""', "delete"):
+            out = self.say(self.carol, text)
+            self.assertIn("Usage", out, text[:60])
+        self.assertEqual(self.requests(), [])
+        for text in ("help", "delete help"):
+            out = self.say(self.carol, text)
+            self.assertIn("posts-delete", out, f"/post {text} says who may ask")
+            self.assertIn("/post delete", out)
+
+    def test_who_may_ask(self):
+        out = self.say(self.dave, f'delete {self.p1} "spam"')
+        self.assertIn("not open to you", out)
+        self.assertIn("not open to you", self.say(self.robot, f'delete {self.p1} "spam"'))
+        # the handler itself refuses too, whatever role the registry resolved
+        call = commands.Call(edge=self.e, name="post", sub="delete", args=[self.p1, "spam"], user_id=self.robot,
+                             user_name="carol", team_id=self.team, channel_id=self.ops,
+                             caller={"id": self.robot, "username": "carol", "is_bot": True}, role="person")
+        with patch.dict(os.environ, {"AIMOST_PLUGINS": "admin"}):
+            self.assertIn("from a person", edgecmds.post_delete(call))
+        self.assertIn("not set up", self.say(self.carol, f'delete {self.p1} "spam"', plugins=""))
+        self.assertEqual(self.requests(), [])
+
+    def test_the_executor_refuses_a_direct_message(self):
+        dm_post = self.c.post(self.dm, self.bob, "in a dm")
+        self.c.members[self.dm] |= {self.carol}
+        out = self.say(self.carol, f'delete {dm_post} "spam"')
+        self.assertIn("Cannot delete", out)

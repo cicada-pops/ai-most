@@ -658,6 +658,78 @@ def user_invite(call: Call) -> str:
             "Your requests — `/user invite status`.")
 
 
+# ── /post delete — a person asks the edge to delete posts; the admin plugin's executor deletes them behind a card
+POST_DELETE_USAGE = ('Usage: `/post delete <link or post id> [<link or post id>…] "<why>"` — at most 100 posts of this '
+                     "server, the reason last and in quotes")
+POST_DELETE_MAX = 100
+_POST_ID = re.compile(r"[a-z0-9]{26}")
+
+
+def _post_delete_help(edge: "Edge") -> str:
+    return (POST_DELETE_USAGE + " · a confirmer approves, then the posts are deleted for good, a copy kept by the edge · "
+            "you must be a member of the channel of every post · who may ask: the people named for `posts-delete` "
+            "in the edge's `EDGE_ADMIN_ORIGINS`, by default the edge owner")
+
+
+def _post_ids(edge: "Edge", words: List[str]) -> Optional[List[str]]:
+    """Links of this server's posts or bare ids → ids in order, each once; None — the usage line."""
+    site = None
+    out: List[str] = []
+    for w in words:
+        pid = w.strip().lower()
+        if "/" in pid:
+            if site is None:
+                site = site_url(edge).lower()
+            m = re.fullmatch(r"(https?://[^/]+(?:/[^/]+)*?)/[^/]+/pl/([a-z0-9]{26})/?", pid)
+            if not site or not m or m.group(1) != site:
+                return None
+            pid = m.group(2)
+        if not _POST_ID.fullmatch(pid):
+            return None
+        if pid not in out:
+            out.append(pid)
+    return out if 0 < len(out) <= POST_DELETE_MAX else None
+
+
+def post_delete(call: Call) -> str:
+    edge, args = call.edge, call.args
+    if not args or args[0] == "help":
+        return _post_delete_help(edge)
+    from .connections import _split
+    if "admin" not in _split(os.environ.get("AIMOST_PLUGINS", "")):
+        return "Deleting posts is not set up on this server — ask the chat admin to enable the admin plugin."
+    if call.caller.get("is_bot"):
+        return "A request comes from a person — a bot cannot ask to delete posts."
+    from aimost_admin import executor
+    login = (call.user_name or "").strip().lower()
+    if not login:
+        return "The command did not carry your login — run it once more from your account."
+    admin = executor.admin(edge)
+    if login not in admin.origins().get("posts-delete", ()) and "*" not in admin.origins().get("posts-delete", ()):
+        return "Deleting posts is not open to you — ask the chat admin to name you for `posts-delete`."
+    if len(args) < 2 or not args[-1].strip():
+        return POST_DELETE_USAGE
+    ids = _post_ids(edge, args[:-1])
+    if ids is None:
+        return POST_DELETE_USAGE
+    for n, pid in enumerate(ids, 1):                       # what the asker cannot read is not described, nor told apart
+        try:
+            post = edge.api("GET", f"/posts/{pid}") or {}
+            edge.api("GET", f"/channels/{post['channel_id']}/members/{call.user_id}")
+        except Exception:
+            return f"Cannot delete — post {n} is not found or not visible to you."
+    why = args[-1].strip()
+    req = {"action": "posts-delete", "origin": login, "why": f"/post delete: {why}"[:300], "target": {"post_ids": ids}}
+    try:                                    # the form is checked inside: every refusal is a journal line
+        pid, out = admin.command_request(req, login)
+    except executor.Refused as e:
+        return f"Cannot delete: {e}"
+    if out.startswith("admin: refused — "):
+        return f"Cannot delete — {out[len('admin: refused — '):]}"
+    return (f"Recorded — request `{pid}` to delete {len(ids)} post{'s' if len(ids) > 1 else ''}. A confirmer has 15 "
+            "minutes to press; until then nothing is deleted.")
+
+
 register(Command("unfollow", "", "edge", "unfollow quiet bot threads", "[@<bot> [period|off] | list]",
                  who=("owner", "person"), handler=unfollow))
 register(Command("bot-token", "", "edge", "issue or revoke your bot's token or button key", "<bot> [revoke] | key [revoke]",
@@ -683,3 +755,5 @@ register(Command("bot", "prefix", "edge", "claim a short prefix that names your 
 register(Command("user", "invite", "edge", "ask for a person; an admin confirms, then the account is made",
                  "<login> --email <address> --role member --channel <channel> | status | claim <request post id>",
                  who=("owner", "person"), handler=user_invite))
+register(Command("post", "delete", "edge", "ask to delete posts (people named for `posts-delete`); an admin confirms, then they are deleted for good",
+                 '<link or post id>… "<why>"', who=("owner", "person"), handler=post_delete))

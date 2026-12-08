@@ -39,7 +39,7 @@ EDGE_OWNER=owner
 EDGE_ADMIN_SECRET=$admin_secret
 EDGE_ADMIN_CMD_TOKEN=$cmd_token
 EDGE_ADMIN_REQUESTER=$(env_get AIMOST_IT_ADMIN_BOT_ID)
-EDGE_ADMIN_ORIGINS="bot-create=*;user-invite=colleague"   # any person may order their own bot (/bot add); only colleague invites a person (never *)
+EDGE_ADMIN_ORIGINS="bot-create=*;user-invite=colleague;posts-delete=colleague"   # any person may order their own bot (/bot add); only colleague invites a person (never *) and asks to delete posts
 EDGE_ADMIN_CONFIRMERS=$(env_get AIMOST_IT_USER_ID_OWNER)
 EDGE_ADMIN_LOG_CHANNEL=$(env_get AIMOST_IT_ADMIN_CHANNEL)
 EDGE_ADMIN_STATE=/edge-data/admin
