@@ -22,6 +22,7 @@ A *bot* that belongs to another *bot* or to no person is refused: "a request com
 ### D3. The log channel is the edge's; the thread gets one line
 
 The *edge* posts the request and its *[request card](../../../docs/glossary.md#request-card)* into `EDGE_ADMIN_LOG_CHANNEL`, as its own account; the asking *bot* deletes its own request post once the *edge* has answered, as it does with a *card* request, so the *edge* deletes no post it did not write.
+The request's thread is its `place`: the request post itself is written into the *bot*'s direct message with the *[edge account](../../../docs/glossary.md#edge-account)*, where no person reads it, because a post where people read notifies them and is deleted a second later (`card-request-out-of-sight`).
 Into the request's thread it posts one line — `🛠 <action> — waiting for ✅ until <HH:MM>: <link to the request card>` — with props `<prefix>_admin_status` (`{card, result, until}`), and edits it when the action ends (`done`, `partial N of M`, `declined`, `error`) and on a press after the window (`expired`).
 The *edge* runs no timer: a line still waiting after its time reads as expired, because nothing is executed after the window, and `--wait` stops at its own timeout.
 A role's *bot* is not a member of the private log channel and cannot read the *request card*; the line is what it and the people in the thread can read.
