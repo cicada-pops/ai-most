@@ -105,6 +105,10 @@ Defined in: [`openspec/specs/admin/spec.md`](../openspec/specs/admin/spec.md).
 The human whose machine and bridge a connection serves (`OWNER`), identified by the chat account id the connection remembers; their words, and within a role those of its co-owners, are the only ones that count as the owner's, and only as the chat server attests them; not the bot owner and not the edge owner, though the same person may be all three.
 Defined in: [`openspec/specs/authority/spec.md`](../openspec/specs/authority/spec.md).
 
+### peer mark
+The file that says a turn of a role was started by a peer — a colleague or another session — so the guards let through only reading and writes into the scratch directories until the owner's own words clear it.
+Defined in: [`openspec/specs/authority/spec.md`](../openspec/specs/authority/spec.md).
+
 ### person
 A plain chat account — an addressee and a caller, with no machine of its own in the system.
 Defined in: [`openspec/specs/commands/spec.md`](../openspec/specs/commands/spec.md).
@@ -121,6 +125,14 @@ Defined in: [`openspec/specs/admin/spec.md`](../openspec/specs/admin/spec.md).
 Bringing back a closed session of a role as the same session, in its own directory, under its own name and with the owner's permissions, rather than starting a new one.
 Defined in: [`openspec/specs/delivery/spec.md`](../openspec/specs/delivery/spec.md).
 
+### scratch directory
+A directory a peer's turn may still write into: `/tmp` and the ones the owner names; everything else is refused while the turn is a peer's.
+Defined in: [`openspec/specs/authority/spec.md`](../openspec/specs/authority/spec.md).
+
+### shim
+A tiny shell script whose content never changes, called by a harness's hook commands so that the commands (and a harness's trust in them) stay the same when the bridge is updated; it only passes the call on to the current code.
+Defined in: [`openspec/specs/delivery/spec.md`](../openspec/specs/delivery/spec.md).
+
 ### streak
 Consecutive failures of one kind of wake for one role with no success between; when a streak reaches the threshold, the owner gets one alert, and a successful wake of that kind ends it.
 Defined in: [`openspec/specs/delivery/spec.md`](../openspec/specs/delivery/spec.md).
@@ -128,6 +140,10 @@ Defined in: [`openspec/specs/delivery/spec.md`](../openspec/specs/delivery/spec.
 ### trigger
 The slash word registered in Mattermost (`bot`, `agent`, `health`); subcommands of one trigger share its registration.
 Defined in: [`src/aimost/commands.py`](../src/aimost/commands.py) (the registry).
+
+### turn label
+The file the bridge writes at the start of a turn of a harness that has no transcript the bridge can read: the turn's id and who started it — the owner, the owner's chat message, a peer, a wake or the bridge's own continuation.
+Defined in: [`openspec/specs/authority/spec.md`](../openspec/specs/authority/spec.md).
 
 ### wake
 Getting a session to read its inbox when events wait: a live idle session is nudged, a closed one is resumed; whether a wake worked is judged by the inbox cursor, not by the exit code.

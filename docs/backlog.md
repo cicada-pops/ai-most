@@ -31,8 +31,13 @@ An idea becomes a change only through its own proposal; rejected ideas are not k
 - 2026-12-05 — a rollback of a prefix drop within 24 h can restore a prefix that another person claimed in between (the drop released the claim at once); the rollback's plan does not check the claim.
 - 2026-12-05 — the closed-session working-directory cache (`CWD_TTL_S`, an hour) is not dropped when a session is renamed, so a role can keep the old directory for up to an hour after a rename.
 - 2026-12-05 — the transcript search for a role's name uses a fixed-string pattern with the name between quotes, so a name that contains `"` or `\` (escaped in the JSON record) is never found.
+- 2026-12-05 — a Codex adapter over `codex app-server`: the session name, its state and the nudge, replacing pane typing and the write into `session_index.jsonl`.
 - 2026-12-06 — a `cli`-mode role whose wake entry carries a `cmd` has no liveness since session-contract group 6, so a local peer's message no longer nudges it; such an entry could name an adapter for its liveness.
 - 2026-12-06 — the `sessions()` row carries `session_id` beyond the six named fields (the waiting reminder keys and finds its transcript by it): name it in the interface or drop the lookup.
 - 2026-12-06 — `botadmin` and `web` still read the raw Claude Code session list (`dispatch.agents_list`) instead of the default adapter's `sessions()` rows.
 - 2026-12-05 — session isolation: the bridge and its state (tokens, secrets, inbox, confirmation marks) under a separate operating-system user, so that a session cannot read them, skip the hooks or write its own inbox; it changes the install, the paths and the hook channel, and it is the only way to make the threat model stronger than "trusted but steerable".
 - 2026-12-05 — what the attested-identity rule leaves under one operating-system user: a session that skips a hook that would call `spend` for an action outside the bridge, or writes its own inbox, is not stopped; revisit with session isolation.
+- 2026-12-06 — `aimost mcp`: an MCP server with post, ask and inbox tools for every harness, so a sandboxed session reaches the chat without an exec-policy rule and without the bot token in its reach.
+- 2026-12-06 — the Codex session name as the role (`/rename` writes `session_index.jsonl`; there is no launch flag, and a background session would need the bridge to append the index line itself, under a lock).
+- 2026-12-06 — the Codex adapter's `find` by name and `wake` by id: names collide, so `find` should answer the id of the newest index line naming the role and `wake` should always run `codex exec resume <id>`.
+- 2026-12-06 — a sandboxed default for Codex roles (profile, exec-policy rule, directory trust), which `aimost mcp` would make unnecessary.
