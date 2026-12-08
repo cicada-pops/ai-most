@@ -5,7 +5,10 @@ A launch whose command is the session itself (a detached *adapter* unit, a `cmd`
 A launch of an *[adapter](../../../../../docs/glossary.md#adapter)* that declares `HANDS_OFF = True` — its command only hands the session to a *[harness daemon](../../../../../docs/glossary.md#harness-daemon)* and exits — SHALL run in a scope of its own, out of the dispatcher's service cgroup, without a memory cap: the scope holds the client and not the session.
 Such an *adapter* MAY name the user unit that hosts its *harness daemon* (`DAEMON_UNIT`); where a user systemd exists, the dispatcher SHALL start that unit before the launch when it is not active, so that the sessions live under the unit's cap and not in the scope of whichever launch came first.
 The unit failing to start MUST NOT stop the launch; the dispatcher's log SHALL name the failure.
-`aimost setup` SHALL install the bundled unit `aimost-claude-daemon.service`, which runs `claude daemon run` under `MemoryMax` = `AIMOST_BG_MEM` (default `48G`) and `MemorySwapMax=0` and restarts it when it exits; the bundled `claude` *adapter* declares `HANDS_OFF` and names that unit.
+`aimost setup` SHALL install the bundled unit `aimost-claude-daemon.service`, which runs `claude daemon run` under `MemoryMax` = the setting `bg-mem` and `MemorySwapMax=0` and restarts it when it exits; the bundled `claude` *adapter* declares `HANDS_OFF` and names that unit.
+The setting `bg-mem` SHALL be read from `AIMOST_BG_MEM`, else the file `<config>/bg-mem`, else `48G`; its value is a size systemd takes for `MemoryMax` or `off`.
+`aimost wake bg-mem <size>` SHALL write the file, render the unit with the new size and apply it to the running unit without restarting it; `off` SHALL remove the unit's file, and the dispatcher SHALL then start no unit (a running one is left as it is).
+A value that is neither a size nor `off` SHALL be refused with exit code 64 and change nothing.
 
 #### Scenario: the client of a hands-off launch
 - **WHEN** a role of the `claude` *adapter* is resumed where a user systemd exists
@@ -24,8 +27,18 @@ Test: NEW `tests/test_dispatch.py` (Scope.test_a_failed_daemon_unit_does_not_sto
 
 #### Scenario: the unit carries the owner's cap
 - **WHEN** `aimost setup` runs with `AIMOST_BG_MEM=32G`
-- **THEN** the installed `aimost-claude-daemon.service` carries `MemoryMax=32G` and `MemorySwapMax=0`; without the variable it carries `MemoryMax=48G`
+- **THEN** the installed `aimost-claude-daemon.service` carries `MemoryMax=32G` and `MemorySwapMax=0`; without the variable and the file it carries `MemoryMax=48G`
 Test: NEW `tests/test_setup.py` (Units.test_the_daemon_unit_carries_the_cap)
+
+#### Scenario: the owner changes the cap
+- **WHEN** the unit runs with `48G` and the *[owner](../../../../../docs/glossary.md#owner)* runs `aimost wake bg-mem 24G`
+- **THEN** `<config>/bg-mem` holds `24G`, the unit's file carries `MemoryMax=24G`, `systemctl --user set-property aimost-claude-daemon.service MemoryMax=24G` runs, and the unit is not restarted
+Test: NEW `tests/test_dispatch.py` (BgMem.test_a_new_size_applies_without_a_restart)
+
+#### Scenario: the cap is switched off or mistyped
+- **WHEN** the *owner* runs `aimost wake bg-mem off`, or `aimost wake bg-mem lots`
+- **THEN** with `off` the unit's file is gone and a later resume starts no unit; with `lots` the command exits 64 and nothing changes
+Test: NEW `tests/test_dispatch.py` (BgMem.test_off_and_a_bad_value)
 
 #### Scenario: the session is the process
 - **WHEN** a role of a fire-and-forget *adapter* is launched, or a `cmd` entry runs

@@ -5,8 +5,12 @@
 ### D1. One cap for all background sessions, chosen by the owner
 `claude --bg` hands every session to one *[harness daemon](../../../docs/glossary.md#harness-daemon)*; its sessions are its children, in its cgroup.
 A cap per session cannot be set from outside: the *[bridge](../../../docs/glossary.md#bridge)* sees only the client, which exits at once.
-So the cap is set where the sessions are — on the daemon — and its size is a setting (`AIMOST_BG_MEM`), not the cap of whichever launch happened to start the daemon.
+So the cap is set where the sessions are — on the daemon — and its size is a setting (`bg-mem`: `AIMOST_BG_MEM`, else `<config>/bg-mem`), not the cap of whichever launch happened to start the daemon.
 Default `48G`: room for several sessions with their test runs on a workstation; a smaller machine sets less.
+
+### D1a. Changed live
+`aimost wake bg-mem <size>` writes the file, renders the unit and runs `systemctl --user daemon-reload` and `set-property --runtime aimost-claude-daemon.service MemoryMax=<size>`: the kernel moves the limit of the running cgroup, so the sessions keep running.
+A size below what the sessions use now makes the kernel reclaim and, failing that, kill inside the unit — the command prints the unit's current use next to the new size before it applies it.
 
 ### D2. The unit
 `aimost-claude-daemon.service` (rendered like the core units, with the path of `claude` from `PATH` at setup):
