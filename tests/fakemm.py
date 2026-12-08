@@ -31,6 +31,8 @@ class FakeMM:
         self.threads: Dict[str, List[dict]] = {}           # uid → threads
         self.tokens: Dict[str, List[str]] = {}             # bot id → token ids
         self.channels: Dict[str, str] = {}
+        self.kinds: Dict[str, str] = {}                    # channel id → type (O, P, D) for GET /channels/<id>
+        self.members: Dict[str, set] = {}                  # channel id → member ids for GET /channels/<id>/members/<uid>
         self.teams: Dict[str, List[dict]] = {}             # uid → its teams (GET /users/<uid>/teams)
         self.channels_of: Dict[str, List[dict]] = {}       # uid → channels of the bot (GET /users/<uid>/teams/<t>/channels)
         self.ephemeral: List[dict] = []                    # bodies of POST /posts/ephemeral
@@ -111,6 +113,14 @@ class FakeMM:
                 if m.group(1) not in self.bots:
                     raise _nf(path)
                 return {"user_id": m.group(1), "owner_id": self.bots[m.group(1)]}
+            m = re.fullmatch(r"/channels/([\w-]+)/members/(\w+)", p)
+            if m:
+                if m.group(2) not in self.members.get(m.group(1), ()):
+                    raise _nf(path)
+                return {"channel_id": m.group(1), "user_id": m.group(2)}
+            m = re.fullmatch(r"/channels/([\w-]+)", p)
+            if m and m.group(1) in self.kinds:
+                return {"id": m.group(1), "type": self.kinds[m.group(1)]}
             m = re.fullmatch(r"/posts/(\w+)", p)
             if m:
                 if m.group(1) not in self.posts:
@@ -159,6 +169,7 @@ class FakeMM:
             if p == "/channels/direct":
                 key = "dm-" + "-".join(sorted(body))
                 self.channels[key] = key
+                self.kinds[key], self.members[key] = "D", set(body)
                 return {"id": key}
             if p == "/posts":
                 self._n += 1

@@ -938,6 +938,36 @@ class EdgeCards(World):
         self.assertNotIn("aimost_confirm", got["props"], "a question is not an answer")
 
 
+    # (card-request-out-of-sight) the request goes to the bot's direct message with the edge account
+    def place_world(self):
+        self.mm.kinds["C"], self.mm.members["C"] = "O", {"BA", "UA", "UB"}
+        self.mm.kinds["X"], self.mm.members["X"] = "O", {"UA"}
+        dm = self.mm.call("POST", "/channels/direct", ["BA", "uEDGE"])["id"]
+        self.mm.post("ROOT", "UA", {}, "the thread", channel="C")
+        self.mm.post("ROOTX", "UA", {}, "another", channel="X")
+        return dm
+
+    def test_a_request_from_the_edge_dm_is_published_in_its_place(self):
+        dm = self.place_world()
+        post = self.card(self.edge(), self.confirm_payload(place={"channel_id": "C", "root_id": "ROOT"}), channel=dm)
+        self.assertEqual((post["channel_id"], post.get("root_id")), ("C", "ROOT"), "the card is in the place, not the DM")
+        self.assertEqual(post["props"]["aimost_card"]["request"], "RQ")
+
+    def test_the_place_must_be_the_bots(self):
+        dm = self.place_world()
+        e = self.edge()
+        cases = [({"channel_id": "X"}, "not a member"), ({"channel_id": "C", "root_id": "ROOTX"}, "not in the place"),
+                 (None, "names no place")]
+        for n, (place, why) in enumerate(cases):
+            payload = self.confirm_payload(**({"place": place} if place else {}))
+            self.request(payload, rid=f"RQ{n}", channel=dm)
+            self.refused(self.serve(e, f"RQ{n}", channel=dm), why)
+
+    def test_a_request_in_the_place_itself_is_still_served(self):
+        self.place_world()
+        post = self.card(self.edge(), self.confirm_payload(), channel="C", root="ROOT")
+        self.assertEqual((post["channel_id"], post.get("root_id")), ("C", "ROOT"))
+
 class Http(World):
     """The HTTP layer: slash URL keys, unknown paths, the version, and the key kept out of the access log."""
 

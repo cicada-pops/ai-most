@@ -871,8 +871,9 @@ class PrefixSuggest(PrefixWorld):
     def test_card_only_to_the_owner(self):
         x = self.link()
         prefixsuggest.tick(x)
-        direct = [w for w in self.chat.writes if w[1] == "/channels/direct"]
-        self.assertEqual([sorted(w[2]) for w in direct], [sorted([self.bot["deploy"], self.ann])])
+        direct = [w for w in self.chat.writes if w[1] == "/channels/direct" and self.edge not in w[2]]
+        self.assertEqual([sorted(w[2]) for w in direct], [sorted([self.bot["deploy"], self.ann])],
+                         "no person but the owner; the card request goes to the bot's DM with the edge account")
         self.assertNotIn(self.cathy, self.chat.members[self.cards()[0]["channel_id"]])
 
     def test_dedup(self):

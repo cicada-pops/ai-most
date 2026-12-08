@@ -321,6 +321,15 @@ class EdgeCardsOnTheServer(helpers.IsolatedTest):
             self.assertFalse([p for p in self.call("GET", f"/channels/{where}/posts?per_page=10")["posts"].values()
                               if (p.get("props") or {}).get("aimost_card_request")], "the request post is gone")
 
+    def test_the_request_notifies_nobody(self):
+        """A question to the owner in their direct message: one mention for the card, none for the deleted request."""
+        self.call("POST", "/channels/members/me/view", {"channel_id": self.dm}, token=self.owner)
+        before = self.call("GET", f"/channels/{self.dm}/members/me", token=self.owner)["mention_count"]
+        card = self.ask_card(self.dm)
+        self.assertEqual(card["channel_id"], self.dm)
+        after = self.call("GET", f"/channels/{self.dm}/members/me", token=self.owner)["mention_count"]
+        self.assertEqual(after - before, 1, "exactly one mention: the card's")
+
     def test_cancel_is_no(self):
         card = self.ask_card(self.channel, ask_button=False)
         self.call("POST", f"/posts/{card['id']}/actions/no", {}, token=self.owner)

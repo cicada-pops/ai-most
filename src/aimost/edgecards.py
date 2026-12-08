@@ -289,6 +289,9 @@ def _serve(edge: "Edge", call: "Call") -> str:
     body = (req.get("props") or {}).get(attest.CARD_REQUEST)
     if not isinstance(body, dict) or body.get("kind") not in KINDS:
         raise Refused("the post is not a card request")
+    if _edge_dm(edge, call.channel_id, call.user_id):
+        if body["kind"] in ("confirm", "ask"):    # the card goes to the place the request names, out of the request's sight
+            req = dict(req, **_place(edge, body.get("place"), call.user_id))
     serve_once(edge, rid)
     bot = call.caller
     if body["kind"] == "confirm":
@@ -296,6 +299,41 @@ def _serve(edge: "Edge", call: "Call") -> str:
     if body["kind"] == "ask":
         return _ask(edge, req, body, bot)
     return _change(edge, body, bot)
+
+
+def _edge_dm(edge: "Edge", channel_id: str, uid: str) -> bool:
+    """The channel is the direct message of ``uid`` with the edge account — where a request notifies nobody."""
+    try:
+        if (edge.api("GET", f"/channels/{channel_id}") or {}).get("type") != "D":
+            return False
+        for who in (uid, edge.me()):
+            edge.api("GET", f"/channels/{channel_id}/members/{who}")
+    except Exception:
+        return False
+    return True
+
+
+def _place(edge: "Edge", place, uid: str) -> dict:
+    """``place`` of a card request: a channel the caller is a member of and, when given, a thread of that channel."""
+    cid = place.get("channel_id") if isinstance(place, dict) else None
+    if not isinstance(cid, str) or not re.fullmatch(r"[\w-]{1,64}", cid):
+        raise Refused("the request names no place — {channel_id, root_id?} where the card goes")
+    try:
+        edge.api("GET", f"/channels/{cid}/members/{uid}")
+    except Exception:
+        raise Refused("the caller is not a member of the request's place")
+    root = place.get("root_id") or ""
+    if not root:
+        return {"channel_id": cid, "root_id": ""}
+    if not isinstance(root, str) or not re.fullmatch(r"\w{1,64}", root):
+        raise Refused("the place's root_id is a post id")
+    try:
+        rp = edge.api("GET", f"/posts/{root}") or {}
+    except Exception:
+        raise Refused("the place's thread is not found")
+    if rp.get("channel_id") != cid or rp.get("delete_at"):
+        raise Refused("the place's thread is not in the place's channel")
+    return {"channel_id": cid, "root_id": rp.get("root_id") or rp["id"]}
 
 
 def serve_once(edge: "Edge", rid: str) -> None:

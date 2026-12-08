@@ -15,6 +15,7 @@ button on the cards (``ask_button``).
 from __future__ import annotations
 
 import re
+import urllib.error
 from typing import Callable, Optional
 
 from . import attest
@@ -39,6 +40,22 @@ def _drop(api: Api, post_id: str) -> None:
         pass
 
 
+def _edge_dm(api: Api, me: str, edge: str) -> str:
+    """The direct message of the bot with the edge account: the request is written there, where it notifies no person
+    (a post where people read notifies them, and the request is deleted a second later)."""
+    return api("POST", "/channels/direct", [me, edge])["id"]
+
+
+def _member(api: Api, channel_id: str, me: str) -> None:
+    """The bot is a member of the card's channel — else the 403 a post there would get, so the caller names the fix."""
+    try:
+        api("GET", f"/channels/{channel_id}/members/{me}")
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            raise urllib.error.HTTPError(e.url, 403, "not a member of the channel", e.hdrs, None)
+        raise
+
+
 def _execute(api: Api, conn: dict, channel_id: str, root_id: str, request_id: str) -> str:
     team = api("GET", f"/teams/name/{conn.get('TEAM', '')}")["id"]
     body = {"channel_id": channel_id, "team_id": team, "command": f"/agent card {request_id}"}
@@ -59,12 +76,14 @@ def ask(api: Api, conn: dict, edge: str, me: str, channel_id: str, payload: dict
         props: Optional[dict] = None) -> dict:
     """The edge's card for ``payload`` (kind ``confirm`` or ``ask``), read from the server. A failure to write the request
     (the bot is not in the channel) is the caller's; every other failure is ``EdgeDown``."""
-    post = {"channel_id": channel_id, "message": REQUEST_TEXT, "props": dict(props or {}, **{attest.CARD_REQUEST: payload})}
-    if root_id:
-        post["root_id"] = root_id
+    _member(api, channel_id, me)
+    place = {"channel_id": channel_id, **({"root_id": root_id} if root_id else {})}
+    dm = _edge_dm(api, me, edge)
+    post = {"channel_id": dm, "message": REQUEST_TEXT,
+            "props": dict(props or {}, **{attest.CARD_REQUEST: dict(payload, place=place)})}
     req = api("POST", "/posts", post)
     try:
-        card_id = _answer(_execute(api, conn, channel_id, root_id, req["id"]))
+        card_id = _answer(_execute(api, conn, dm, "", req["id"]))
         card = api("GET", f"/posts/{card_id}") or {}
         meta = attest.card_of(card, edge)
         if not (meta and meta.get("request") == req["id"] and meta["requester"] == me):
@@ -82,12 +101,13 @@ def ask(api: Api, conn: dict, edge: str, me: str, channel_id: str, payload: dict
 def change(api: Api, conn: dict, card: dict, payload: dict, props: Optional[dict] = None) -> None:
     """The edge closes or redraws its own card of this bot (``payload`` kind ``close`` or ``redraw``); the request goes into
     the card's thread and is deleted after. ``EdgeDown`` when the edge does not answer or refuses."""
-    root = card.get("root_id") or card["id"]
-    post = {"channel_id": card["channel_id"], "root_id": root, "message": REQUEST_TEXT,
+    me = (api("GET", "/users/me") or {})["id"]
+    dm = _edge_dm(api, me, card["user_id"])          # the card's author is the edge account
+    post = {"channel_id": dm, "message": REQUEST_TEXT,
             "props": dict(props or {}, **{attest.CARD_REQUEST: dict(payload, card=card["id"])})}
     req = api("POST", "/posts", post)
     try:
-        got = _answer(_execute(api, conn, card["channel_id"], root, req["id"]))
+        got = _answer(_execute(api, conn, dm, "", req["id"]))
         if got != card["id"]:
             raise EdgeDown(DOWN)
     except EdgeDown:
