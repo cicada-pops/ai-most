@@ -42,6 +42,8 @@ Keeping both paths would keep the client-sent `origin` alive, which is the weakn
 
 ## Questions
 
-### Q1. Is the `admin` bot on the servers deleted by the change's rollout?
+### Q1. What happens to the `admin` bot on the servers after the rollout?
 
-Open: the rollout task asks for `bot-delete` of `admin` on each server after both sides are updated; the *owner* may want to keep it disabled instead.
+Decided (the *owner*, 8 December): it is retired with `bot-delete` on each server once both sides are updated.
+`bot-delete` is the server's own delete, which disables the account: its tokens are revoked first, its old posts in the log channel stay, and a rollback can enable it again within 24 hours.
+Keeping it enabled was the other choice: the *edge* no longer listens to it, but it would stay one more identity with access.
