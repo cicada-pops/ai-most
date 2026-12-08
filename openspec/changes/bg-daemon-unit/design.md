@@ -13,8 +13,7 @@ Default `50%` — half of the machine's memory, which systemd reads itself: 8G o
 A size below what the sessions use now makes the kernel reclaim and, failing that, kill inside the unit — the command prints the unit's current use next to the new size before it applies it.
 
 ### D2. The unit
-`aimost-claude-daemon.service` (rendered like the core units, with the path of `claude` from `PATH` at setup):
-`ExecStart=@CLAUDE@ daemon run`, `MemoryMax=@BG_MEM@`, `MemorySwapMax=0`, `Restart=always`, `RestartSec=5`.
+`aimost-claude-daemon.service` (rendered like the core units, with the path of `claude` from `PATH` at setup): `ExecStart=@CLAUDE@ daemon run`, `MemoryMax=@BG_MEM@`, `MemorySwapMax=0`, `Restart=always`, `RestartSec=5`.
 `Restart=always`, because the daemon exits on its own when it hosts nothing; a client that comes while the unit is down would start a daemon of its own outside it.
 The unit is installed but not enabled at login: the dispatcher starts it on demand (D3), and so may the *[owner](../../../docs/glossary.md#owner)*.
 
