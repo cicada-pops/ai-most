@@ -1102,7 +1102,15 @@ class PostDelete(IsolatedTest):
     request and the card, the confirmer presses as the chat server does, and the posts are gone; a post of a channel the
     asker is not in is refused with the words a missing post gets."""
 
-    setUp, call, cleanup, revoke = UserInvite.setUp, UserInvite.call, UserInvite.cleanup, UserInvite.revoke
+    call, cleanup, revoke = UserInvite.call, UserInvite.cleanup, UserInvite.revoke
+
+    def setUp(self):
+        super().setUp()
+        self.admin = IT["AIMOST_IT_TOKEN_OWNER"]
+        self.team = IT["AIMOST_IT_TEAM_ID"]
+        self.sfx = secrets.token_hex(3)
+        self.made = []
+        self.addCleanup(self.cleanup)
 
     def test_deletion_on_a_real_server(self):
         col, owner = IT["AIMOST_IT_TOKEN_COLLEAGUE"], self.admin
