@@ -109,18 +109,45 @@ The setup writes the handler with `additionalContextLimit` `0`, since a batch cu
 
 ## Probe questions (answered by group 0)
 
-| # | Question | Answer |
-| --- | --- | --- |
-| P1 | Does every `UserPromptSubmit`, `PreToolUse`, `PostToolUse` and `Stop` input of `exec` and of `exec resume` carry `session_id`, equal to the rollout's `session_meta.id`, and a `turn_id`; and does the input of a subagent's tool call carry `agent_id` (D6)? | yes for `exec` and `exec resume`: every input carries `session_id` (the same across a resume) and `turn_id` (new per prompt, kept through a Stop continuation); `agent_id` not seen — no subagent ran (stand 08.12, codex 0.142.2, local open-weight model) |
-| P2 | Does a `Stop` answer `{"decision": "block", "reason": …}` start a continuation whose next `Stop` has `stop_hook_active: true`, and under which `turn_id`? | yes: the block's reason ran as a continuation under the same `turn_id`, and its `Stop` came with `stop_hook_active: true` (stand 08.12) |
-| P3 | What `tool_name` and `tool_input` does a file edit carry in `PreToolUse` — the patch text under which key? | yes: with a GPT model (codex 0.174.0, `gpt-6.2-sol`) a file edit reaches `PreToolUse` and `PostToolUse` as `tool_name` `apply_patch` with the patch text under `tool_input.command`; a model without the native tool sends the same patch as a `Bash` command `apply_patch <<'PATCH' … PATCH`, which gets `PreToolUse` only (stand 08.12) |
-| P4 | Does the Stop continuation fire `UserPromptSubmit`, and is its `prompt` the reason verbatim? | no: the continuation fired no `UserPromptSubmit` — the next hook after the blocked `Stop` was the second `Stop` (stand 08.12) |
-| P5 | Does a message the *owner* types into a running TUI turn fire `UserPromptSubmit`, and under which `turn_id`? | yes: a message typed into a running TUI turn waits for the next tool call ("Messages to be submitted after next tool call") and then fires `UserPromptSubmit` under the same `turn_id`; the model answers both in that turn (stand 08.12, codex 0.174.0) |
-| P6 | Do trusted hooks run in `codex exec resume`, and are untrusted ones skipped silently or with a line on stderr? | yes and silently: trusted hooks run in `codex exec resume` with no bypass flag; untrusted ones are skipped with no line on stdout or stderr — in `exec` and in the desktop app; only the interactive CLI asks at start ("Hooks need review … 3 hooks are new or changed") (stand 08.12) |
-| P7 | Does the hook process inherit `AIMOST_ROLE` from the Codex process, and does it run outside the sandbox (writes under the state directory)? | partly: the hook inherits `AIMOST_ROLE` and writes under the state directory; outside-the-sandbox not answered — Codex's sandbox does not start in the stand's container (bwrap: no network namespace), the probe ran with `danger-full-access` (stand 08.12) |
-| P8 | Does a hook keep its trust when the file its command runs changes but the command string does not, and is the stored field really named `trusted_hash`? | yes: a hook whose command string is unchanged keeps its trust when the file it runs changes; any change of the handler itself — even its `statusMessage` — drops the trust of that handler alone, silently; the trust lives under `hooks.state` with `trusted_hash` in `config.toml` (stand 08.12) |
-| P9 | Does a `PostToolUse` answer `hookSpecificOutput.additionalContext` reach the model before its next step, and what does plain stdout do? | model-dependent: the local open-weight model used `hookSpecificOutput.additionalContext` of a `PostToolUse` answer on its next step, `gpt-6.2-sol` did not mention it (stand 08.12) — delivery is not proven by the model's words; the next probe asks the model to repeat its developer context |
-| P10 | Does a `PreToolUse` matcher `.*` reach every Codex tool — shell, `apply_patch`, an MCP tool, web search — and which tool names appear? | partly: `.*` reached `apply_patch` and `Bash` on GPT and `Bash` on the local model; an MCP tool and web search not called yet (stand 08.12) |
+### P1. Does every `UserPromptSubmit`, `PreToolUse`, `PostToolUse` and `Stop` input of `exec` and of `exec resume` carry `session_id`, equal to the rollout's `session_meta.id`, and a `turn_id`; and does the input of a subagent's tool call carry `agent_id` (D6)?
+
+Yes for `exec` and `exec resume`: every input carries `session_id` (the same across a resume) and `turn_id` (new per prompt, kept through a Stop continuation); `agent_id` not seen — no subagent ran (stand 08.12, codex 0.142.2, local open-weight model)
+
+### P2. Does a `Stop` answer `{"decision": "block", "reason": …}` start a continuation whose next `Stop` has `stop_hook_active: true`, and under which `turn_id`?
+
+Yes: the block's reason ran as a continuation under the same `turn_id`, and its `Stop` came with `stop_hook_active: true` (stand 08.12)
+
+### P3. What `tool_name` and `tool_input` does a file edit carry in `PreToolUse` — the patch text under which key?
+
+Yes: with a GPT model (codex 0.174.0, `gpt-6.2-sol`) a file edit reaches `PreToolUse` and `PostToolUse` as `tool_name` `apply_patch` with the patch text under `tool_input.command`; a model without the native tool sends the same patch as a `Bash` command `apply_patch <<'PATCH' … PATCH`, which gets `PreToolUse` only (stand 08.12)
+
+### P4. Does the Stop continuation fire `UserPromptSubmit`, and is its `prompt` the reason verbatim?
+
+No: the continuation fired no `UserPromptSubmit` — the next hook after the blocked `Stop` was the second `Stop` (stand 08.12)
+
+### P5. Does a message the *owner* types into a running TUI turn fire `UserPromptSubmit`, and under which `turn_id`?
+
+Yes: a message typed into a running TUI turn waits for the next tool call ("Messages to be submitted after next tool call") and then fires `UserPromptSubmit` under the same `turn_id`; the model answers both in that turn (stand 08.12, codex 0.174.0)
+
+### P6. Do trusted hooks run in `codex exec resume`, and are untrusted ones skipped silently or with a line on stderr?
+
+Yes and silently: trusted hooks run in `codex exec resume` with no bypass flag; untrusted ones are skipped with no line on stdout or stderr — in `exec` and in the desktop app; only the interactive CLI asks at start ("Hooks need review … 3 hooks are new or changed") (stand 08.12)
+
+### P7. Does the hook process inherit `AIMOST_ROLE` from the Codex process, and does it run outside the sandbox (writes under the state directory)?
+
+Partly: the hook inherits `AIMOST_ROLE` and writes under the state directory; outside-the-sandbox not answered — Codex's sandbox does not start in the stand's container (bwrap: no network namespace), the probe ran with `danger-full-access` (stand 08.12)
+
+### P8. Does a hook keep its trust when the file its command runs changes but the command string does not, and is the stored field really named `trusted_hash`?
+
+Yes: a hook whose command string is unchanged keeps its trust when the file it runs changes; any change of the handler itself — even its `statusMessage` — drops the trust of that handler alone, silently; the trust lives under `hooks.state` with `trusted_hash` in `config.toml` (stand 08.12)
+
+### P9. Does a `PostToolUse` answer `hookSpecificOutput.additionalContext` reach the model before its next step, and what does plain stdout do?
+
+Model-dependent: the local open-weight model used `hookSpecificOutput.additionalContext` of a `PostToolUse` answer on its next step, `gpt-6.2-sol` did not mention it (stand 08.12) — delivery is not proven by the model's words; the next probe asks the model to repeat its developer context
+
+### P10. Does a `PreToolUse` matcher `.*` reach every Codex tool — shell, `apply_patch`, an MCP tool, web search — and which tool names appear?
+
+Partly: `.*` reached `apply_patch` and `Bash` on GPT and `Bash` on the local model; an MCP tool and web search not called yet (stand 08.12)
 
 ## Risks
 
@@ -129,9 +156,20 @@ The setup writes the handler with `additionalContextLimit` `0`, since a batch cu
 - A prompt starting with the wake prefix typed by the *owner* labels the *owner*'s turn `wake`, which answers `unknown` and leaves the marks in charge — stricter than `owner`, never looser.
 - A peer-guard hook on every tool adds a process start to each Codex tool call; the *adapter* import stays under the seam's 50 ms ceiling.
 
-## Decided questions
+## Questions
 
-- Q1. Decided 07.12: `--remove` does not refuse: it removes the *bridge*'s block and names, by their position, the *owner*'s groups that follow it and will need to be trusted again in `/hooks`.
-- Q2. Decided 07.12: `--check` reads `hooks.state` where the Python it runs on can read TOML (3.11 and later) and tells trusted from untrusted; elsewhere it says it cannot tell and names `/hooks`.
-- Q3. Decided 07.12: a turn the dispatcher's wake prompt started is labelled `unknown`, so the marks decide it, as today.
-- Q4. Open (the stand, 08.12): in a turn the *owner* started, Codex may answer the prompt and leave the events handed on `UserPromptSubmit` alone; handing them on that turn's `Stop` instead, as a continuation the model reads as a prompt, would make them a request of their own — at the cost of one more model step per such turn.
+### Q1. Does `--remove` refuse when the *owner*'s groups follow the *bridge*'s?
+
+Decided 07.12: `--remove` does not refuse: it removes the *bridge*'s block and names, by their position, the *owner*'s groups that follow it and will need to be trusted again in `/hooks`.
+
+### Q2. Can `--check` tell a trusted block from an untrusted one?
+
+Decided 07.12: `--check` reads `hooks.state` where the Python it runs on can read TOML (3.11 and later) and tells trusted from untrusted; elsewhere it says it cannot tell and names `/hooks`.
+
+### Q3. Which source does a turn the dispatcher's wake started get?
+
+Decided 07.12: a turn the dispatcher's wake prompt started is labelled `unknown`, so the marks decide it, as today.
+
+### Q4. Where are the events of a turn the *owner* started handed on Codex?
+
+Open (the stand, 08.12): in a turn the *owner* started, Codex may answer the prompt and leave the events handed on `UserPromptSubmit` alone; handing them on that turn's `Stop` instead, as a continuation the model reads as a prompt, would make them a request of their own — at the cost of one more model step per such turn.
