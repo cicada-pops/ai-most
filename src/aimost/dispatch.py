@@ -531,6 +531,13 @@ def verify(box: inbox.Inbox, final: bool = False) -> None:
         if fed:
             _feed_streak(box, mode[len("adapter:"):], True)
     elif final or age >= _env_f("AIMOST_WAKE_VERIFY_S", 300):
+        held = _held(mode[len("adapter:"):], box.name) if fed else None
+        if held:   # the harness refused the resume because the session is open elsewhere: live, not a failed wake
+            log(f"wake {box.name} — not read within {age} s: the session {held} is held by another process (an open "
+                "terminal or app); the events stay unread, not a failed wake")
+            _verdict(box, mode, age, False)
+            vf.unlink(missing_ok=True)
+            return
         # a message wake can also die silently in the receiver: the adapter that sent it may know why
         h = _unread_hint(mode)
         hint = f" — {h['text']}" if h else ""
@@ -627,6 +634,19 @@ def _gone(box: inbox.Inbox, mod, aname: str, seconds: int) -> None:
         if not sent:
             log(f"wake {name}: the DM to the owner did not go out (no relay bot answered)")
     _write(mark, total)
+
+
+def _held(aname: str, name: str) -> Optional[str]:
+    """The session the adapter's last launch found held by another process (its optional ``held(name)``), or None —
+    also when the adapter has none, does not load, raises or does not answer."""
+    try:
+        fn = getattr(adapters.load(aname), "held", None)
+        if not callable(fn):
+            return None
+        got = adapters.bounded(fn, wake_timeout(), "held()", name)
+    except (Exception, SystemExit):
+        return None
+    return str(got) if got else None
 
 
 def _feed_streak(box: inbox.Inbox, aname: str, read: bool) -> None:

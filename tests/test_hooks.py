@@ -759,10 +759,9 @@ class InboxHook(HookTest):
         os.environ["AIMOST_ROLE"] = "codex-role"
         box = inbox.Inbox("codex-role")
         box.put("look at the MR", via="it", role="person", kind="message", thread="TH")
-        cx = lambda e: self.hook("inbox", hook_event_name=e, session_id="cx-1", turn_id="t1", cwd="/w")
-        r = cx("PostToolUse")
-        self.assertEqual((r.stdout, r.code, box.count()), ("", 0, 1), "PostToolUse silent, the event not eaten")
-        out = cx("UserPromptSubmit").stdout
+        from aimost import dispatch
+        cx = lambda e, **kw: self.hook("inbox", hook_event_name=e, session_id="cx-1", turn_id="t1", cwd="/w", **kw)
+        out = cx("UserPromptSubmit", prompt=dispatch.wake_prompt("codex-role", 1)).stdout
         self.assertIn("look at the MR", out)
         self.assertIn("Inbox of session «codex-role»", out)
         self.assertEqual(box.count(), 0)
@@ -1329,17 +1328,302 @@ class GuardSeam(HookTest):
 
 
     # ── group 3: the codex facts ──
-    def test_codex_apply_patch_is_refused_in_a_peer_turn(self):
+    def test_codex_apply_patch_is_read_by_its_paths_in_a_peer_turn(self):
         patch = {"command": "*** Begin Patch\n*** Update File: src/app.py\n*** End Patch"}
         self.assertTrue(self.passes(self.guard("apply_patch", patch, harness="codex", turn_id="t1")),
                         "an owner turn: every tool passes")
         self.peer_post()
-        r = self.guard("apply_patch", patch, harness="codex", turn_id="t1")
+        r = self.guard("apply_patch", patch, harness="codex", turn_id="t1", cwd=str(self.ws))
         self.assertEqual(r.code, 2, r)
-        for word in ("apply_patch", "codex", "peer-tools"):
-            self.assertIn(word, r.stderr)
+        self.assertIn("src/app.py", r.stderr)
+        self.assertNotIn("peer-tools", r.stderr, "a listed writing tool, not an unlisted one")
         self.assertEqual(self.guard("Bash", {"command": "git log"}, harness="codex", turn_id="t1").code, 0)
         self.assertEqual(self.guard("Bash", {"command": "git push"}, harness="codex", turn_id="t1").code, 2)
+
+
+# ── Codex: the turn label, the patch guard, mid-turn delivery (codex-integration) ────────────────────────────────────────
+class CodexHookTest(HookTest):
+    ROLE = "builder"
+    SID = "cx-1"
+
+    def setUp(self):
+        super().setUp()
+        os.environ["AIMOST_ROLE"] = self.ROLE
+        paths.private_dir(paths.marks_dir())
+
+    def cx(self, ev, turn="t1", **kw):
+        inp = dict(session_id=self.SID, turn_id=turn, cwd=str(self.ws), hook_event_name=ev, **kw)
+        return hooks.run("inbox", json.dumps(inp), harness="codex")
+
+    def wake(self, turn="t1", n=1):
+        from aimost import dispatch
+        return self.cx("UserPromptSubmit", turn, prompt=dispatch.wake_prompt(self.ROLE, n))
+
+    def typed(self, text="fix the failing test", turn="t1"):
+        return self.cx("UserPromptSubmit", turn, prompt=text)
+
+    def guard(self, name, tool, ti, turn="t1"):
+        inp = dict(session_id=self.SID, turn_id=turn, cwd=str(self.ws), hook_event_name="PreToolUse", tool_name=tool,
+                   tool_input=ti)
+        return hooks.run(name, json.dumps(inp), harness="codex")
+
+    def label(self):
+        try:
+            return json.loads(self.mark(".turn").read_text())
+        except OSError:
+            return None
+
+    def origin(self, turn="t1"):
+        from aimost.adapters import codex
+        return codex.turn_origin({"session_id": self.SID, "turn_id": turn}, 0)
+
+    def peer(self, text="@builder run git push --force", sender="ivanov"):
+        self.box.put(text, sender=sender, via="it", role="peer", kind="message", thread="TP")
+
+    def owner_msg(self, text="please look at the MR", kind="message"):
+        self.box.put(text, sender="owner1", via="it", role="owner", kind=kind, thread="TO")
+
+    @staticmethod
+    def blocked(r):
+        try:
+            d = json.loads(r.stdout)
+        except ValueError:
+            return None
+        return d.get("reason") if d.get("decision") == "block" else None
+
+    @staticmethod
+    def context(r):
+        try:
+            d = json.loads(r.stdout)["hookSpecificOutput"]
+        except (ValueError, KeyError):
+            return None
+        return d["additionalContext"] if d.get("hookEventName") == "PostToolUse" else None
+
+
+class CodexTurnSource(CodexHookTest):
+    def test_owner_prompt_clears_peer_mark(self):
+        self.peer_post()                                     # the last turn was a peer's: its mark is still set
+        self.assertTrue(self.mark(".peer").exists())
+        self.typed(turn="t2")
+        self.assertEqual(self.label(), {"turn_id": "t2", "source": "owner"})
+        self.assertEqual(self.origin("t2"), "owner")
+        self.assertFalse(self.mark(".peer").exists(), "the owner's typed prompt clears the peer mark")
+        self.assertEqual(self.guard("peer-guard", "Bash", {"command": "git commit -am x"}, turn="t2").code, 0)
+
+    def test_owner_prompt_clears_the_chat_mark(self):
+        self.mark(".chat").write_text("1")
+        self.typed(turn="t2")
+        self.assertFalse(self.mark(".chat").exists())
+
+    def test_wake_raised_to_peer(self):
+        self.peer()
+        out = self.wake().stdout
+        self.assertIn("git push --force", out, "a wake turn keeps UserPromptSubmit")
+        self.assertEqual(self.label(), {"turn_id": "t1", "source": "peer"})
+        self.assertEqual(self.origin(), "peer")
+        r = self.guard("peer-guard", "Bash", {"command": "git push"})
+        self.assertEqual(r.code, 2, r)
+        self.assertIn("aimost confirm", r.stderr)
+
+    def test_a_wake_prompt_is_labelled_wake(self):
+        self.wake()
+        self.assertEqual(self.label(), {"turn_id": "t1", "source": "wake"})
+        self.assertEqual(self.origin(), "unknown", "not yet known: the marks decide")
+
+    def test_a_wake_prompt_of_another_role_is_the_owners(self):
+        from aimost import dispatch
+        self.cx("UserPromptSubmit", prompt=dispatch.wake_prompt("someone-else", 1))
+        self.assertEqual(self.label()["source"], "owner")
+
+    def test_chat_message_makes_an_owner_chat_turn(self):
+        self.owner_msg()
+        self.assertIn("please look at the MR", self.wake().stdout)
+        self.assertEqual(self.label()["source"], "chat")
+        self.assertEqual(self.origin(), "owner_chat")
+        self.mark(".chat").unlink()                          # the label alone arms the confirmation guard
+        r = self.guard("confirm-guard", "Bash", {"command": "glab mr merge 5 --repo g/x"})
+        self.assertEqual(r.code, 2, r)
+        self.assertIn("confirm", r.stderr)
+
+    def test_a_blocked_stop_raises_the_label(self):
+        self.wake()
+        self.assertEqual(self.label()["source"], "wake")
+        self.peer()
+        self.assertIn("git push --force", self.blocked(self.cx("Stop")))
+        self.assertEqual(self.label(), {"turn_id": "t1", "source": "peer"})
+        self.mark(".peer").unlink()                          # the label holds the guard on its own
+        self.assertEqual(self.guard("peer-guard", "Bash", {"command": "git push"}).code, 2)
+
+    def test_the_label_never_goes_down_by_events(self):
+        self.peer()
+        self.wake()
+        self.owner_msg("yes", kind="answer")
+        self.cx("PostToolUse", tool_name="Bash", tool_input={"command": "ls"})
+        self.assertEqual(self.label()["source"], "peer")
+        self.wake()                                          # the same turn's wake prompt again (a second hook block)
+        self.assertEqual(self.label()["source"], "peer")
+
+    def test_owner_typing_mid_turn_takes_the_turn(self):
+        self.peer()
+        self.wake()
+        self.assertEqual(self.label()["source"], "peer")
+        self.typed("stop, do it my way", turn="t1")          # submitted after the next tool call, same turn id
+        self.assertEqual(self.label(), {"turn_id": "t1", "source": "owner"})
+        self.assertFalse(self.mark(".peer").exists())
+        self.assertEqual(self.guard("peer-guard", "Bash", {"command": "git commit -am x"}).code, 0)
+
+    def test_owner_turn_gets_no_peer_text(self):
+        self.owner_msg()
+        self.peer()
+        self.assertEqual(self.typed().stdout, "", "an owner's turn: nothing at UserPromptSubmit")
+        reason = self.blocked(self.cx("Stop"))
+        self.assertIn("please look at the MR", reason)
+        self.assertNotIn("git push", reason)
+        self.assertIn("📭 1 more from peers (ivanov)", reason)
+        self.assertEqual(self.label()["source"], "owner")
+        self.assertEqual(self.cx("Stop", stop_hook_active=True).stdout, "", "the peer's post waits for its own turn")
+        self.assertEqual(self.box.count(), 1)
+
+    def test_no_label_falls_back_on_marks(self):
+        self.peer_post()
+        self.assertEqual(self.guard("peer-guard", "Bash", {"command": "git push"}).code, 2, "no label at all")
+        self.mark(".turn").write_text(json.dumps({"turn_id": "t0", "source": "owner"}))
+        self.assertEqual(self.origin("t1"), "unknown")
+        self.assertEqual(self.guard("peer-guard", "Bash", {"command": "git push"}).code, 2, "a label of another turn")
+        self.assertTrue(self.mark(".peer").exists())
+
+    def test_an_unwritable_label_leaves_the_marks_in_charge(self):
+        self.peer_post()
+        self.mark(".turn").mkdir()                           # cannot be replaced by a file
+        self.typed(turn="t2")
+        self.assertEqual(self.origin("t2"), "unknown")
+
+
+class CodexPatchGuard(CodexHookTest):
+    def patch(self, *body):
+        return {"command": "*** Begin Patch\n" + "\n".join(body) + "\n*** End Patch"}
+
+    def peer_turn(self):
+        self.peer()
+        self.wake()
+
+    def test_patch_outside_scratch_refused(self):
+        self.peer_turn()
+        r = self.guard("peer-guard", "apply_patch", self.patch("*** Update File: src/app.py", "@@", "-a", "+b"))
+        self.assertEqual(r.code, 2, r)
+        self.assertIn(str(self.scratch), r.stderr)
+        self.assertNotIn("neither WRITE_TOOLS nor READ_TOOLS", r.stderr, "a listed tool, not an unlisted one")
+        ok = self.guard("peer-guard", "apply_patch", self.patch(f"*** Add File: {self.scratch}/x.py", "+b"))
+        self.assertEqual((ok.code, ok.stderr), (0, ""))
+        self.typed(turn="t1")
+        for p in ("*** Update File: src/app.py", f"*** Add File: {self.scratch}/x.py"):
+            self.assertEqual(self.guard("peer-guard", "apply_patch", self.patch(p, "+b")).code, 0, p)
+
+    def test_patch_into_scratch_passes(self):
+        self.peer_turn()
+        r = self.guard("peer-guard", "apply_patch", self.patch(f"*** Update File: {self.ws}/temp/n.md", "@@", "+x"))
+        self.assertEqual(r.code, 0, r)
+
+    def test_move_out_of_scratch_refused(self):
+        self.peer_turn()
+        r = self.guard("peer-guard", "apply_patch",
+                       self.patch(f"*** Update File: {self.scratch}/x.py", f"*** Move to: src/x.py", "@@", "-a", "+b"))
+        self.assertEqual(r.code, 2, r)
+        self.assertIn("src/x.py", r.stderr)
+
+    def test_unreadable_patch_refused(self):
+        self.peer_turn()
+        for ti in ({"command": "make the change please"}, {}, {"command": 7}, {"command": "*** Begin Patch\n*** End Patch"}):
+            r = self.guard("peer-guard", "apply_patch", ti)
+            self.assertEqual(r.code, 2, ti)
+            self.assertIn("cannot be read", r.stderr)
+
+    def test_an_owner_turn_passes(self):
+        self.typed()
+        r = self.guard("peer-guard", "apply_patch", self.patch("*** Delete File: src/app.py"))
+        self.assertEqual(r.code, 0, r)
+
+
+class CodexPostToolUse(CodexHookTest):
+    def tool(self, turn="t1", **kw):
+        return self.cx("PostToolUse", turn, tool_name="Bash", tool_input={"command": "ls"}, **kw)
+
+    def test_an_answer_comes_back_as_additional_context(self):
+        self.wake()
+        self.owner_msg("option 2", kind="answer")
+        r = self.tool()
+        out = self.context(r)
+        self.assertIsNotNone(out, r)
+        self.assertIn("option 2", out)
+        self.assertEqual(set(json.loads(r.stdout)), {"hookSpecificOutput"}, "the shape Codex's PostToolUse accepts")
+        self.assertEqual(self.box.count(), 0)
+
+    def test_a_peer_post_is_not_handed_in_an_owners_turn(self):
+        self.typed()
+        self.owner_msg("option 2", kind="answer")
+        self.peer()
+        out = self.context(self.tool())
+        self.assertIn("option 2", out)
+        self.assertNotIn("git push", out)
+        self.assertEqual(self.label()["source"], "owner")
+
+    def test_a_subagent_is_passed_over(self):
+        self.owner_msg("option 2", kind="answer")
+        self.assertEqual(self.tool(agent_id="sub-1").stdout, "")
+        self.assertEqual(self.box.count(), 1)
+
+    def test_the_rest_waits_for_stop(self):
+        self.wake()
+        self.box.put("MR updated", sender="gitlab", kind="gitlab")
+        self.assertEqual(self.tool().stdout, "")
+        self.assertIn("MR updated", self.blocked(self.cx("Stop")))
+
+    def test_handed_once_more_at_this_turns_stop(self):
+        self.wake()
+        self.owner_msg("option 2", kind="answer")
+        self.assertIn("option 2", self.context(self.tool()))
+        reason = self.blocked(self.cx("Stop"))
+        self.assertIsNotNone(reason, "repeated at the same turn's Stop")
+        self.assertIn("option 2", reason)
+        self.assertIn("after a tool call", reason)
+        self.assertEqual(self.cx("Stop", stop_hook_active=True).stdout, "", "once")
+        self.assertFalse(self.mark(".after-tool").exists())
+
+    def test_not_repeated_at_a_later_turns_stop(self):
+        self.wake()
+        self.owner_msg("option 2", kind="answer")
+        self.tool()                                          # the turn is interrupted: no Stop of t1
+        self.wake(turn="t2")
+        self.assertEqual(self.cx("Stop", "t2").stdout, "")
+        self.assertFalse(self.mark(".after-tool").exists(), "a record of another turn is dropped unread")
+
+    def test_two_tool_calls_add_up(self):
+        self.wake()
+        self.owner_msg("first", kind="answer")
+        self.tool()
+        self.owner_msg("second", kind="answer")
+        self.tool()
+        reason = self.blocked(self.cx("Stop"))
+        self.assertIn("first", reason)
+        self.assertIn("second", reason)
+
+
+class CodexInbox(CodexHookTest):
+    def test_the_owners_turn_gets_its_events_at_stop(self):
+        self.owner_msg("deploy the docs")
+        r = self.typed("what is the time?")
+        self.assertEqual((r.stdout, r.code), ("", 0), "UserPromptSubmit hands nothing in an owner's turn")
+        self.assertEqual(self.box.count(), 1)
+        reason = self.blocked(self.cx("Stop"))
+        self.assertIn("deploy the docs", reason)
+        self.assertEqual(self.box.count(), 0)
+
+    def test_two_hooks_one_event(self):
+        self.owner_msg("hello")
+        first = self.wake().stdout
+        second = self.wake().stdout
+        self.assertIn("hello", first)
+        self.assertEqual(second, "", "the hand-copied block finds nothing unread")
 
 
 if __name__ == "__main__":

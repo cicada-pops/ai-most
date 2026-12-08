@@ -5,7 +5,14 @@ The role resolves to a session only through the adapter's own map under the brid
 has two writers: a session joins it when it first speaks to the bridge through its hook, which names the session and the
 role (``note_session``, called by the hook); a resume this adapter launches keeps the entry it resolved through.
 A codex session is recorded in the directory it started in, so the entry pins it in ``args`` (``-C <dir>``); with none
-pinned the role has no session of its name."""
+pinned the role has no session of its name.
+
+The guards' facts: ``Bash`` and ``apply_patch`` write (a patch's paths read from its headers), and the turn source is the
+*turn label* ``<marks>/<role>.turn`` = ``{"turn_id", "source"}`` that the bridge's own ``UserPromptSubmit`` hook writes
+(``hooks.inbox_hook``); a label of another turn, or none, answers ``unknown`` and leaves the guards on the marks.
+A resume Codex refuses because another process holds the session ("active writer": an open terminal or the desktop app
+keeps it through ``codex app-server``) is a live session, not a failed wake: the launch keeps Codex's stderr in
+``adapters/codex-wake/<role>.err``, and ``held`` reads it for the dispatcher."""
 
 from __future__ import annotations
 
@@ -24,10 +31,35 @@ MODEL_FLAG = "-m"
 # ``compact`` is the harness's; ``wake-up`` and ``self-compact`` are the plugin's, typed into any pane.
 LIFECYCLE = ("compact", "wake-up", "self-compact")
 
+PATCH_HEADERS = ("*** Add File:", "*** Update File:", "*** Delete File:", "*** Move to:")
+
+
+def patch_paths(tool_input: object, cwd: Optional[str]) -> Optional[List[str]]:
+    """The paths an ``apply_patch`` call writes: every ``Add``, ``Update``, ``Delete`` and ``Move to`` header of the patch
+    text in ``tool_input["command"]`` (where the stand recorded it, 08.12), resolved against ``cwd`` (a relative one stays
+    relative without it, which the guard refuses). None when there is no patch text or no header with a path."""
+    text = tool_input.get("command") if isinstance(tool_input, dict) else None
+    if not isinstance(text, str):
+        return None
+    got: List[str] = []
+    for line in text.splitlines():
+        for h in PATCH_HEADERS:
+            if line.startswith(h):
+                p = line[len(h):].strip()
+                if not p:
+                    return None
+                got.append(os.path.join(cwd, p) if cwd and not os.path.isabs(p) else p)
+    return got or None
+
+
 # The facts the authority guards read (a hook reads them from this module without calling a discovered adapter).
-# Codex's file tool, ``apply_patch``, is not listed until its patch parser is: in a peer turn it is refused as unlisted.
-WRITE_TOOLS = {"Bash": "shell"}
+WRITE_TOOLS = {"Bash": "shell", "apply_patch": patch_paths}
+# No Codex tool has been recorded as never writing (the probe saw ``Bash`` and ``apply_patch``): any other tool is
+# refused in a peer turn until the owner names it in ``<config>/peer-tools``.
 READ_TOOLS = ()
+
+# a turn label's source → the answer of ``turn_origin``; ``wake`` is not yet known, so it is ``unknown``
+LABEL_ORIGIN = {"owner": "owner", "chat": "owner_chat", "peer": "peer"}
 
 
 def role_of(hook_input: dict) -> Optional[str]:
@@ -36,8 +68,18 @@ def role_of(hook_input: dict) -> Optional[str]:
 
 
 def turn_origin(hook_input: dict, since: float) -> str:
-    """Codex has no turn source the bridge reads yet: ``unknown``, so the marks decide."""
-    return "unknown"
+    """From the turn label the bridge's own prompt hook wrote: the answer of the label whose ``turn_id`` is the input's;
+    ``unknown`` for a ``wake`` label, no label, a label of another turn and anything that cannot be read."""
+    try:
+        role, tid = role_of(hook_input), hook_input.get("turn_id")
+        if not role or not isinstance(tid, str) or not tid or "/" in role:
+            return "unknown"
+        d = json.loads((paths.marks_dir() / f"{role}.turn").read_text(encoding="utf-8"))
+        if not isinstance(d, dict) or d.get("turn_id") != tid:
+            return "unknown"
+        return LABEL_ORIGIN.get(d.get("source"), "unknown")   # type: ignore[arg-type]
+    except Exception:
+        return "unknown"
 
 
 def refuse(reason: str) -> Tuple[str, str, int]:
@@ -133,4 +175,36 @@ def wake(name: str, *, model: Optional[str], args: List[str], flags: dict, unrea
     if model:
         argv += [MODEL_FLAG, model]
     argv += ["resume", sid, dispatch.wake_prompt(name, unread)]
-    return argv, os.path.expanduser(d)
+    err = _err_file(name)
+    try:
+        paths.private_dir(err.parent)
+        err.unlink(missing_ok=True)   # a note of an earlier launch never speaks for this one
+    except OSError:
+        return argv, os.path.expanduser(d)
+    return ["/bin/sh", "-c", _KEEP_STDERR, "aimost-codex-wake", str(err)] + argv, os.path.expanduser(d)
+
+
+# Runs the resume with its stderr kept in a file (then passed on), so ``held`` can tell a session another process holds.
+_KEEP_STDERR = 'f=$1; shift; "$@" 2>"$f"; rc=$?; cat "$f" >&2; exit $rc'
+HELD_TEXT = "active writer"
+
+
+def _err_file(name: str) -> Path:
+    return paths.state_dir() / "adapters" / "codex-wake" / f"{name}.err"
+
+
+def held(name: str) -> Optional[str]:
+    """The session the role's last resume found held by another process (Codex refused it with "active writer": an open
+    terminal or the desktop app keeps it), or None. Read once: the note is removed."""
+    f = _err_file(name)
+    try:
+        text = f.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    if HELD_TEXT not in text:
+        return None
+    try:
+        f.unlink()
+    except OSError:
+        pass
+    return find(name) or "its session"

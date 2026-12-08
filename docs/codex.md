@@ -1,60 +1,65 @@
 # Codex sessions with the bridge
 
 How to run a Codex session as a role: the Codex CLI and the Codex view of the ChatGPT desktop app.
-What is written here was run on a disposable stand on 8 December 2026 with Codex 0.174.0 (CLI and the desktop app's `0.174.0-alpha` build); a step that was not run says so.
-The change that writes the hooks for you (`aimost setup --codex`) is proposed in [pull request 101](https://github.com/lucard17/ai-most/pull/101); until it lands, the hooks are set up by hand as below.
+What is written here about Codex itself was run on a disposable stand on 8 December 2026 with Codex 0.174.0 (CLI and the desktop app's `0.174.0-alpha` build); a step that was not run says so.
 
-## 1. `aimost` must resolve in a login shell
-
-Codex runs every command of a session through a login shell, which rebuilds `PATH` from the profile.
-A `PATH` set only in the environment of the Codex process does not reach the session's commands: the session reads its inbox, answers, and its `aimost post` fails with `aimost: command not found`.
+## 1. Set up the hooks
 
 ```sh
-bash -lc 'command -v aimost'      # must print a path
+aimost setup --codex
 ```
 
-When it prints nothing, link the command into a directory of the login `PATH`, for example `ln -s <plugin>/bin/aimost ~/.local/bin/aimost`, and do the same for `aimost-hook`.
+It writes the *[bridge](glossary.md#bridge)*'s hooks into Codex's user hooks file, `$CODEX_HOME/hooks.json` (default `~/.codex/hooks.json`):
 
-## 2. The hooks
+| Event | Hook | Matcher |
+| ----- | ---- | ------- |
+| `UserPromptSubmit` | `inbox` — labels the turn, hands the inbox to a wake's turn | — |
+| `PreToolUse` | `confirm-guard` and `quote-guard` | `^Bash$` |
+| `PreToolUse` | `peer-guard` | `.*` (every tool) |
+| `PostToolUse` | `inbox` — urgent events after a tool call, `additionalContextLimit` `0` | `.*` |
+| `Stop` | `inbox` — the rest at the end of the turn | — |
 
-Codex reads the hooks of the user layer from `$CODEX_HOME/hooks.json` (default `~/.codex/hooks.json`).
-Add the bridge's groups next to your own.
-The settings list of the desktop app calls every handler "Hook 1", "Hook 2" (seen); a `name` field is not shown, and `statusMessage` is the label Codex shows when a row is expanded and while the hook runs (Codex's documentation and its issue 25293, not run here).
+Every handler carries `--harness codex`, so the guards read the codex *[adapter](glossary.md#adapter)*'s facts, and a `statusMessage` naming it (`aimost: inbox`, `aimost: peer guard`, …), the only label Codex shows for a hook: the desktop app lists them as "Hook 1", "Hook 2".
 
-```json
-{
-  "hooks": {
-    "UserPromptSubmit": [{"hooks": [
-      {"type": "command", "command": "aimost-hook inbox --harness codex", "timeout": 30, "statusMessage": "aimost: inbox"}]}],
-    "Stop": [{"hooks": [
-      {"type": "command", "command": "aimost-hook inbox --harness codex", "timeout": 30, "statusMessage": "aimost: inbox"}]}],
-    "PreToolUse": [{"matcher": ".*", "hooks": [
-      {"type": "command", "command": "aimost-hook confirm-guard --harness codex", "timeout": 30, "statusMessage": "aimost: confirmation guard"},
-      {"type": "command", "command": "aimost-hook peer-guard --harness codex", "timeout": 30, "statusMessage": "aimost: peer guard"},
-      {"type": "command", "command": "aimost-hook quote-guard --harness codex", "timeout": 30, "statusMessage": "aimost: quote guard"}]}]
-  }
-}
-```
+The handlers call a *[shim](glossary.md#shim)*, `~/.config/aimost/codex/aimost-hook`, whose content never changes; it runs the code named in `code-root` next to it.
+`aimost setup --fix` and the plugin's start-of-session hook point `code-root` at a new version after an update, so the hook commands, and Codex's trust in them, stay as they are.
 
-`--harness codex` names the adapter whose facts the guards read.
-The matcher `.*` makes the guards see every tool, file edits included: a GPT model edits files with the tool `apply_patch`, a model without that tool sends the same patch as a shell command.
+Your own hooks in the file are kept in their place: the *bridge*'s groups are appended after yours, because Codex keys a hook's trust by its position, and a group inserted before yours would make Codex ask you to trust yours again.
+Before every write the old file is copied to `hooks.json.aimost-<UTC time>.bak`; a file that is not valid JSON is never rewritten.
+A second run that finds the block current writes nothing and says so; a changed block is rewritten in its own positions.
+When your `config.toml` declares hooks inline (`[[hooks.<Event>]]`), nothing is written, since Codex warns about a layer with both forms, and the command prints the same block as TOML for you to add there.
 
-## 3. Trust the hooks — nothing runs until you do
+`aimost setup --codex` also checks that `aimost` resolves in a login shell.
+Codex runs a session's commands through one, which rebuilds `PATH` from the profile: a `PATH` set only in the environment of the Codex process does not reach the session, and its `aimost post` fails with `aimost: command not found`.
+Where `bash -lc 'command -v aimost'` prints nothing, the command names the fix, for example `ln -s <plugin>/bin/aimost ~/.local/bin/aimost`.
+
+## 2. Trust the hooks — nothing runs until you do
 
 A hook you have not trusted is skipped **silently** in `codex exec` and in the desktop app: no prompt, no error, the session simply never sees its inbox.
 Only the interactive CLI asks at start ("Hooks need review … new or changed" → "Trust all and continue").
-Trust is tied to each hook's own entry: any edit of a hook — its command, its timeout, even its `statusMessage` — makes that hook alone untrusted again, silently.
-A change of the file a hook's command runs keeps the trust, so point the command at a stable path.
+The *bridge* never writes trust for you and never passes `--dangerously-bypass-hook-trust`.
 
-- **Codex CLI**: type `/hooks` in an interactive session and trust the bridge's hooks.
+- **Codex CLI**: type `/hooks` in an interactive session and trust the *bridge*'s hooks.
 - **ChatGPT desktop app, Codex view**: Settings → Hooks ("User config, All projects") → **Trust all**, and check that the switch of every hook is on.
 
-The app wrote its trust into `$CODEX_HOME/config.toml` (`hooks.state`, seen), the file the CLI reads its trust from (Codex's documentation), so one `CODEX_HOME` needs trusting once.
+Trust is tied to each handler: any edit of a handler — its command, its timeout, even its `statusMessage` — makes that handler alone untrusted again, silently.
+A change of the file a command runs keeps the trust, which is what the *shim* relies on.
+The app writes its trust into `$CODEX_HOME/config.toml` (`hooks.state`), the file the CLI reads, so one `CODEX_HOME` needs trusting once.
+
+## 3. Check
+
+`aimost setup --check` reports the Codex block wherever `codex` is on `PATH` or `$CODEX_HOME` exists: current, stale, partly there or missing, each with `aimost setup --codex` as the fix.
+On Python 3.11 and later it reads `hooks.state` and says which of the block's handlers have no trust entry; on an older Python it says it cannot tell.
+A trust entry is read as trusted once: the *bridge* cannot recompute Codex's hash, so after an edit trust the block again.
+It also fails when `codex features list` shows `hooks` off (`codex features enable hooks`) or `aimost` is out of a login shell's reach.
+
+A bridge block copied by hand from an older README (it runs `aimost-hook` without the *shim*) is kept as yours, and the check warns that both blocks call the inbox and names the hand-copied handlers to remove.
+An event is still handed once while both run: the inbox is read through one cursor under a lock.
 
 ## 4. The role
 
 Start the session with `AIMOST_ROLE=<role>` in its environment, the role being one whose bot the connection admits (`aimost bot add <role> --admit`).
-The first hook of that session names its session id to the bridge; the bundled `codex` adapter resumes exactly that session later and never another one.
+The first hook of that session names its session id to the *bridge*; the bundled `codex` *adapter* resumes exactly that session later and never another one.
 
 ## 5. Waking a closed session
 
@@ -66,11 +71,52 @@ aimost wake add <role> --adapter codex --args -C --args <dir>
 On an event for the role the dispatcher runs `codex exec <args> resume <session id> "<wake prompt>"`; the session reads its inbox through its `UserPromptSubmit` hook and answers in the thread.
 Codex's own flags go into `--args`, one per occurrence (for example `--args -s --args workspace-write`).
 
-## A session open in the terminal or the app is not resumed
+### A session open in the terminal or the app is not resumed
 
 Codex 0.174 runs an interactive session through a background `codex app-server` that stays after you close the terminal or the app and keeps the session to itself.
-While it runs, the bridge's wake of that session (`codex exec resume`) fails with "thread … already has an active writer", and the chat event waits.
-A message you type into a running turn is taken after the turn's next tool call, in the same turn.
+While it runs, the dispatcher's resume fails with "thread … already has an active writer".
+The dispatcher reads that as a live session: the event stays unread, `dispatch.log` names the session as held by another process, and no wake failure is counted; the open session gets the event at its next turn.
+
+## How a Codex turn is guarded
+
+Codex has no transcript the *bridge* reads, so the *bridge*'s own `UserPromptSubmit` hook writes a *[turn label](glossary.md#turn-label)* for every turn, `<state>/marks/<role>.turn`, keyed by the turn's `turn_id`:
+
+- `wake` — the dispatcher's wake prompt for this role;
+- `owner` — any other prompt: you typed it, at the start of a turn or into a running one (Codex submits a typed message after the turn's next tool call, under the same `turn_id`);
+- `chat` and `peer` — a wake's turn raised by the events it was handed: your chat message, or a peer's post.
+
+A label only goes up within a turn, except that your typed prompt takes the rest of the turn for you and clears the *[peer mark](glossary.md#peer-mark)*.
+A continuation after the hook blocked `Stop` fires no `UserPromptSubmit` and keeps its `turn_id`, so it keeps its label.
+The codex *adapter* answers the guards from the label of the current `turn_id`: `owner`, `owner_chat` (from `chat`) or `peer`; for `wake`, no label, or a label of another turn it answers `unknown`, and the marks decide as for any harness.
+
+File edits reach the guards as `apply_patch`, with the patch text in `tool_input.command`.
+In a peer's turn the peer guard reads the paths of every `Add File`, `Update File`, `Delete File` and `Move to` header, resolved against the session's directory, and lets the patch through only when all of them are inside the *[scratch directories](glossary.md#scratch-directory)*; a patch whose paths it cannot read is refused.
+A model without Codex's native patch tool sends the same patch as a shell command (`apply_patch <<'PATCH' … PATCH`), which the guard reads as any other shell command.
+
+## When the inbox reaches the session
+
+| The turn | `UserPromptSubmit` | after a tool call (`PostToolUse`) | `Stop` |
+| -------- | ------------------ | --------------------------------- | ------ |
+| a wake's or a peer's | the unread events | the urgent ones (answers, messages, reactions) | the rest, as a continuation |
+| yours | nothing | the urgent ones, no peer's post | the waiting events, as a continuation; a peer's post only as one line saying it waits |
+
+In a turn you started, Codex answered your prompt and left the events handed beside it alone (the desktop app, `gpt-6.2-sol`), so they wait for the turn's `Stop`, where the *bridge* blocks the stop and Codex continues with them as a request of their own.
+After a tool call the events go out as `hookSpecificOutput.additionalContext`; whether the model acts on that context depends on the model (a local open-weight model did, `gpt-6.2-sol` did not mention it), so an event handed there is handed once more at the same turn's `Stop`, under a line saying it came after a tool call and may already be done.
+A subagent's tool call (`agent_id` in the input) is passed over.
+
+## Removing the hooks
+
+```sh
+aimost setup --codex --remove
+```
+
+Only the *bridge*'s handlers go, with the same backup; your groups that followed them move up, and the command names them, because Codex asks to trust a moved group again.
+
+## The probe — run it on a new Codex release
+
+What the setup and the hooks rely on was recorded by a probe on the stand: `tests/probe/codex-hooks.sh` runs `codex exec` and `codex exec resume` in the stand's container (`tests/integration/codex`) with a recording hook, and `tests/test_codex_probe.py` checks the records (`AIMOST_CODEX_PROBE=1 AIMOST_CODEX_PROBE_REC=<probe.jsonl>`).
+The questions that need the interactive CLI or your own trust are a manual checklist in the script's header.
+Run both again on a new Codex release: a change of the hook input, the trust key or the patch format would break the guards quietly, and the *turn label* fails closed to the marks.
 
 ## The CLI and the desktop app together
 
@@ -81,15 +127,8 @@ They do not share a live session: one side at a time holds it.
 While the app runs it holds its own sessions — even idle ones — and `codex exec resume` of one of them fails with "active writer"; with the app closed, the CLI resumes it, and the app shows the CLI's turns in that session after it starts again — one session can be carried on from both, one at a time.
 The app reads its list of sessions when it starts: a session begun in the CLI shows up in the app after the app is restarted.
 
-## What was seen working (8 December 2026)
-
-- A post of the owner to the role's bot: 📬 → 👀, the session resumed, answered in the thread, asked a question with buttons, and the owner's press woke it again with the answer.
-- A hook's `Stop` answer `decision: block` continues the turn under the same turn id; the continuation fires no `UserPromptSubmit`.
-- In the desktop app the bridge's hooks were listed under Settings → Hooks, untrusted and switched off, until "Trust all".
-- In the desktop app, once trusted, the `UserPromptSubmit` hook of a turn the person started handed the waiting chat event to the session (📬 → 👀 → 🔨 → ✅ on the post); `gpt-6.2-sol` answered the person's own prompt and did not act on the event, so nothing came back to the thread.
-  The ✅ says the turn that received the event ended, not that the event was answered: in the app, write to the session about the chat event, or let the bridge resume it.
-
 ## Not yet verified
 
-- A session open in the desktop app receiving a chat event without the person typing: the dispatcher's resume starts a CLI copy of the session, not the app's window.
-- The guards in a turn a peer started, on a GPT model.
+- The setup command, the *turn label*, the patch guard and the repeat at `Stop` on a live Codex: they are covered by the test suite against the hook inputs the probe recorded, not yet run on the stand.
+- A session open in the desktop app receiving a chat event without you typing: the dispatcher's resume starts a CLI copy of the session, not the app's window.
+- `.*` reaching an MCP tool and web search, and the hooks inside Codex's own sandbox: the probe has not called them yet.

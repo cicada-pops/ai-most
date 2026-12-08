@@ -1242,6 +1242,58 @@ class Policy(DispatchTest):
         self.assertIn("aimost wake add steward --relaunch on", self.posted())
 
 
+class CodexWake(DispatchTest):
+    """delivery: "Codex uses the same inboxes" — a resume refused because another process holds the session."""
+
+    registry, codex_bin, codex_calls, streaks = Policy.registry, Policy.codex_bin, Policy.codex_calls, Policy.streaks
+
+    def codex_entry(self, role="steward", session="sess-1", extra=""):
+        return Policy.codex_entry(self, role, session, extra)
+
+    def held_codex(self, message):
+        self.codex_entry("steward")
+        exe = self.tmp / "codex-bin"
+        exe.write_text('#!/bin/sh\necho "$AIMOST_ROLE $* @$PWD" >> %s/codex-calls\necho "%s" >&2\nexit 1\n'
+                       % (self.tmp, message))
+        exe.chmod(0o755)
+
+    def test_an_active_writer_is_a_live_session(self):
+        self.registry(self.codex_entry("steward"))
+        self.held_codex("Error: thread sess-1 already has an active writer")
+        self.once()
+        self.assertIn("resume sess-1", self.codex_calls())
+        self.once(AIMOST_WAKE_VERIFY_S="0")
+        log = self.dlog()
+        self.assertEqual(log.count("held by another process"), 1, log)
+        self.assertIn("sess-1", log.splitlines()[-1])
+        self.assertNotIn("NOT read within", log)
+        self.assertNotIn("steward" + SEP + "adapter", self.streaks(), "no wake failure is counted")
+        self.assertEqual(self.box.count(), 1, "the event stays unread")
+
+    def test_another_refusal_still_counts(self):
+        self.registry(self.codex_entry("steward"))
+        self.held_codex("Error: model not found")
+        self.once()
+        self.codex_calls()
+        self.once(AIMOST_WAKE_VERIFY_S="0")
+        self.assertIn("NOT read within", self.dlog())
+        self.assertEqual(self.streaks()["steward" + SEP + "adapter"]["streak"], 1)
+
+    def test_a_held_note_of_an_earlier_wake_is_not_reused(self):
+        self.registry(self.codex_entry("steward"))
+        self.held_codex("Error: thread sess-1 already has an active writer")
+        self.once()
+        self.codex_calls()
+        self.once(AIMOST_WAKE_VERIFY_S="0")
+        self.codex_bin()                                      # the session is free now, but the launch reads nothing
+        (self.tmp / "codex-calls").unlink()
+        self.box.put("again")
+        self.once()
+        self.codex_calls()
+        self.once(AIMOST_WAKE_VERIFY_S="0")
+        self.assertEqual(self.streaks()["steward" + SEP + "adapter"]["streak"], 1)
+
+
 class NudgeContract(DispatchTest):
     """Group 6c: the nudge is a capability of the harness — the dispatcher asks the role's adapter's ``nudge`` for any
     harness, keeps the streaks, the floors and the cursor verdict, and runs no courier and no ``claude`` for a role of

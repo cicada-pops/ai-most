@@ -17,6 +17,13 @@
                               settings are never written — their residue prints as exact commands
   --no-services               neither install nor check services (run `aimost link serve` and `aimost dispatch serve`
                               yourself)
+  aimost setup --codex         the bridge's hooks in Codex's user hooks file ($CODEX_HOME/hooks.json): appended after
+                              your own groups, never moving them, with a backup before every write; a second run that
+                              finds them current writes nothing. Then trust them in Codex: `/hooks` in the CLI,
+                              Settings → Hooks → Trust all in the desktop app (an untrusted hook is skipped silently)
+  aimost setup --codex --remove
+                              only the bridge's Codex hooks go; your groups that followed them are named, since
+                              Codex asks to trust them again
 
 ``aimost setup`` also resolves each connection's ``EDGE_ACCOUNT=<login>`` (the account that relays button presses and
 writes command posts) to its id once and remembers it next to the owner's; the bridge accepts a press or a command only
@@ -24,7 +31,7 @@ from that id.
 
 Connections and bot tokens are written by hand (``<config>/connections/<name>.env``, ``<config>/bots/<name>/<role>``)
 or by ``aimost bot add``; values come from the chat admin and never go into git. The Claude Code plugin registers the
-hooks; this command installs everything else. Service manager override: ``AIMOST_SERVICE_MANAGER=systemd|launchd|none``.
+hooks for Claude Code, ``--codex`` writes them for Codex; this command installs everything else. Service manager override: ``AIMOST_SERVICE_MANAGER=systemd|launchd|none``.
 """
 
 from __future__ import annotations
@@ -270,6 +277,12 @@ def main(argv: List[str]) -> int:
     if any(a in ("-h", "--help") for a in argv):
         print(__doc__)
         return 0
+    if "--codex" in argv:
+        from . import codex_setup
+        if any(a not in ("--codex", "--remove") for a in argv):
+            print(__doc__)
+            return 2
+        return codex_setup.remove() if "--remove" in argv else codex_setup.install()
     if any(a not in ("--check", "--fix", "--no-services") for a in argv):
         print(__doc__)
         return 2

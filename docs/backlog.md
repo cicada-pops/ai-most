@@ -41,3 +41,4 @@ An idea becomes a change only through its own proposal; rejected ideas are not k
 - 2026-12-06 — the Codex session name as the role (`/rename` writes `session_index.jsonl`; there is no launch flag, and a background session would need the bridge to append the index line itself, under a lock).
 - 2026-12-06 — the Codex adapter's `find` by name and `wake` by id: names collide, so `find` should answer the id of the newest index line naming the role and `wake` should always run `codex exec resume <id>`.
 - 2026-12-06 — a sandboxed default for Codex roles (profile, exec-policy rule, directory trust), which `aimost mcp` would make unnecessary.
+- 2026-12-09 — the Codex probe with an MCP tool and a web search call (whether `.*` reaches them, which names they carry, which never write and belong in the codex adapter's `READ_TOOLS`) and inside Codex's own sandbox (whether a hook writes under the state directory there).

@@ -1,7 +1,8 @@
 """The first-run chain ``aimost setup`` checks and fixes (first-run-bootstrap spec): from a bare machine to a session
 that answers its first wake. Each failure line names the command that fixes it; ``fix`` performs only the idempotent
-half — rewriting a lagging service unit to the code line the plugin cache points at and adding missing wake-registry
-entries (through the registry writer) — and prints the rest for the person to run. Claude Code settings are read, never written: the inbound gate is
+half — rewriting a lagging service unit to the code line the plugin cache points at, pointing the Codex hooks' shim at
+that code (``codex_setup.refresh_code_root``) and adding missing wake-registry entries (through the registry writer) —
+and prints the rest for the person to run. Claude Code settings are read, never written: the inbound gate is
 named, not set.
 
 Fixture hooks for tests: AIMOST_PLUGIN_INSTALLED (registry json), AIMOST_PLUGIN_CACHE, AIMOST_CLAUDE_SETTINGS,
@@ -102,11 +103,12 @@ def _toml_reader_line(out) -> int:
 
 
 def check(out=print) -> int:
-    """The first-run chain, one line per gap; every ✗ names its fixing command. Then the guards' harness facts and what
-    the retired admin relay left behind."""
+    """The first-run chain, one line per gap; every ✗ names its fixing command. Then the guards' harness facts, what
+    the retired admin relay left behind, and the bridge's Codex hooks where Codex is on this machine."""
+    from . import codex_setup
     bad = _chain(out) | _guard_facts(out)
     _leftover_lines(out)
-    return bad
+    return bad | codex_setup.check(out)
 
 
 # What the guards read from an adapter, and what each missing one leaves open: (name, is a gap that leaves the harness
@@ -254,6 +256,9 @@ def _migration_refusal() -> Optional[str]:
 def fix(out=print) -> int:
     """The idempotent half: units to the cache code line, missing wake.list lines. Prints the manual residue."""
     plugin = plugin_install_path()
+    if plugin is not None:   # the Codex hooks run the plugin's code through the shim: point it there, the hooks unchanged
+        from . import codex_setup
+        codex_setup.refresh_code_root(plugin, out)
     if install.service_manager() == "systemd" and plugin is not None:
         vals = install.values()
         vals["PYTHONPATH"] = str(plugin / "src")
