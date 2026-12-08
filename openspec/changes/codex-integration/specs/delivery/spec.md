@@ -7,7 +7,7 @@ The hook input of a subagent's tool call (`agent_id` in the input) is passed ove
 
 An agent outside Claude Code SHALL be woken through the *[wake registry](../../../../../docs/glossary.md#wake-registry)*: by a *[harness adapter](../../../../../docs/glossary.md#adapter)* that names its harness — the bundled `codex` one — or by its own `cmd` entry (which gets the role, the number of events and a prompt) where the *bridge* ships no *adapter* for the harness.
 Where the hook format differs, events MUST NOT be swallowed silently.
-A resume that Codex refuses because another process holds the session ("active writer" — an open terminal or app keeps it through `codex app-server`) SHALL be read by the codex *adapter* as a live session: the events stay unread, the dispatcher logs one line naming the holder, and it does not count as a failed wake.
+A resume that Codex refuses because another process holds the session ("active writer" — an open terminal or app keeps it through `codex app-server`) SHALL be read by the codex *adapter* as a live session: the events stay unread, the dispatcher logs one line naming the session as held, and it does not count as a failed wake.
 
 #### Scenario: a Codex turn starts
 - **WHEN** a role runs on Codex and starts a turn
