@@ -2,20 +2,26 @@
 
 ### Requirement: Codex uses the same inboxes
 For Codex (hook input with `turn_id`) the role name SHALL come from `AIMOST_ROLE`, and the inbox SHALL be handed over at the start of the turn (UserPromptSubmit), after a tool call where the urgent events of the delivery rule apply (PostToolUse), and at its end (Stop).
-The delivery after a tool call applies only where the probe confirmed the answer format Codex accepts for `PostToolUse`; where it did not, that part of this requirement, its scenario and the matching group of the tasks are removed before the change is archived, and the events wait for the end of the turn.
+After a tool call the hook SHALL answer in the shape the probe recorded Codex hands to the model (`hookSpecificOutput.additionalContext`); whether the model acts on it is the model's, so an event handed there SHALL be handed again at the turn's `Stop` when the session has not read its inbox since.
 The hook input of a subagent's tool call (`agent_id` in the input) is passed over, as it is on Claude Code.
 
 An agent outside Claude Code SHALL be woken through the *[wake registry](../../../../../docs/glossary.md#wake-registry)*: by a *[harness adapter](../../../../../docs/glossary.md#adapter)* that names its harness — the bundled `codex` one — or by its own `cmd` entry (which gets the role, the number of events and a prompt) where the *bridge* ships no *adapter* for the harness.
 Where the hook format differs, events MUST NOT be swallowed silently.
+A resume that Codex refuses because another process holds the session ("active writer" — an open terminal or app keeps it through `codex app-server`) SHALL be read by the codex *adapter* as a live session: the events stay unread, the dispatcher logs one line naming the holder, and it does not count as a failed wake.
 
 #### Scenario: a Codex turn starts
 - **WHEN** a role runs on Codex and starts a turn
 - **THEN** unread inbox events are part of the turn's context
 Test: `tests/test_hooks.py` (InboxHook: codex, ConfirmGuard: codex), `tests/test_dispatch.py` (OwnCommand)
 
+#### Scenario: the session is open in the terminal or the app
+- **WHEN** a Codex role's session is held by an open terminal or the desktop app, and an event for the role arrives
+- **THEN** the dispatcher's resume is refused with "active writer", the log names the session as held, the event stays unread, and no wake failure is counted
+Test: `tests/test_dispatch.py` (CodexWake.test_an_active_writer_is_a_live_session) — NEW
+
 #### Scenario: an answer arrives while a Codex session works
 - **WHEN** a Codex role is working, and an `answer` arrives in its inbox
-- **THEN** it is in the session's context after its next tool call, in the shape Codex's `PostToolUse` accepts, and a peer's post in an *owner*'s turn is not handed over
+- **THEN** it is in the session's context after its next tool call, in the shape Codex's `PostToolUse` accepts, a peer's post in an *owner*'s turn is not handed over, and if the session ends the turn without reading its inbox the answer is handed again at `Stop`
 Test: `tests/test_hooks.py` (CodexPostToolUse) — NEW
 
 ### Requirement: An adapter names the harness facts the guards rest on
@@ -82,8 +88,10 @@ The *bridge*'s groups SHALL be appended after the *[owner](../../../../../docs/g
 A run that finds the *bridge*'s handlers present and current SHALL write nothing and say so; one that finds them stale SHALL rewrite only the *bridge*'s groups.
 Every write SHALL be preceded by a copy `hooks.json.aimost-<UTC time>.bak` and done by atomic replace; a file that is not valid JSON MUST NOT be rewritten, and while the user's `config.toml` declares inline `[hooks]` the write SHALL be refused with the same block printed as TOML for the *owner* to add.
 `aimost setup --codex --remove` SHALL remove only the *bridge*'s handlers and the groups that leaves empty, with the same backup, naming the *owner*'s groups whose position shifted.
-The *bridge* MUST NOT write hook trust and MUST NOT configure `--dangerously-bypass-hook-trust`; the result and `aimost setup --check` SHALL name `/hooks` in Codex as the step that trusts the block.
-Where `codex` is on `PATH` or `$CODEX_HOME` exists, `aimost setup --check` SHALL report the block as current, stale, partly present or missing, and `features.hooks` turned off, each with the command that fixes it; where the Python it runs on can read TOML (3.11 and later) it SHALL also say whether Codex trusts the block, and elsewhere say that it cannot tell.
+Every handler SHALL carry a `statusMessage` naming it (`aimost: inbox`, `aimost: peer guard`, …), the only label Codex shows for a hook.
+The *bridge* MUST NOT write hook trust and MUST NOT configure `--dangerously-bypass-hook-trust`; the result and `aimost setup --check` SHALL name the step that trusts the block — `/hooks` in the CLI, Settings → Hooks → Trust all in the desktop app — and say that an untrusted hook is skipped without a word.
+`aimost setup --codex` and `--check` SHALL check that `aimost` resolves in a login shell, since Codex runs a session's commands through one, and name the fix where it does not.
+Where `codex` is on `PATH` or `$CODEX_HOME` exists, `aimost setup --check` SHALL report the block as current, stale, partly present or missing, and `features.hooks` turned off, each with the command that fixes it; where the Python it runs on can read TOML (3.11 and later) it SHALL also say which of the block's handlers have a `trusted_hash` under `hooks.state` in `config.toml` — the *bridge* cannot recompute Codex's hash, so a handler with an entry is reported as trusted once, to be trusted again after any edit — and elsewhere say that it cannot tell.
 A *bridge* handler copied into the hooks file by hand, without the *shim*, SHALL be kept as the *owner*'s, and `aimost setup --check` SHALL warn that both blocks call the inbox and offer to remove the hand-copied one. Test: `tests/test_codex_setup.py` (HooksFile), `tests/test_setup.py` (CodexCheck) — NEW
 
 #### Scenario: the owner already has a hook
@@ -122,6 +130,11 @@ Test: `tests/test_setup.py` (CodexCheck.test_missing_block, CodexCheck.test_no_c
 Test: `tests/test_setup.py` (CodexCheck.test_hand_copied_block_warned), `tests/test_hooks.py` (InboxHook: codex, two hooks one event) — NEW
 
 #### Scenario: trusted or not
-- **WHEN** the Python is 3.11 or later and `config.toml` holds no `hooks.state` entry for the block, and again with an entry whose hash matches
-- **THEN** `aimost setup --check` says the block is not trusted, and then that it is trusted; on an older Python it says it cannot tell and names `/hooks`
+- **WHEN** the Python is 3.11 or later and `config.toml` holds no `hooks.state` entry for the block's handlers, and again with a `trusted_hash` entry for each
+- **THEN** `aimost setup --check` says the block is not trusted, and then that it was trusted; on an older Python it says it cannot tell; each time it names `/hooks` and Settings → Hooks
 Test: `tests/test_setup.py` (CodexCheck.test_trust_state) — NEW
+
+#### Scenario: the hooks carry their names, and `aimost` is in reach
+- **WHEN** `aimost setup --codex` writes the block on a machine where `bash -lc 'command -v aimost'` prints nothing
+- **THEN** every handler of the block has a `statusMessage` starting with `aimost:`, and the output names the login-shell fix for `aimost`
+Test: `tests/test_codex_setup.py` (HooksFile.test_handlers_are_named, HooksFile.test_login_shell_path) — NEW

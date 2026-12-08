@@ -35,8 +35,10 @@ Test: `tests/test_hooks.py` (CodexTurnSource.test_owner_prompt_clears_peer_mark)
 ## ADDED Requirements
 
 ### Requirement: A Codex turn carries its source from the bridge's own prompt hook
-On a Codex `UserPromptSubmit` the inbox hook SHALL label the turn, before it hands any event, in the *[turn label](../../../../../docs/glossary.md#turn-label)* `<marks>/<role>.turn` with the input's `turn_id`: `wake` when the prompt starts with the dispatcher's wake prefix for this role, `continuation` (keeping the turn's source) when the prompt equals the reason the hook itself returned on the session's last blocking `Stop`, and `owner` for any other prompt.
-The events handed in a turn not labelled `owner` SHALL raise its label — `chat` for the *[owner](../../../../../docs/glossary.md#owner)*'s chat message, `peer` for a peer's post — and a label MUST NOT go down within a turn.
+On a Codex `UserPromptSubmit` the inbox hook SHALL label the turn, before it hands any event, in the *[turn label](../../../../../docs/glossary.md#turn-label)* `<marks>/<role>.turn` with the input's `turn_id`: `wake` when the prompt starts with the dispatcher's wake prefix for this role, and `owner` for any other prompt.
+A continuation after the hook blocked `Stop` fires no `UserPromptSubmit` and keeps its `turn_id`, so it keeps the turn's label.
+The events handed in a turn not labelled `owner` — at its start, after a tool call, or on a blocked `Stop` — SHALL raise its label: `chat` for the *[owner](../../../../../docs/glossary.md#owner)*'s chat message, `peer` for a peer's post.
+A label MUST NOT go down within a turn, with one exception the canon already makes for Claude Code: a prompt the *owner* types into the running turn (Codex fires `UserPromptSubmit` for it under the same `turn_id`) labels the rest of the turn `owner` and clears the marks.
 An `owner` turn SHALL clear the peer and chat marks set before it, and a peer's post text MUST NOT be handed into it: only the events before the first peer post and one line about the rest, the post itself waiting for a turn of its own.
 The bundled `codex` *adapter*'s `turn_origin` SHALL answer `owner`, `owner_chat` or `peer` from the label whose `turn_id` equals the input's, and `unknown` for a `wake` label, for no label, for a label of another turn and for a label it cannot read; the guards then decide on the marks as for any `unknown`. Test: `tests/test_hooks.py` (CodexTurnSource), `tests/test_adapters.py` (CodexFacts) — NEW
 
@@ -51,9 +53,14 @@ Test: `tests/test_hooks.py` (CodexTurnSource.test_wake_raised_to_peer) — NEW
 Test: `tests/test_hooks.py` (CodexTurnSource.test_chat_message_makes_an_owner_chat_turn) — NEW
 
 #### Scenario: the bridge's own continuation
-- **WHEN** the inbox hook blocked `Stop` with a batch holding a peer's post, and Codex submits that reason as the next prompt
-- **THEN** the prompt is recognized as the continuation, the label stays `peer`, and the *peer mark* is not cleared
-Test: `tests/test_hooks.py` (CodexTurnSource.test_continuation_keeps_source) — NEW
+- **WHEN** the inbox hook blocks `Stop` with a batch holding a peer's post, and Codex continues the turn under the same `turn_id` with no `UserPromptSubmit`
+- **THEN** the label of that turn is `peer` from the `Stop` on, and a writing command in the continuation is refused
+Test: `tests/test_hooks.py` (CodexTurnSource.test_a_blocked_stop_raises_the_label) — NEW
+
+#### Scenario: the owner types into a running peer turn
+- **WHEN** a Codex turn is labelled `peer`, and the *owner* types a message into it, which Codex submits after the next tool call as `UserPromptSubmit` with the same `turn_id`
+- **THEN** the label of that turn becomes `owner`, the *peer mark* is cleared, and the next `git commit` in the turn passes the peer guard
+Test: `tests/test_hooks.py` (CodexTurnSource.test_owner_typing_mid_turn_takes_the_turn) — NEW
 
 #### Scenario: no peer text in the owner's turn
 - **WHEN** the *owner* types a prompt while the inbox holds the *owner*'s chat message and then a peer's post

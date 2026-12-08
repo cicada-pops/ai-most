@@ -12,7 +12,7 @@ What only a model turn can show is a probe question (P1–P10), answered by grou
 - The input of every turn-scoped hook carries `session_id`, `turn_id`, `transcript_path`, `cwd`, `hook_event_name`, `model` and `permission_mode`; `UserPromptSubmit` adds `prompt`, `Stop` adds `stop_hook_active` and `last_assistant_message`, `PreToolUse` adds `tool_name`, `tool_use_id`, `tool_input`; `session_id` is a required field of all three (https://github.com/openai/codex/tree/main/codex-rs/hooks/schema/generated).
 - A `Stop` answer `{"decision": "block", "reason": …}` keeps Codex going: the reason becomes a continuation prompt that acts like a new user prompt (https://developers.openai.com/codex/hooks).
 - `UserPromptSubmit` takes plain stdout or `hookSpecificOutput.additionalContext` as developer context; a `PreToolUse` refusal is exit code 2 with the reason on stderr or `permissionDecision: "deny"` (same page and the output schemas).
-- The documented `PostToolUse` output is `hookSpecificOutput.additionalContext`, plain stdout is ignored there, and each handler has an `additionalContextLimit` (default 2500 tokens, `0` passes everything) (same page); nothing has run it yet, which is P9.
+- The documented `PostToolUse` output is `hookSpecificOutput.additionalContext`, plain stdout is ignored there, and each handler has an `additionalContextLimit` (default 2500 tokens, `0` passes everything) (same page); P9 ran it.
 - File edits reach `PreToolUse` with `tool_name` `apply_patch`; a matcher `Edit` or `Write` also matches it (https://github.com/openai/codex/blob/main/codex-rs/hooks/src/events/pre_tool_use.rs, the hooks page).
 - The rollout file `~/.codex/sessions/YYYY/MM/DD/rollout-<time>-<uuid>.jsonl` opens with a `session_meta` record carrying `id`, `session_id` and `cwd` (read on this machine).
 
@@ -77,17 +77,16 @@ The *shim* keeps `bin/aimost-hook`'s silence: where the *bridge* is not set up i
 On a Codex `UserPromptSubmit` the inbox hook classifies the `prompt` before it hands any event, and writes the *[turn label](../../../docs/glossary.md#turn-label)* `<marks>/<role>.turn` = `{"turn_id", "source"}` by atomic replace:
 
 - `wake` — the prompt starts with the dispatcher's wake prefix for this role (`aimost dispatch → <role>:`), as the *adapter*'s resume and a `cmd` wake send it;
-- `continuation` — the prompt equals the reason the inbox hook itself returned on this session's last blocking `Stop` (its hash recorded in `<marks>/<role>.stop-reason` when the hook blocks); the turn keeps the source it had;
 - `owner` — any other prompt: typed into the terminal or given to a launch by the *owner*, since a post in the chat reaches a session only through the *bridge*'s hooks and never as a prompt.
 
-The events handed afterwards raise the label of a non-owner turn as the marks do today: `chat` when the *owner*'s chat message is among them, `peer` when a peer's post is; a label never goes down within a turn.
+The events handed afterwards raise the label of a non-owner turn as the marks do today: `chat` when the *owner*'s chat message is among them, `peer` when a peer's post is; a label never goes down within a turn, except by a prompt the *owner* types into it: Codex submits it after the turn's next tool call as `UserPromptSubmit` under the same `turn_id` (P5), and it takes the rest of the turn for the *owner*, as the canon says of Claude Code.
 An `owner` turn clears the *[peer mark](../../../docs/glossary.md#peer-mark)* (`.peer`) and the `.chat` mark set before it, and in it the hook hands only the events before the first peer post with the one line about the rest — the rule a Claude Code turn the *owner* started already follows — so a peer's text never enters a turn labelled `owner`.
 The codex *adapter*'s `turn_origin(hook_input, since)` finds the role through its own `role_of`, reads `<marks>/<role>.turn` and answers by the label whose `turn_id` equals the input's: `owner` → `owner`, `chat` → `owner_chat`, `peer` → `peer`, and `unknown` for `wake` (not yet known), for no label, for a label of another `turn_id` and for any read error.
 The guards need nothing new: the peer guard already holds on `peer` and clears the mark on `owner`, and the confirmation guard already treats `owner_chat` as a chat-started turn.
 Fallback is the seam's: with no label for the current `turn_id` — the hook block not trusted, an older *bridge*, a failed write — the marks decide exactly as today, which fails closed.
 A Codex `turn_id` is per turn, so an interrupted turn that never reached `Stop` leaves a label of an older turn that nothing reads.
 The rollout file is not read like a Claude transcript: its records are another format the *bridge* would track release by release, and the hook input already carries the prompt.
-P4 and P5 decide two *[edges](../../../docs/glossary.md#edge)*: whether a Stop continuation fires `UserPromptSubmit` at all, and whether a message the *owner* types into a running turn does.
+P4 and P5 decide two boundary cases: whether a Stop continuation fires `UserPromptSubmit` at all, and whether a message the *owner* types into a running turn does.
 The stand answered P4 (08.12): a continuation fires no `UserPromptSubmit` and keeps its `turn_id`, so the `continuation` source is never seen and the label of a continued turn is raised only by the events its `Stop` hands, as above.
 
 ### D5. `apply_patch` in the codex adapter's `WRITE_TOOLS`
@@ -100,12 +99,11 @@ P3 records the exact `tool_input` shape; the reader is written against the recor
 
 ### D6. Urgent events after a Codex tool call
 
-The inbox hook returns nothing for a Codex `PostToolUse`.
-P9 records whether Codex accepts `hookSpecificOutput.additionalContext` there and shows it to the model on its next step.
-If it does, the skip is removed (the requirement of the spec delta applies only on this condition) and the hook returns the same `additionalContext` JSON it returns for Claude Code; the delivery rules do not change — answers, messages and reactions after the next tool call, the rest at `Stop`, and no peer text in an *owner*'s turn.
-If it does not, group 4 of the tasks is dropped before any code and the spec delta loses its requirement; the events still wait for the end of the turn, which the canon already says must not swallow them silently.
-The hook input of a subagent's tool call (`agent_id` in the input) is passed over on Codex as it is on Claude Code, where a subagent shares the session id and would eat the session's events; P1 records whether Codex sends `agent_id`.
-The setup writes the handler with `additionalContextLimit` `0`, since a batch cut at the default limit would lose an event; P9 records what happens above the limit.
+The inbox hook returns nothing for a Codex `PostToolUse` today.
+P9 showed that Codex hands `hookSpecificOutput.additionalContext` to the model before its next step, and that whether the model acts on it depends on the model: the local model did, `gpt-6.2-sol` did not mention it.
+So the skip is removed and the hook returns the same `additionalContext` JSON it returns for Claude Code, with the delivery rules unchanged — answers, messages and reactions after the next tool call, the rest at `Stop`, no peer text in an *owner*'s turn — and an event handed there is handed again at the turn's `Stop` when the session has not read its inbox since, so a model that ignores the context does not lose it.
+The hook input of a subagent's tool call (`agent_id` in the input) is passed over on Codex as it is on Claude Code, where a subagent shares the session id and would eat the session's events.
+The setup writes the handler with `additionalContextLimit` `0`, since a batch cut at the default limit would lose an event.
 
 ## Probe questions (answered by group 0)
 
@@ -168,7 +166,7 @@ Decided 07.12: `--check` reads `hooks.state` where the Python it runs on can rea
 
 ### Q3. Which source does a turn the dispatcher's wake started get?
 
-Decided 07.12: a turn the dispatcher's wake prompt started is labelled `unknown`, so the marks decide it, as today.
+Decided 07.12: a turn the dispatcher's wake prompt started is labelled `wake`, which the *adapter* answers as `unknown`, so the marks decide it, as today.
 
 ### Q4. Where are the events of a turn the *owner* started handed on Codex?
 
