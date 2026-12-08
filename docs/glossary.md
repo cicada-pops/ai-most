@@ -8,9 +8,17 @@ A document links a term at its first occurrence and uses plain words after that.
 The bridge-side knowledge of one harness: how to launch a named session again and, when the harness can say it, whether that session is live; the bridge bundles adapters for the harnesses it ships support for, and anyone can add one without touching the bridge.
 Defined in: [`openspec/specs/delivery/spec.md`](../openspec/specs/delivery/spec.md).
 
+### admin action
+One of the fixed list of changes to the chat that need admin rights — deleting posts, adding channel members, creating, enabling, retiring or renaming a bot and the like; only the edge executes it, with its own account, after a confirmer's press on its request card.
+Defined in: [`openspec/specs/admin/spec.md`](../openspec/specs/admin/spec.md).
+
 ### bot
 A chat account the server flags as a bot, or that a connection lists among its bots: a role's bot, the relay, a shared one; a bot never acts as the owner, and its posts, edits and files are never evidence of the owner's word.
 Defined in: [`openspec/specs/authority/spec.md`](../openspec/specs/authority/spec.md).
+
+### bot owner
+The person the chat server records as a bot's owner (`owner_id`); for a role's bot it is usually the owner of the bridge that runs the role, for a bot ordered for someone else (`--owner`) it is that person; only a person can be a bot owner.
+Defined in: [`openspec/specs/admin/spec.md`](../openspec/specs/admin/spec.md).
 
 ### bot prefix
 A short name token a person claims once, so the bots they order from then on are named `<prefix>-<role>` instead of `<login>-<role>`; it is held while they own a live bot carrying it, and it never renames a live bot.
@@ -23,6 +31,10 @@ Defined in: [`openspec/specs/delivery/spec.md`](../openspec/specs/delivery/spec.
 ### card
 A confirmation or a question with buttons, posted by the edge account at a role's bot's request and naming that bot as its requester; a press counts only on such a card, because no bot can draw or change its buttons; not the admin log's request card.
 Defined in: [`openspec/specs/edge/spec.md`](../openspec/specs/edge/spec.md).
+
+### co-owner
+A person a connection names for one role (`CO_OWNERS=<role>:<login>`): within that role their words count as the owner's, outside it they are a colleague; a co-owner is not the owner.
+Defined in: [`openspec/specs/authority/spec.md`](../openspec/specs/authority/spec.md).
 
 ### command kind
 Where a registered command is allowed to run: `edge` (at the edge, next to the server), `bridge` (answered by the owner's bridge over its connection) or `session` (answered by an agent session).
@@ -51,6 +63,10 @@ Defined in: [`openspec/specs/edge/spec.md`](../openspec/specs/edge/spec.md).
 ### edge account
 The one service account the edge acts through on the chat server, named in the connection by its login and identified by the id the connection remembers, a bot or a human account; it is not the owner and not a role's bot, its token lives on the chat host, and a post it authors is what the bridge accepts as a command or as a relayed button press.
 Defined in: [`openspec/specs/authority/spec.md`](../openspec/specs/authority/spec.md).
+
+### edge owner
+The person who runs an edge for a chat server (`EDGE_OWNER`); by default the only one who may ask for admin actions and confirm them, and the one confirmer who may confirm their own request; on a shared server the edge owner is often not the owner of a given bridge.
+Defined in: [`openspec/specs/admin/spec.md`](../openspec/specs/admin/spec.md).
 
 ### fill
 What a role inside a bot is: `/bot` is the Mattermost entity and its lifecycle, `/agent` is the fill — the role that answers behind the entity.
@@ -86,7 +102,7 @@ Whose request an admin action is, as the edge recorded it at formation — for c
 Defined in: [`openspec/specs/admin/spec.md`](../openspec/specs/admin/spec.md).
 
 ### owner
-The human whose machine, bot and permissions a bridge serves, identified by the chat account id the connection remembers; the only account whose words count as the owner's, and only as the chat server attests them.
+The human whose machine and bridge a connection serves (`OWNER`), identified by the chat account id the connection remembers; their words, and within a role those of its co-owners, are the only ones that count as the owner's, and only as the chat server attests them; not the bot owner and not the edge owner, though the same person may be all three.
 Defined in: [`openspec/specs/authority/spec.md`](../openspec/specs/authority/spec.md).
 
 ### person

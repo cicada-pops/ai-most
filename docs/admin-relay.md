@@ -168,7 +168,7 @@ aimost bot rm <role>                              # retire: revoke tokens → di
 ```
 
 From a Claude Code session: `/new-bot <role> — <what it does>` runs the `--wait` line and reports in the thread.
-For a bot of another person (`--owner`) nobody issues a token automatically — that owner takes `/bot-token` by hand.
+For a bot of another person (`--owner`) nobody issues a token automatically — that person, the bot owner, takes `/bot-token` by hand.
 
 ```mermaid
 ---

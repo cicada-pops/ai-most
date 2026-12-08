@@ -1,7 +1,7 @@
 # admin Specification
 
 ## Purpose
-Admin actions in the chat — deleting posts, system messages, sidebar categories for people, channel members, role bots — without an admin password or token on any owner's machine.
+[Admin actions](../../../docs/glossary.md#admin-action) in the chat — deleting posts, system messages, sidebar categories for people, channel members, role bots — without an admin password or token on any owner's machine.
 A role only ASKS for an action; the edge on the chat server (already a system admin) makes a dry run, posts the plan with buttons, and executes only after a confirmer's press on that post.
 It is the optional built-in plugin `aimost_admin` (off unless `AIMOST_PLUGINS=admin` / `PLUGINS=admin`).
 
@@ -52,7 +52,7 @@ Test: `tests/test_admin.py` (DeletionRefusal)
 Test: `tests/test_admin.py` (Flow, Refusals.test_rollback_limits, Refusals.test_audit_posts_are_not_deleted)
 
 ### Requirement: Role bots through the edge
-Without an admin token, `aimost bot add` SHALL ask for `bot-create` (owner — `--owner` or the connection's `OWNER`) or, with `--enable`, for `bot-enable`; for a person's bot (`--owner`) nobody issues a token — they take it with `/bot-token`, put it into the token file (0600) and run `aimost bot add <role> --admit`.
+Without an admin token, `aimost bot add` SHALL ask for `bot-create` (bot owner — `--owner` or the connection's `OWNER`) or, with `--enable`, for `bot-enable`; for a person's bot (`--owner`) nobody issues a token — they take it with `/bot-token`, put it into the token file (0600) and run `aimost bot add <role> --admit`.
 `--enable --owner` SHALL be refused.
 With `--wait` the same command SHALL, after posting the request, poll the edge's confirmation post until the edge marks it executed or refused (`--timeout`, default the confirmation window); on an executed own `bot-create` it SHALL claim the held token, write the token file (0600), admit the role to `SESSIONS`, restart the bridge and answer with the checked bot's login; on a refusal or an expiry nothing is written.
 Without `--wait` the command SHALL post the request and exit as before.
@@ -68,11 +68,11 @@ Test: `tests/test_admin.py` (Flow.test_bot_create_and_enable, Requester.test_bot
 
 ### Requirement: A closed action list and an API path list
 The edge SHALL execute only `posts-delete`, `system-messages-delete`, `sidebar-category`, `channel-member-add`, `channel-member-remove`, `bot-create`, `bot-enable`, `bot-delete`, `bot-rename`, `bot-prefix-rename`, `user-invite` and rollbacks of their results (`user-invite` has none).
-Anything else, a post in a DM or group message, adding someone to a private channel (`channel-member-add`, the channels of `bot-create` — "ask a member of that channel"), enabling, retiring or renaming a bot whose owner is neither the person who asks nor — for a person named in the list — the edge owner (`EDGE_OWNER`; the owner field of a request does not count), a request whose origin is a bot, SHALL end in a refusal with a journal line and no write.
+Anything else, a post in a DM or group message, adding someone to a private channel (`channel-member-add`, the channels of `bot-create` — "ask a member of that channel"), enabling, retiring or renaming a bot whose bot owner is neither the person who asks nor — for a person named in the list — the [edge owner](../../../docs/glossary.md#edge-owner) (`EDGE_OWNER`; the `owner` field of a request does not count), a request whose origin is a bot, SHALL end in a refusal with a journal line and no write.
 A request outside the list of API methods and paths SHALL be refused before sending; `permanent=true` only for the two delete actions; `PUT /bots/{id}` only for `bot-create`, `bot-rename`, `bot-prefix-rename` and their rollbacks; `GET /bots` with `include_deleted` only for `bot-prefix-rename` and its rollback; `POST /users` also for `user-invite`, and the paths of an invitation only for `user-invite` ("An invitation touches only its own paths").
 `GET /bots/{id}` with `include_deleted` is also open to `bot-rename`, `bot-prefix-rename` and their rollbacks, to read the owner of the holder of a login.
 Who may ask for what — `EDGE_ADMIN_ORIGINS` (`<action>=<origin>|…;…`, `*` for all), by default the edge owner only.
-An origin `*` SHALL mean any person, except for `user-invite`, which refuses it; asked through it, `bot-create` SHALL create a bot only with the asker as its owner, `bot-enable`, `bot-delete` and `bot-rename` SHALL act only on the asker's own bot, and `bot-prefix-rename` only on the asker's own bots.
+An origin `*` SHALL mean any person, except for `user-invite`, which refuses it; asked through it, `bot-create` SHALL create a bot only with the asker as its bot owner, `bot-enable`, `bot-delete` and `bot-rename` SHALL act only on the asker's own bot, and `bot-prefix-rename` only on the asker's own bots.
 
 #### Scenario: a request to grant roles
 - **WHEN** a request has `action: role-grant`
@@ -97,8 +97,8 @@ Test: `tests/test_admin.py` (UserInvite.test_any_person_origin_is_refused)
 ### Requirement: Retiring a bot revokes its tokens first
 `bot-delete` SHALL retire the asker's own bot as the server itself deletes bots — `POST /bots/{id}/disable` (Mattermost 12 has no delete endpoint over REST): the bot's live tokens SHALL be revoked before disabling and re-checked, since the server leaves them active and they would work again after an enable.
 The account and its posts SHALL stay.
-A rollback SHALL enable the bot back within 24 h but MUST NOT bring the tokens back — the owner takes a new one with `/bot-token`; the confirmation post and the rollback post SHALL say so.
-The press SHALL count only by the bot's owner, as with `bot-enable`.
+A rollback SHALL enable the bot back within 24 h but MUST NOT bring the tokens back — the bot owner takes a new one with `/bot-token`; the confirmation post and the rollback post SHALL say so.
+The press SHALL count only by the bot owner, as with `bot-enable`.
 
 #### Scenario: retire and roll back
 - **WHEN** a request retires ann's bot with two live tokens, the owner presses, and later asks for a rollback
@@ -111,7 +111,7 @@ NEW. Test: `tests/test_admin.py` (BotDelete.test_retire_and_rollback)
 NEW. Test: `tests/test_admin.py` (BotDelete.test_already_retired)
 
 ### Requirement: A confirmed self-create holds its token for the requester once
-After a confirmed `bot-create` that creates a new bot whose owner is the request's origin (a self-request; not `--owner`), the edge SHALL issue the bot's token and hold it once for the requester in its own state (0600): the value SHALL appear in no journal line and in no chat post.
+After a confirmed `bot-create` that creates a new bot whose bot owner is the request's origin (a self-request; not `--owner`), the edge SHALL issue the bot's token and hold it once for the requester in its own state (0600): the value SHALL appear in no journal line and in no chat post.
 The holder SHALL be delivered only by the `/admin claim` command, only to the bot that sent that request post, only once, and only within the confirmation window; a second claim, a foreign caller or a late one SHALL be refused with a journal line naming the request, never the value.
 When the window passes unclaimed the held token SHALL be revoked and removed; `/bot-token` stays the person's way afterwards.
 
@@ -162,7 +162,7 @@ A client-sent request keeps today's rules; its exit-2 path (no bot of the admin 
 Test: `tests/test_commands.py` (BotAdd asserts the executor sees origin == caller)
 
 ### Requirement: A created bot is announced to its owner by the edge
-After executing a `bot-create` that was formed from `/bot add`, the edge SHALL open a direct message to the owner from its own bot: the bot exists, the person is its owner, `/bot-token <name>` gives the key, and one line says how the owner adds the bot to a channel (the bot joins none by itself).
+After executing a `bot-create` that was formed from `/bot add`, the edge SHALL open a direct message to the new bot's bot owner from its own bot: the bot exists, the person is its bot owner, `/bot-token <name>` gives the key, and one line says how they add the bot to a channel (the bot joins none by itself).
 The post MUST NOT carry the token or any secret.
 The [journal](../../../docs/glossary.md#journal) line stays as for any executed action; a failed DM is logged and does not undo the creation.
 
@@ -180,15 +180,15 @@ The card for a claim SHALL name the claimant and the token, travel the same wind
 - **THEN** recording, confirmation, the claim answer and the order's recording answer all arrive — no session turn was needed
 Test: `tests/test_admin.py` (the chain with no bridge process, BotPrefix); `tests/integration/` (disposable server, bridge never started)
 ### Requirement: Renaming a bot keeps its account
-`bot-rename` SHALL change the login of the asker's own bot in place — `PUT /bots/{id}` with the new `username`, and the new `display_name` only when the display name equals the old login — so that the bot keeps its user id, owner, tokens, posts, threads and channel memberships; `description` MUST NOT be sent.
-The target SHALL be `{"username", "new_username"}` and MAY carry `"drop_prefix": true`; ownership, [origin](../../../docs/glossary.md#origin) and the press SHALL follow `bot-delete`: "own" is checked against the server and never taken from the request, an origin `*` acts only on the asker's own bot, a person named in the list may also rename a bot of the edge owner, and the press SHALL count only by the bot's owner: a confirmer who is not the owner, pressing ✅ or ❌, is refused and spends neither the card's nonce nor the card, so the owner's press still works (the owner's own ❌ ends the card).
-The dry run SHALL refuse, with a `refused` [journal](../../../docs/glossary.md#journal) line and no buttons: a person's account, a bot owned by someone else, a disabled bot ("enable it first"), a new name equal to the old one, a new name outside the server's username rule (1 to 64 of `a-z0-9._-`, not `all`, `channel`, `matterbot` or `system`), a new name any user or bot already holds, and, without `drop_prefix`, a new name that does not start with the same `<p>-` as the old one, where `<p>` is the owner's login or a [bot prefix](../../../docs/glossary.md#bot-prefix) the owner holds; without `drop_prefix` a bot whose name carries no such prefix SHALL be refused ("rename it with an admin token").
-Without `drop_prefix`, `bot-rename` never changes a prefix; the routes of a bot to another prefix are `bot-prefix-rename` below, for all of the owner's bots under the old prefix at once, and `drop_prefix`, which removes the prefix.
-With `drop_prefix` the new name SHALL be exactly the old name without `<p>-`, where `<p>` is the longest such prefix of the old name that the owner's login or a prefix the owner holds supplies, and nothing else; a bot whose name carries no such prefix SHALL be refused with the reason "has no prefix to drop", which the requester reports with the exit code 10. The dry run of a drop SHALL also say that a mention of the old login reaches nobody afterwards, that the directory shows the bot as "shared" until it is built another way, and, when it is the owner's last live bot under a claimed prefix, that the claim is released at once; it SHALL name the count of live bots that keep the prefix.
-The dry run SHALL list the old and the new login, whether the display name changes, what stays (id, tokens, posts, threads, channels, owner), that old posts keep the text `@<old>`, and the [edge](../../../docs/glossary.md#edge)'s own settings that name the old login as residue for its admin.
+`bot-rename` SHALL change the login of the asker's own bot in place — `PUT /bots/{id}` with the new `username`, and the new `display_name` only when the display name equals the old login — so that the bot keeps its user id, bot owner, tokens, posts, threads and channel memberships; `description` MUST NOT be sent.
+The target SHALL be `{"username", "new_username"}` and MAY carry `"drop_prefix": true`; ownership, [origin](../../../docs/glossary.md#origin) and the press SHALL follow `bot-delete`: "own" is checked against the server and never taken from the request, an origin `*` acts only on the asker's own bot, a person named in the list may also rename a bot of the edge owner, and the press SHALL count only by the bot owner: a confirmer who is not the bot owner, pressing ✅ or ❌, is refused and spends neither the card's nonce nor the card, so the bot owner's press still works (the bot owner's own ❌ ends the card).
+The dry run SHALL refuse, with a `refused` [journal](../../../docs/glossary.md#journal) line and no buttons: a person's account, a bot owned by someone else, a disabled bot ("enable it first"), a new name equal to the old one, a new name outside the server's username rule (1 to 64 of `a-z0-9._-`, not `all`, `channel`, `matterbot` or `system`), a new name any user or bot already holds, and, without `drop_prefix`, a new name that does not start with the same `<p>-` as the old one, where `<p>` is the bot owner's login or a [bot prefix](../../../docs/glossary.md#bot-prefix) the bot owner holds; without `drop_prefix` a bot whose name carries no such prefix SHALL be refused ("rename it with an admin token").
+Without `drop_prefix`, `bot-rename` never changes a prefix; the routes of a bot to another prefix are `bot-prefix-rename` below, for all of the bot owner's bots under the old prefix at once, and `drop_prefix`, which removes the prefix.
+With `drop_prefix` the new name SHALL be exactly the old name without `<p>-`, where `<p>` is the longest such prefix of the old name that the bot owner's login or a prefix the bot owner holds supplies, and nothing else; a bot whose name carries no such prefix SHALL be refused with the reason "has no prefix to drop", which the requester reports with the exit code 10. The dry run of a drop SHALL also say that a mention of the old login reaches nobody afterwards, that the directory shows the bot as "shared" until it is built another way, and, when it is the bot owner's last live bot under a claimed prefix, that the claim is released at once; it SHALL name the count of live bots that keep the prefix.
+The dry run SHALL list the old and the new login, whether the display name changes, what stays (id, tokens, posts, threads, channels, bot owner), that old posts keep the text `@<old>`, and the [edge](../../../docs/glossary.md#edge)'s own settings that name the old login as residue for its admin.
 After the patch the edge SHALL read again and record `done` only when `GET /users/{id}` answers the new login and `GET /users/username/<old>` answers 404 — not found.
-A rollback within 24 h, once, SHALL rename the bot back to the old login and display name from the copy, and SHALL be refused, writing nothing, when the old login is held by anyone by then; the rollback post SHALL say that the owner's local state is moved back by `aimost bot rename <new> <old>`, and for a drop that the bridge must be restarted to learn the login back and that `BOT_SERVICE`, if it names the login, is changed by hand.
-The rollback's press SHALL count only by the bot's owner, as the rename's press does. Test: `tests/test_admin.py` (BotRename), `tests/test_admin_it.py` (BotRename, on the disposable Mattermost)
+A rollback within 24 h, once, SHALL rename the bot back to the old login and display name from the copy, and SHALL be refused, writing nothing, when the old login is held by anyone by then; the rollback post SHALL say that the bot owner's local state is moved back by `aimost bot rename <new> <old>`, and for a drop that the bridge must be restarted to learn the login back and that `BOT_SERVICE`, if it names the login, is changed by hand.
+The rollback's press SHALL count only by the bot owner, as the rename's press does. Test: `tests/test_admin.py` (BotRename), `tests/test_admin_it.py` (BotRename, on the disposable Mattermost)
 
 #### Scenario: rename the asker's own bot
 - **WHEN** ann asks to rename her bot @ann-ext-ai, display name `ann-ext-ai`, to @ann-ai-delegate, and presses ✅
@@ -221,7 +221,7 @@ Test: `tests/test_admin.py` (BotRename.test_rollback, BotRename.test_rollback_na
 Test: `tests/test_admin.py` (BotRename.test_drop_prefix)
 
 #### Scenario: a drop takes the prefix off and nothing else
-- **WHEN** a request with `drop_prefix` renames @ann-ai-most to @ann-ai-delegate or to `ai-most-2`, or a bot whose name carries no prefix of its owner, or to a bare name any user or bot holds, or an edge that does not know the field gets the same target
+- **WHEN** a request with `drop_prefix` renames @ann-ai-most to @ann-ai-delegate or to `ai-most-2`, or a bot whose name carries no prefix of its bot owner, or to a bare name any user or bot holds, or an edge that does not know the field gets the same target
 - **THEN** each is refused naming its reason, the bot with no prefix with "has no prefix to drop", no buttons, a `refused` journal line, nothing patched
 Test: `tests/test_admin.py` (BotRename.test_drop_prefix_refusals)
 
@@ -241,10 +241,10 @@ Test: `tests/test_admin.py` (BotRename.test_drop_prefix_rollback)
 Test: `tests/test_admin_it.py` (BotRename.test_drop_prefix_on_a_real_server)
 
 ### Requirement: A prefix rename moves all of an owner's bots by one press
-`bot-prefix-rename` SHALL take `{"owner", "prefix", "new_prefix"}` and rename, by the patch and the read-back of `bot-rename`, every bot of the batch from `<prefix>-<rest>` to `<new_prefix>-<rest>`; the owner SHALL be the asker, or the edge owner for a person named in the list, and the press SHALL count only by that owner.
-The edge SHALL derive the batch from the server and never take it from the request: every bot, enabled or disabled, whose owner id is the owner's and whose login starts with `<prefix>-`, except one under a longer prefix the owner holds, read by `GET /bots?include_deleted=true` page by page; a person's account, a bot of another owner and a shared bot MUST NOT be in it.
+`bot-prefix-rename` SHALL take `{"owner", "prefix", "new_prefix"}` and rename, by the patch and the read-back of `bot-rename`, every bot of the batch from `<prefix>-<rest>` to `<new_prefix>-<rest>`; the target's `owner` — the bot owner of the batch — SHALL be the asker, or the edge owner for a person named in the list, and the press SHALL count only by that person.
+The edge SHALL derive the batch from the server and never take it from the request: every bot, enabled or disabled, whose `owner_id` is that bot owner's and whose login starts with `<prefix>-`, except one under a longer prefix that bot owner holds, read by `GET /bots?include_deleted=true` page by page; a person's account, a bot of another bot owner and a shared bot MUST NOT be in it.
 A disabled bot of the batch SHALL be renamed like an enabled one and stay disabled, and its pair SHALL carry the marker "disabled" on the card and in the journal line.
-`new_prefix` SHALL be the owner's login, or a prefix whose holder (`prefix_holder`) is the owner, or the owner's latest executed claim not displaced (`active_prefix`), and SHALL NOT equal `prefix`; `prefix` itself needs no check, since only the owner's own bots move away from it.
+`new_prefix` SHALL be the bot owner's login, or a prefix whose holder (`prefix_holder`) is the bot owner, or the bot owner's latest executed claim not displaced (`active_prefix`), and SHALL NOT equal `prefix`; `prefix` itself needs no check, since only the bot owner's own bots move away from it.
 The dry run SHALL refuse the whole batch, with a `refused` journal line, no buttons and no write, when it is empty, when `new_prefix` fails its check, or when any target login fails the server's username rule or is held by any user or bot other than the same bot; otherwise one [request card](../../../docs/glossary.md#request-card) with one ✅ SHALL list every `@<prefix>-<rest> → @<new_prefix>-<rest>` pair, the bots that stay and why, and the edge's own settings that name an old login as residue, and its fingerprint SHALL bind the pairs with the bot ids, so a batch changed between the card and the press is refused at the press.
 The edge SHALL patch the pairs in the order of the old logins and write one journal line for the batch — `done n of n`, or `partial` with `done k of n` naming the pair that failed — with the pairs and ids in its data; a later request for the same prefixes SHALL name a pair whose bot already answers the new login with the same id as renamed earlier and rename the rest.
 After the last pair the old prefix SHALL be held by nobody at once by the existing rule — a prefix is held while its claimant owns a live bot carrying it — with no hold period, and nothing SHALL be written for it; a later claim of it by any person SHALL proceed like a first claim.
