@@ -74,9 +74,11 @@ A message you type into a running turn is taken after the turn's next tool call,
 
 ## The CLI and the desktop app together
 
+Seen with the Linux preview of the app (`0.174.0-alpha.17`, in a container) and the CLI 0.174.0; the macOS and Windows apps were not tried.
+
 On one `CODEX_HOME` they share the login, the settings, the hooks with their trust, and the history of sessions.
 They do not share a live session: one side at a time holds it.
-While the app runs it holds its own sessions — even idle ones — and `codex exec resume` of one of them fails with "active writer"; with the app closed, the CLI resumes it and the conversation goes on.
+While the app runs it holds its own sessions — even idle ones — and `codex exec resume` of one of them fails with "active writer"; with the app closed, the CLI resumes it, and the app shows the CLI's turns in that session after it starts again — one session can be carried on from both, one at a time.
 The app reads its list of sessions when it starts: a session begun in the CLI shows up in the app after the app is restarted.
 
 ## What was seen working (8 December 2026)
