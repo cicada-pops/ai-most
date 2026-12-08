@@ -128,12 +128,13 @@ These rows are facts of the harness that its bundled [adapter](glossary.md#adapt
 
 | What | Claude Code | Codex |
 | ---- | ----------- | ----- |
-| Write tools the peer guard checks | `Bash`, `Edit`, `Write`, `NotebookEdit` | `Bash` only; its file-editing tool `apply_patch` is not listed yet, so in a peer turn it is refused as a tool nobody listed |
-| How the guard learns who started the turn | Reads the Claude transcript through its adapter's `turn_origin` | No reader (`unknown`); the peer guard rests on the mark alone, which goes away at the end of a turn with an empty inbox |
+| Write tools the peer guard checks | `Bash`, `Edit`, `Write`, `NotebookEdit` | `Bash` and `apply_patch` (the paths of a patch read from its `Add File`, `Update File`, `Delete File` and `Move to` headers) |
+| How the guard learns who started the turn | Reads the Claude transcript through its adapter's `turn_origin` | Reads the [turn label](glossary.md#turn-label) the bridge's own `UserPromptSubmit` hook writes for the turn's `turn_id`: `owner`, `owner_chat` or `peer`; `unknown` for a wake not yet raised by its events, no label or a label of another turn, and the marks decide |
+| Where the events of a turn the owner started are handed | At the end of the turn, a peer's post held back | At the turn's `Stop` too: nothing at `UserPromptSubmit`, so the model takes them as a request of their own |
 | How a hook refuses | JSON with `permissionDecision: deny` and a reason | The reason on stderr and exit code 2 |
+| How the hooks are installed | The Claude Code plugin registers them | `aimost setup --codex` writes them into `$CODEX_HOME/hooks.json`, and the owner trusts them in Codex (`/hooks`, or Settings → Hooks in the desktop app); an untrusted hook is skipped without a word |
 
-The gap in the first two rows is the subject of the open change `codex-integration` ([pull request 101](https://github.com/lucard17/ai-most/pull/101)), which fills the Codex side of these facts.
-Until it lands, treat a Codex role's read-only turn as weaker than a Claude Code one in how it learns who started the turn.
+How the Codex side works step by step is in [codex.md](codex.md).
 
 ## 7. Known limits
 
@@ -162,7 +163,8 @@ The guards are hooks, not a sandbox; the threat model in short is in `SECURITY.m
   The edge must be reachable from the chat server only; `aimost setup --check` tries to connect to `EDGE_PUBLIC` from the machine and warns when it answers.
 - A message of another session on the same machine does not set the peer mark.
 - The guards fail open: with no marks directory, a missing mark or an unreadable one, the call passes.
-- The Codex gaps of section 6.
+- On Codex the guards hold only once the owner has trusted the hook block; an untrusted hook is skipped without a word, and `aimost setup --check` says which of the block's handlers have no trust entry.
+- On Codex the turn label is a file of the session's own user like the marks; a turn without a label for its `turn_id` (the block not trusted, an older bridge, a failed write) falls back on the marks, which fails closed.
 
 ## The sequence for one peer request
 

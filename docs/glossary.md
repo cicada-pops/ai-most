@@ -142,7 +142,7 @@ The slash word registered in Mattermost (`bot`, `agent`, `health`); subcommands 
 Defined in: [`src/aimost/commands.py`](../src/aimost/commands.py) (the registry).
 
 ### turn label
-The file the bridge writes at the start of a turn of a harness that has no transcript the bridge can read: the turn's id and who started it — the owner, the owner's chat message, a peer, a wake or the bridge's own continuation.
+The file the bridge writes at the start of a turn of a harness that has no transcript the bridge can read: the turn's id and who started it — the owner, the owner's chat message, a peer or a wake; the events handed in the turn raise it from a wake toward a peer, and only the owner's own typed prompt makes the rest of the turn the owner's.
 Defined in: [`openspec/specs/authority/spec.md`](../openspec/specs/authority/spec.md).
 
 ### wake

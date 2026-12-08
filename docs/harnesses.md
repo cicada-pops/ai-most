@@ -22,9 +22,10 @@ Versions: Claude Code at the version current on the day, Codex 0.142.2, opencode
 | State of a session | `claude agents --json` (run) | unknown; its `app-server` may have it | only through the `opencode serve` service (local) | only in `--mode rpc` (docs) |
 | Waiting for a person | reported (run) | unknown | from the event stream (local) | no permission prompts at all (unknown) |
 | Nudge a live idle session | a message to the session (run) | none; `app-server` may offer one (unknown) | `prompt_async` on its API (local) | RPC `prompt` (docs) |
-| Hook at the start of a turn ([the guards' facts](#the-harness-names-the-facts-the-guards-rest-on-and-the-hook-asks-only-the-bundled-adapter)) | yes (run) | yes (docs) | a plugin on `chat.message` (local) | an extension on `before_agent_start` (docs) |
+| Hook at the start of a turn ([the guards' facts](#the-harness-names-the-facts-the-guards-rest-on-and-the-hook-asks-only-the-bundled-adapter)) | yes (run) | yes, `UserPromptSubmit` (run, 0.174.0) | a plugin on `chat.message` (local) | an extension on `before_agent_start` (docs) |
 | Deny a tool call ([the guards' facts](#the-harness-names-the-facts-the-guards-rest-on-and-the-hook-asks-only-the-bundled-adapter)) | yes (run) | yes (docs) | `permission.ask` (local) | `tool_call` returning a block (docs) |
-| Hold the stop of a turn | yes (run) | yes, `decision: block` (docs) | no (local) | no (docs) |
+| Hold the stop of a turn | yes (run) | yes, `decision: block`; the continuation keeps the turn's id (run, 0.174.0) | no (local) | no (docs) |
+| How the bridge's hooks get there | the Claude Code plugin registers them (run) | `aimost setup --codex` writes them into `$CODEX_HOME/hooks.json`, and the owner trusts them with `/hooks`; an untrusted hook is skipped silently (run, 0.174.0) | no adapter yet | no adapter yet |
 | Lifecycle commands typed into the pane | `/compact`, `/wake-up` (run) | `/compact` (docs) | compaction goes through its API, nothing is typed (local) | `/compact`, `/new`, `/resume` (docs) |
 | A service of its own | none; files and `agents` | `app-server` | `opencode serve` | `--mode rpc`, or its SDK |
 
