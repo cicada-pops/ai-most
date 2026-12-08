@@ -15,6 +15,7 @@ Verify: `AIMOST_CODEX_PROBE=1 AIMOST_CODEX_PROBE_DIR=<dir> python3 -m unittest d
 
 - [ ] Write the failing tests first: `tests/test_codex_setup.py` (HooksFile: empty, the owner's entries kept in place and order, twice is a no-op, stale block rewritten in place, invalid JSON refused, inline `[hooks]` in `config.toml` refused with the TOML printed, backup before every write, remove keeps the owner's entries and names the shifted ones, `PreToolUse` of the peer guard matches every tool and every bridge hook carries `--harness codex`), `tests/test_setup.py` (CodexCheck: missing, stale, partial, current, trusted or not, a hand-copied block warned, hooks feature off, no Codex on the machine).
 - [ ] `src/aimost/codex_setup.py`: read `$CODEX_HOME/hooks.json`, append the bridge's groups per event after the owner's, recognize the bridge's handlers by the shim path, write by atomic replace after a `.aimost-<UTC time>.bak` copy, refuse what does not parse.
+- [ ] Every handler the setup writes carries a `statusMessage` naming it (`aimost: inbox`, `aimost: peer guard`, …): the desktop app lists hooks as "Hook N" and shows only that message (the stand, 08.12).
 - [ ] `aimost setup --codex` and `--check`: `aimost` must resolve in a login shell (`bash -lc 'command -v aimost'`), since Codex runs commands through one; where it does not, name the fix (the stand, 08.12).
 - [ ] The shim `<config>/codex/aimost-hook` (constant content) and `<config>/codex/code-root`; `aimost setup --fix` and the `units` hook rewrite `code-root`, never the shim.
 - [ ] `cli_setup`: `--codex` and `--codex --remove`; the module docstring names both.
@@ -47,7 +48,7 @@ Verify: `AIMOST_IT=0 python3 -m unittest discover -s tests -t tests -k test_hook
 
 ## 5. Documents
 
-- [ ] `docs/codex.md`: what the block holds, the `/hooks` trust step, how the turn label, the patch guard and mid-turn delivery work, how to remove, the probe and when to run it again (a new Codex release).
+- [ ] `docs/codex.md` (written by hand on 08.12 for today's manual setup) moves to the setup command: what the block holds, the trust step (`/hooks` in the CLI; Settings → Hooks → Trust all in the desktop app, where an untrusted hook is skipped silently), how the turn label, the patch guard and mid-turn delivery work, how to remove, the probe and when to run it again (a new Codex release).
 - [ ] The Codex rows of `docs/authority.md` section 6 and the Codex gaps in section 7, `docs/harnesses.md`, `docs/adapters.md` (the codex facts) and the README paragraph on Codex now point at `aimost setup --codex`.
 - [ ] `docs/glossary.md`: the entries `shim`, `turn label`, `peer mark` and `scratch directory`, each pointing at the spec that owns it, and linked from the documents that use them.
 - [ ] Run `python3 -I bin/reformat-prose --check openspec docs README.md`.
