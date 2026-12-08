@@ -76,9 +76,11 @@ Fallback is the seam's: with no label for the current `turn_id` — the hook blo
 A Codex `turn_id` is per turn, so an interrupted turn that never reached `Stop` leaves a label of an older turn that nothing reads.
 The rollout file is not read like a Claude transcript: its records are another format the *bridge* would track release by release, and the hook input already carries the prompt.
 P4 and P5 decide two *[edges](../../../docs/glossary.md#edge)*: whether a Stop continuation fires `UserPromptSubmit` at all, and whether a message the *owner* types into a running turn does.
+The stand answered P4 (08.12): a continuation fires no `UserPromptSubmit` and keeps its `turn_id`, so the `continuation` source is never seen and the label of a continued turn is raised only by the events its `Stop` hands, as above.
 
 ### D5. `apply_patch` in the codex adapter's `WRITE_TOOLS`
 
+A model without Codex's native patch tool sends the same patch as a `Bash` command `apply_patch <<'PATCH' … PATCH` (the stand, P3); that call is a shell call, which the peer guard already holds as `shell`.
 The *adapter* lists `apply_patch` with a function of the tool's input and the working directory, as the seam allows, that answers the paths the call writes: it reads the patch text in `tool_input` for the `*** Add File:`, `*** Update File:`, `*** Delete File:` and `*** Move to:` headers and resolves them against `cwd`, and answers `None` when it cannot read them.
 The peer guard's existing rules then apply with no new code: in a peer turn every path must be inside the *[scratch directories](../../../docs/glossary.md#scratch-directory)*, and a listed writing tool whose paths cannot be read is refused.
 P3 records the exact `tool_input` shape; the reader is written against the recorded sample.
@@ -97,16 +99,16 @@ The setup writes the handler with `additionalContextLimit` `0`, since a batch cu
 
 | # | Question | Answer |
 | --- | --- | --- |
-| P1 | Does every `UserPromptSubmit`, `PreToolUse`, `PostToolUse` and `Stop` input of `exec` and of `exec resume` carry `session_id`, equal to the rollout's `session_meta.id`, and a `turn_id`; and does the input of a subagent's tool call carry `agent_id` (D6)? | pending |
-| P2 | Does a `Stop` answer `{"decision": "block", "reason": …}` start a continuation whose next `Stop` has `stop_hook_active: true`, and under which `turn_id`? | pending |
-| P3 | What `tool_name` and `tool_input` does a file edit carry in `PreToolUse` — the patch text under which key? | pending |
-| P4 | Does the Stop continuation fire `UserPromptSubmit`, and is its `prompt` the reason verbatim? | pending |
+| P1 | Does every `UserPromptSubmit`, `PreToolUse`, `PostToolUse` and `Stop` input of `exec` and of `exec resume` carry `session_id`, equal to the rollout's `session_meta.id`, and a `turn_id`; and does the input of a subagent's tool call carry `agent_id` (D6)? | yes for `exec` and `exec resume`: every input carries `session_id` (the same across a resume) and `turn_id` (new per prompt, kept through a Stop continuation); `agent_id` not seen — no subagent ran (stand 08.12, codex 0.142.2, local open-weight model) |
+| P2 | Does a `Stop` answer `{"decision": "block", "reason": …}` start a continuation whose next `Stop` has `stop_hook_active: true`, and under which `turn_id`? | yes: the block's reason ran as a continuation under the same `turn_id`, and its `Stop` came with `stop_hook_active: true` (stand 08.12) |
+| P3 | What `tool_name` and `tool_input` does a file edit carry in `PreToolUse` — the patch text under which key? | partly: the local open-weight model edits through `Bash` with the command `apply_patch <<'PATCH' … PATCH` — `PreToolUse` fires with `tool_name` `Bash`, no `PostToolUse` follows, and the file is written; Codex gives that model no native patch tool (fallback metadata), so the native shape needs a GPT model (stand 08.12) |
+| P4 | Does the Stop continuation fire `UserPromptSubmit`, and is its `prompt` the reason verbatim? | no: the continuation fired no `UserPromptSubmit` — the next hook after the blocked `Stop` was the second `Stop` (stand 08.12) |
 | P5 | Does a message the *owner* types into a running TUI turn fire `UserPromptSubmit`, and under which `turn_id`? | pending |
 | P6 | Do trusted hooks run in `codex exec resume`, and are untrusted ones skipped silently or with a line on stderr? | pending |
-| P7 | Does the hook process inherit `AIMOST_ROLE` from the Codex process, and does it run outside the sandbox (writes under the state directory)? | pending |
+| P7 | Does the hook process inherit `AIMOST_ROLE` from the Codex process, and does it run outside the sandbox (writes under the state directory)? | partly: the hook inherits `AIMOST_ROLE` and writes under the state directory; outside-the-sandbox not answered — Codex's sandbox does not start in the stand's container (bwrap: no network namespace), the probe ran with `danger-full-access` (stand 08.12) |
 | P8 | Does a hook keep its trust when the file its command runs changes but the command string does not, and is the stored field really named `trusted_hash`? | pending |
-| P9 | Does a `PostToolUse` answer `hookSpecificOutput.additionalContext` reach the model before its next step, and what does plain stdout do? | pending |
-| P10 | Does a `PreToolUse` matcher `.*` reach every Codex tool — shell, `apply_patch`, an MCP tool, web search — and which tool names appear? | pending |
+| P9 | Does a `PostToolUse` answer `hookSpecificOutput.additionalContext` reach the model before its next step, and what does plain stdout do? | yes: `hookSpecificOutput.additionalContext` of a `PostToolUse` answer reached the model before its next step (it named the secret word only the context carried) (stand 08.12) |
+| P10 | Does a `PreToolUse` matcher `.*` reach every Codex tool — shell, `apply_patch`, an MCP tool, web search — and which tool names appear? | partly: `.*` reached every tool the local open-weight model called — only `Bash`; `apply_patch` (native), MCP and web search need a GPT model or a configured MCP server (stand 08.12) |
 
 ## Risks
 
