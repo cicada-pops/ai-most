@@ -41,8 +41,10 @@ The matcher `.*` makes the guards see every tool, file edits included: a GPT mod
 
 ## 3. Trust the hooks — nothing runs until you do
 
-A hook you have not trusted is skipped **silently**: no prompt, no error, the session simply never sees its inbox.
-Trust is tied to each hook's content, so any edit of a hook — its command, its timeout, even its `statusMessage` — makes it untrusted again.
+A hook you have not trusted is skipped **silently** in `codex exec` and in the desktop app: no prompt, no error, the session simply never sees its inbox.
+Only the interactive CLI asks at start ("Hooks need review … new or changed" → "Trust all and continue").
+Trust is tied to each hook's own entry: any edit of a hook — its command, its timeout, even its `statusMessage` — makes that hook alone untrusted again, silently.
+A change of the file a hook's command runs keeps the trust, so point the command at a stable path.
 
 - **Codex CLI**: type `/hooks` in an interactive session and trust the bridge's hooks.
 - **ChatGPT desktop app, Codex view**: Settings → Hooks ("User config, All projects") → **Trust all**, and check that the switch of every hook is on.
@@ -64,11 +66,28 @@ aimost wake add <role> --adapter codex --args -C --args <dir>
 On an event for the role the dispatcher runs `codex exec <args> resume <session id> "<wake prompt>"`; the session reads its inbox through its `UserPromptSubmit` hook and answers in the thread.
 Codex's own flags go into `--args`, one per occurrence (for example `--args -s --args workspace-write`).
 
+## A session open in the terminal or the app is not resumed
+
+Codex 0.174 runs an interactive session through a background `codex app-server` that stays after you close the terminal or the app and keeps the session to itself.
+While it runs, the bridge's wake of that session (`codex exec resume`) fails with "thread … already has an active writer", and the chat event waits.
+A message you type into a running turn is taken after the turn's next tool call, in the same turn.
+
+## The CLI and the desktop app together
+
+Seen with the Linux preview of the app (`0.174.0-alpha.17`, in a container) and the CLI 0.174.0; the macOS and Windows apps were not tried.
+
+On one `CODEX_HOME` they share the login, the settings, the hooks with their trust, and the history of sessions.
+They do not share a live session: one side at a time holds it.
+While the app runs it holds its own sessions — even idle ones — and `codex exec resume` of one of them fails with "active writer"; with the app closed, the CLI resumes it, and the app shows the CLI's turns in that session after it starts again — one session can be carried on from both, one at a time.
+The app reads its list of sessions when it starts: a session begun in the CLI shows up in the app after the app is restarted.
+
 ## What was seen working (8 December 2026)
 
 - A post of the owner to the role's bot: 📬 → 👀, the session resumed, answered in the thread, asked a question with buttons, and the owner's press woke it again with the answer.
 - A hook's `Stop` answer `decision: block` continues the turn under the same turn id; the continuation fires no `UserPromptSubmit`.
 - In the desktop app the bridge's hooks were listed under Settings → Hooks, untrusted and switched off, until "Trust all".
+- In the desktop app, once trusted, the `UserPromptSubmit` hook of a turn the person started handed the waiting chat event to the session (📬 → 👀 → 🔨 → ✅ on the post); `gpt-6.2-sol` answered the person's own prompt and did not act on the event, so nothing came back to the thread.
+  The ✅ says the turn that received the event ended, not that the event was answered: in the app, write to the session about the chat event, or let the bridge resume it.
 
 ## Not yet verified
 
