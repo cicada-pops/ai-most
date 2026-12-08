@@ -193,6 +193,8 @@ class Chat:
             for ms in self.members.values():
                 ms.discard(uid)
             return {}
+        if method == "GET" and p == "/config/client":     # the public part, readable by any account
+            return {"SiteURL": "https://chat.test"}
         if method == "GET" and p == "/config":
             if getattr(self, "config_forbidden", False):
                 raise err(path, 403)
