@@ -101,7 +101,7 @@ A *bridge* handler copied into the hooks file by hand, without the *shim*, SHALL
 
 #### Scenario: the owner already has a hook
 - **WHEN** `hooks.json` holds the *owner*'s `PreToolUse` group with matcher `^Bash$` and their own command, and the *owner* runs `aimost setup --codex`
-- **THEN** the *owner*'s group is byte-identical and still first under `PreToolUse`, the *bridge*'s groups follow it — the peer guard with matcher `.*` and `--harness codex` — a `.bak` copy of the old file exists, and the output names `/hooks` in Codex
+- **THEN** the *owner*'s group keeps its content and key order and is still first under `PreToolUse`, the *bridge*'s groups follow it — the peer guard with matcher `.*` and `--harness codex` — a `.bak` copy of the old file exists, and the output names `/hooks` in Codex
 Test: `tests/test_codex_setup.py` (HooksFile.test_owner_entries_kept) — NEW
 
 #### Scenario: run twice
