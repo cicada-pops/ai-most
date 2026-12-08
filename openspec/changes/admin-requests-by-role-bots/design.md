@@ -13,9 +13,9 @@ The person's commands (`/bot add`, `/user invite`) already take the *[origin](..
 The route is a new verb of the existing `/agent` command, so no new slash command, token or server setting is added.
 The *edge* applies the checks of a *card* request — the caller is a *bot*, it wrote the post, the post is in the channel the command was called in, at most 60 seconds old, not served before — and then the admin checks that stand today (`executor.validate`, the action list, the API path list).
 
-### D2. The origin is the owner of the calling bot
+### D2. The origin is the bot owner of the calling bot
 
-The *edge* reads the calling *bot*'s `owner_id` from the server and takes that person's login as the *origin*; `EDGE_ADMIN_ORIGINS`, the "a *bot* only for the person who asks" rule and the claim all use it.
+The *edge* reads the calling *bot*'s *[bot owner](../../../docs/glossary.md#bot-owner)* (`owner_id`) from the server and takes that person's login as the *origin*; `EDGE_ADMIN_ORIGINS`, the "a *bot* only for the person who asks" rule and the claim all use it.
 A request's own `origin` field is not read; `aimost admin request` stops sending it.
 A *bot* that belongs to another *bot* or to no person is refused: "a request comes from a person's *bot*".
 

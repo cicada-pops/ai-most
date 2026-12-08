@@ -3,7 +3,7 @@
 ## 1. The edge serves `/agent admin` (red first)
 
 - [ ] Write the failing tests first: `tests/test_admin.py` (Requester.test_form_and_send, Refusals.test_origin_is_the_bots_owner, Refusals.test_old_command_names_the_new_one, Refusals.test_claim_only_by_the_asking_bot, Flow.test_status_line_in_the_thread).
-- [ ] `edgecmds.py`: the verb `admin` of `/agent` (and `admin claim`) with the checks of a card request; `executor`: the *origin* from the calling bot's owner, the request and the request card posted by the edge into the log channel, the status line with its `until` in the request's thread, edited at the end.
+- [ ] `edgecmds.py`: the verb `admin` of `/agent` (and `admin claim`) with the checks of a card request; `executor`: the *origin* from the calling bot's bot owner, the request and the request card posted by the edge into the log channel, the status line with its `until` in the request's thread, edited at the end.
 - [ ] `/admin` answers with the line naming `/agent admin`; `EDGE_ADMIN_REQUESTER` and `EDGE_ADMIN_CMD_TOKEN` are not read; `edge.env.example` drops them.
 
 Verify: `AIMOST_IT=0 python3 -m unittest discover -s tests -t tests -k test_admin` — the check must catch: a client-sent `origin` believed, a request served from a post another account wrote, a stale or served-twice post, a claim by another bot, a status line without the end of its window or not edited when the action ends, and `/admin` executing anything.
@@ -27,7 +27,7 @@ Verify: `AIMOST_IT=1 python3 -m unittest tests.test_admin_it` on the stand witho
 ## 4. Documents
 
 - [ ] `docs/admin-relay.md`: step 3 (the admin bot made by hand) goes; the flow and its diagram show the role's bot, `/agent admin`, the status line.
-- [ ] `README.md` (the setup steps that name the admin bot), `docs/glossary.md` (`origin`: the owner of the calling bot; `request card`).
+- [ ] `README.md` (the setup steps that name the admin bot), `docs/glossary.md` (`origin`: the bot owner of the calling bot; `request card`).
 - [ ] Run `python3 -I bin/reformat-prose --check openspec docs README.md`.
 
 Verify: `python3 -m unittest tests.test_glossary tests.test_openspec_shape tests.test_prose_lines` — the check must catch: a broken link, a requirement without its test line, prose that is not one sentence per line.

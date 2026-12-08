@@ -1,14 +1,14 @@
 ## MODIFIED Requirements
 
 ### Requirement: The edge executes, the owner's machine only asks
-Admin actions SHALL be executed only by the *[edge](../../../../../docs/glossary.md#edge)* with its own account.
+*[Admin actions](../../../../../docs/glossary.md#admin-action)* SHALL be executed only by the *[edge](../../../../../docs/glossary.md#edge)* with its own account.
 The chat address, the *[confirmers](../../../../../docs/glossary.md#confirmer)* and the admin button secret SHALL come from the *edge*'s environment (`EDGE_ADMIN_SECRET`, `EDGE_ADMIN_CONFIRMERS`), never from the caller's settings.
 `aimost admin request --spec <file>|-` SHALL check the form by the same rules as the *edge*, post the request with props `<prefix>_admin` {action, target, why} as the asking role's *[bot](../../../../../docs/glossary.md#bot)* in the role's channel and thread, and call `/agent admin <post id>` with that *bot*, which deletes its request post once the *edge* has answered; no *bot* of its own and no token beyond the role's are needed.
 The *edge* SHALL serve `/agent admin` only when the caller is a *bot*, wrote the request post, and the post is in the channel the command was called in, at most 60 seconds old and not served before; it SHALL take the *[origin](../../../../../docs/glossary.md#origin)* from the server — the login of the person who owns the calling *bot* — and refuse a *bot* that belongs to no person; a request's own `origin` field SHALL NOT be read.
 `/admin` SHALL answer only with the line that admin requests go through `/agent admin`, and execute nothing.
 
 #### Scenario: a request from the owner's machine
-- **WHEN** the role `ops`, whose *bot* the *[owner](../../../../../docs/glossary.md#owner)* `ann` owns, posts a request and calls `/agent admin`
+- **WHEN** the role `ops`, whose *bot* belongs to `ann` — `ann` is its *[bot owner](../../../../../docs/glossary.md#bot-owner)* and the *[owner](../../../../../docs/glossary.md#owner)* of the machine — posts a request and calls `/agent admin`
 - **THEN** the *edge* posts a dry run with buttons into the log channel with the *origin* `ann`; nothing is executed on the *owner*'s machine
 Test: `tests/test_admin.py` (Flow, Requester.test_form_and_send) — NEW
 
@@ -42,7 +42,7 @@ A line still waiting after its `until` reads as expired: nothing is executed aft
 Test: `tests/test_admin.py` (Refusals.test_press_checks, Refusals.test_who_calls_and_where, Refusals.test_old_press_and_no, Refusals.test_secret_must_be_its_own, TwoStep.test_expired_press, Flow.test_status_line_in_the_thread) — NEW
 
 ### Requirement: Role bots through the edge
-Without an admin token, `aimost bot add` SHALL ask for `bot-create` (*owner* — `--owner` or the connection's `OWNER`) or, with `--enable`, for `bot-enable`, as the asking role's *bot*; for a person's *bot* (`--owner`) nobody issues a token — they take it with `/bot-token`, put it into the token file (0600) and run `aimost bot add <role> --admit`.
+Without an admin token, `aimost bot add` SHALL ask for `bot-create` (*bot owner* — `--owner` or the connection's `OWNER`) or, with `--enable`, for `bot-enable`, as the asking role's *bot*; for a person's *bot* (`--owner`) nobody issues a token — they take it with `/bot-token`, put it into the token file (0600) and run `aimost bot add <role> --admit`.
 `--enable --owner` SHALL be refused.
 With `--wait` the same command SHALL, after the request is served, poll the status line in the request's thread until it says the action was executed or refused (`--timeout`, default the confirmation window); on an executed own `bot-create` it SHALL claim the held token with `/agent admin claim <request card id>` as the same *bot* — the *edge* hands it only to the *bot* that asked — write the token file (0600), admit the role to `SESSIONS`, restart the *[bridge](../../../../../docs/glossary.md#bridge)* and answer with the checked *bot*'s login; on a refusal or an expiry nothing is written.
 Without `--wait` the command SHALL post the request and exit as before.
@@ -64,7 +64,7 @@ Without `--wait` the command SHALL post the request and exit as before.
 Test: `tests/test_admin.py` (Flow.test_bot_create_and_enable, Requester.test_bot_add_without_an_admin_token_asks, Requester.test_wait_claims_and_self_configures, Requester.test_wait_expired_writes_nothing, Refusals.test_claim_only_by_the_asking_bot), `tests/test_botadmin.py`, `tests/test_setup.py` (AdminLeftover) — NEW
 
 ### Requirement: A confirmed self-create holds its token for the requester once
-After a confirmed `bot-create` that creates a new *bot* whose *owner* is the request's *origin* (a self-request; not `--owner`), the *edge* SHALL issue the *bot*'s token and hold it once for the requester in its own state (0600): the value SHALL appear in no journal line and in no chat post.
+After a confirmed `bot-create` that creates a new *bot* whose *bot owner* is the request's *origin* (a self-request; not `--owner`), the *edge* SHALL issue the *bot*'s token and hold it once for the requester in its own state (0600): the value SHALL appear in no journal line and in no chat post.
 The holder SHALL be delivered only by `/agent admin claim <request card id>`, only to the *bot* that called `/agent admin` for that request, only once, and only within the hold time `EDGE_ADMIN_HOLD_S` (by default the confirmation window); a second claim, a foreign caller or a late one SHALL be refused with a journal line naming the request, never the value.
 When the hold time passes unclaimed the held token SHALL be revoked and removed; `/bot-token` stays the person's way afterwards.
 
@@ -84,11 +84,11 @@ Test: `tests/test_admin.py` (Claim.test_held_once_for_the_requester, Claim.test_
 ### Requirement: A command-formed request carries the server's caller
 When the *edge* forms an admin request itself from a slash command, the request's *origin* SHALL be the user the command callback carried — never a field sent by a client.
 The `EDGE_ADMIN_ORIGINS` check, the *confirmers*, the fingerprint and the window SHALL apply to such a request unchanged.
-A request a role's *bot* sends through `/agent admin` SHALL take its *origin* from the *owner* of that *bot*, as the first requirement says; `aimost admin request` and `aimost bot add` on a machine without a *bot* of the asking role SHALL exit 2 and name `/bot add` in the chat as the way to the first *bot*.
+A request a role's *bot* sends through `/agent admin` SHALL take its *origin* from the *bot owner* of that *bot*, as the first requirement says; `aimost admin request` and `aimost bot add` on a machine without a *bot* of the asking role SHALL exit 2 and name `/bot add` in the chat as the way to the first *bot*.
 
 #### Scenario: the asker cannot be chosen
 - **WHEN** a `/bot add` request reaches the executor
-- **THEN** origin and *owner* are the same server-verified login and the «only for the person who asks» check passes by construction; nothing in the request body was taken from a client file
+- **THEN** the *origin* and the *bot owner* are the same server-verified login and the «only for the person who asks» check passes by construction; nothing in the request body was taken from a client file
 Test: `tests/test_commands.py` (BotAdd asserts the executor sees origin == caller)
 
 #### Scenario: a machine without a bot
