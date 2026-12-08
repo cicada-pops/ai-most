@@ -41,8 +41,10 @@ The matcher `.*` makes the guards see every tool, file edits included: a GPT mod
 
 ## 3. Trust the hooks — nothing runs until you do
 
-A hook you have not trusted is skipped **silently**: no prompt, no error, the session simply never sees its inbox.
-Trust is tied to each hook's content, so any edit of a hook — its command, its timeout, even its `statusMessage` — makes it untrusted again.
+A hook you have not trusted is skipped **silently** in `codex exec` and in the desktop app: no prompt, no error, the session simply never sees its inbox.
+Only the interactive CLI asks at start ("Hooks need review … new or changed" → "Trust all and continue").
+Trust is tied to each hook's own entry: any edit of a hook — its command, its timeout, even its `statusMessage` — makes that hook alone untrusted again, silently.
+A change of the file a hook's command runs keeps the trust, so point the command at a stable path.
 
 - **Codex CLI**: type `/hooks` in an interactive session and trust the bridge's hooks.
 - **ChatGPT desktop app, Codex view**: Settings → Hooks ("User config, All projects") → **Trust all**, and check that the switch of every hook is on.
@@ -63,6 +65,12 @@ aimost wake add <role> --adapter codex --args -C --args <dir>
 `<dir>` is the directory the session runs in.
 On an event for the role the dispatcher runs `codex exec <args> resume <session id> "<wake prompt>"`; the session reads its inbox through its `UserPromptSubmit` hook and answers in the thread.
 Codex's own flags go into `--args`, one per occurrence (for example `--args -s --args workspace-write`).
+
+## A session open in the terminal or the app is not resumed
+
+Codex 0.174 runs an interactive session through a background `codex app-server` that stays after you close the terminal or the app and keeps the session to itself.
+While it runs, the bridge's wake of that session (`codex exec resume`) fails with "thread … already has an active writer", and the chat event waits.
+A message you type into a running turn is taken after the turn's next tool call, in the same turn.
 
 ## What was seen working (8 December 2026)
 
