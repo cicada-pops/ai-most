@@ -15,7 +15,7 @@ Hence a command runs in one of three places, chosen by its **kind**:
 
 ### Requirement: A command registry
 Commands SHALL be declared in a registry: name, subcommand, arguments, help line, kind, and who may call (`owner` / `peer` / `person`, by default `owner`).
-At the edge the caller is the `owner` of a bot it is the `owner_id` of, a `peer` when it is a bot, otherwise a `person`; the bridge checks again with co-owners.
+At the edge the caller has the sender role `owner` toward a bot whose bot owner (`owner_id`) it is, a `peer` when it is a bot, otherwise a `person`; the bridge checks again with co-owners.
 Built-in commands and plugin commands (see extensions) SHALL use the same registry.
 `aimost commands register` SHALL print (or, with an admin token, create) the Mattermost slash commands with keyed URLs.
 `/<command> help` SHALL list only the subcommands the caller may use.
@@ -134,7 +134,7 @@ Test: `tests/test_plugin.py` — the shipped `commands/new-bot.md` names the com
 `/bot add` SHALL be an `edge` command callable by a `person` and registered by `aimost commands register`.
 The trigger `bot` names the Mattermost entity and its lifecycle, `agent` its [fill](../../../docs/glossary.md#fill) — the role that answers behind the entity; subcommands of one [trigger](../../../docs/glossary.md#trigger) share its registration, and each is declared with its [command kind](../../../docs/glossary.md#command-kind) as any other command.
 Its arguments are a role name (validated by the bot-name rule) and a purpose text — nothing else; the created bot SHALL join no channel, and the creation notice SHALL carry the one-line how-to of adding it to a channel.
-The bot SHALL be named `<prefix>-<role>` when the caller holds a confirmed bot prefix claim (see the naming requirement below) and `<caller login>-<role>` otherwise, with the caller as its [owner](../../../docs/glossary.md#owner) — neither the name prefix nor the owner is settable by an argument.
+The bot SHALL be named `<prefix>-<role>` when the caller holds a confirmed bot prefix claim (see the naming requirement below) and `<caller login>-<role>` otherwise, with the caller as its [bot owner](../../../docs/glossary.md#bot-owner) — neither the name prefix nor the bot owner is settable by an argument.
 A valid call SHALL form the usual admin [request card](../../../docs/glossary.md#request-card) (same origins, confirmers and window as any `bot-create`) and answer the caller ephemerally that the request is recorded, naming it; a malformed call or a name without the caller's own prefix or claimed prefix SHALL be refused ephemerally with the reason.
 `/bot add` with no arguments SHALL answer the help line; `/bot add status` SHALL list the caller's recorded requests and their states from the edge's journal.
 

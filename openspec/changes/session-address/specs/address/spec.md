@@ -21,7 +21,7 @@ Test: `tests/test_address.py` (Grammar.test_a_mention_elsewhere_or_of_another_lo
 Test: `tests/test_address.py` (Grammar.test_a_name_followed_by_punctuation_is_bad)
 
 ### Requirement: An address puts the body into the session's inbox under the real author
-For an address, the *bridge* SHALL put the body into the inbox of the named session as a `message` event whose `from` is the chat login of the post's author, whose sender role is computed from that author (the connection *[owner](../../../../../docs/glossary.md#owner)* and the session's co-owners are `owner`, another *[bot](../../../../../docs/glossary.md#bot)* is `peer`, anyone else is `person`), and which carries `via`, the channel, the thread and the post as for any chat event.
+For an address, the *bridge* SHALL put the body into the inbox of the named session as a `message` event whose `from` is the chat login of the post's author, whose sender role is computed from that author (the connection *[owner](../../../../../docs/glossary.md#owner)* and the session's *[co-owners](../../../../../docs/glossary.md#co-owner)* are `owner`, another *[bot](../../../../../docs/glossary.md#bot)* is `peer`, anyone else is `person`), and which carries `via`, the channel, the thread and the post as for any chat event.
 Nothing in the text of the post MUST be able to set `from`, the role or the thread of the event.
 The event SHALL be written before anything asks whether the session is live, and the *bridge* MUST NOT ask: a session that is closed, busy or in the wake list is addressed the same way and the dispatcher wakes it as for any event.
 The working hours hold the event of anyone but the *owner* as for any chat post.
@@ -42,8 +42,8 @@ Test: `tests/test_address.py` (Route.test_from_is_the_authors_login_whatever_the
 Test: `tests/test_address.py` (Route.test_the_event_is_written_without_asking_for_liveness)
 
 ### Requirement: Who may address which session is a setting, and the owner alone by default
-The *bridge* SHALL let the connection *owner* and a session's co-owners address that session, and anyone else only when the connection file's `ADDRESS_ALLOW=<session pattern>:<login>[+<login>],…` names the login for a pattern the session matches.
-With no setting only the *owner* and the co-owners address.
+The *bridge* SHALL let the connection *owner* and a session's *co-owners* address that session, and anyone else only when the connection file's `ADDRESS_ALLOW=<session pattern>:<login>[+<login>],…` names the login for a pattern the session matches.
+With no setting only the *owner* and the *co-owners* address.
 A session is known when the connection admits it and it has an inbox; an unknown session and a known one the author may not address MUST get the same refusal, and a post of an author who may address no session MUST be refused without naming any session.
 The refusal SHALL be one reply in the thread of the refused post by the relay, with ⚠️ on the post, and no inbox SHALL be written.
 For an author who may address some session the reply SHALL list the known sessions that author may address, at most 30 names and then "and N more", and never a session the author may not address.
@@ -69,7 +69,7 @@ Test: `tests/test_address.py` (Route.test_forbidden_and_unknown_look_the_same)
 Test: `tests/test_address.py` (Route.test_a_session_the_connection_does_not_admit_is_unknown)
 
 ### Requirement: An addressed post keeps every guard of a chat event
-An addressed event MUST be guarded exactly as any chat event of that sender: a turn started from a `person` or `peer` event is read-only and its writing and network commands need the *owner*'s one-time confirmation, the loop guard stops the seventh agent post in a row of the thread, and each addressed post and each refusal counts toward a per-author limit (`ADDRESS_LIMIT`, 10 per 10 minutes by default, the *owner* and the co-owners exempt) over which the first post gets one notice and the rest only a record.
+An addressed event MUST be guarded exactly as any chat event of that sender: a turn started from a `person` or `peer` event is read-only and its writing and network commands need the *owner*'s one-time confirmation, the loop guard stops the seventh agent post in a row of the thread, and each addressed post and each refusal counts toward a per-author limit (`ADDRESS_LIMIT`, 10 per 10 minutes by default, the *owner* and the *co-owners* exempt) over which the first post gets one notice and the rest only a record.
 The allow-list MUST NOT widen what an addressed message may make a session do.
 
 #### Scenario: a colleague's addressed post starts a read-only turn

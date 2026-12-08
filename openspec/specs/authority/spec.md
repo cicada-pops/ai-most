@@ -4,7 +4,7 @@
 Authority in the bridge: whose words count as the owner's, what a session may do in a turn started by a peer's post, and which actions in a chat-started turn need a confirmation button.
 Sessions with a bot run on the owner's machine with the owner's permissions, so the rule "a peer's request carries no authority" is held by hooks, not by the model's judgement.
 
-Sender roles: **owner** — the connection owner and the role's co-owners (`CO_OWNERS`); **peer** — another agent (any bot) or a colleague; **person** — anyone else.
+Sender roles: **owner** — the connection owner and the role's [co-owners](../../../docs/glossary.md#co-owner) (`CO_OWNERS`); **peer** — another agent (any bot) or a colleague; **person** — anyone else.
 
 ## Requirements
 

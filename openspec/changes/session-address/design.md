@@ -28,7 +28,7 @@ The address is read by code in `on_relay`, before the relay's old rule (a reply 
 For an address the *bridge* takes these steps, and the first that fails ends the post:
 
 1. The author is the post's `user_id`; the *bridge*'s own posts and system, webhook and progress posts are already skipped.
-   Everything later uses the login and the role computed from that id (`Link.role(uid, session)`: the connection *owner* and the session's co-owners are `owner`, other *[bots](../../../docs/glossary.md#bot)* `peer`, anyone else `person`), never a word of the text.
+   Everything later uses the login and the role computed from that id (`Link.role(uid, session)`: the connection *owner* and the session's *[co-owners](../../../docs/glossary.md#co-owner)* are `owner`, other *[bots](../../../docs/glossary.md#bot)* `peer`, anyone else `person`), never a word of the text.
 2. Parse (D1): `bad-address` when the name is missing or malformed, `empty` when there is no body and no file.
 3. The author may address something at all (the *owner*, or a login in any entry of `ADDRESS_ALLOW`); otherwise `not-allowed`.
 4. The session is known (D3) and the author may address it; otherwise `unknown-session`, the same reply for an unknown and for a forbidden one.
@@ -69,7 +69,7 @@ A reply in a thread that has a record, without an address, is delivered to the s
 
 ### D6. Rate limit
 
-At most `ADDRESS_LIMIT` addressed posts (default 10) per author per 10 minutes, counted over accepted and refused posts alike, kept in the *bridge*'s memory and in `<conn>.address.json` so a restart does not reset it; the *owner* and the session's co-owners are exempt.
+At most `ADDRESS_LIMIT` addressed posts (default 10) per author per 10 minutes, counted over accepted and refused posts alike, kept in the *bridge*'s memory and in `<conn>.address.json` so a restart does not reset it; the *owner* and the session's *co-owners* are exempt.
 Over the limit the first post gets one reply "slow down: N addressed posts in 10 minutes" and later posts of the window are only recorded (`rate-limited`), so a flood cannot turn the relay into a posting machine.
 
 ### D7. Contours
@@ -94,7 +94,7 @@ The relay still posts only into the *owner*'s direct message and the addressed t
 
 - Q1 (default taken 04.12, awaiting the *owner*).
   Who may address a session?
-  The design says the *owner* and the session's co-owners always, anyone else only by `ADDRESS_ALLOW`, empty by default: a feature that lets any channel member put words into a session starts closed, and the allow-list is where the *owner* widens it.
+  The design says the *owner* and the session's *co-owners* always, anyone else only by `ADDRESS_ALLOW`, empty by default: a feature that lets any channel member put words into a session starts closed, and the allow-list is where the *owner* widens it.
   "All members of the channel" is the setting `ADDRESS_ALLOW=*:*`, not the default.
 - Q2 (default taken 04.12, awaiting the *owner*).
   Is a separate relay for the personal contour needed?
