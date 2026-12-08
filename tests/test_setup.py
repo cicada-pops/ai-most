@@ -7,6 +7,7 @@ import json
 import os
 import re
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from attested import ChatWorld
@@ -487,3 +488,145 @@ class Units(IsolatedTest):
     def test_with_the_cap_off_there_is_no_unit(self):
         self.install()
         self.assertFalse(self.install(AIMOST_BG_MEM="off").exists())
+
+
+class CodexCheck(IsolatedTest):
+    """``--check`` reports the bridge's Codex block where Codex is on the machine (delivery: "Setup writes the Codex hooks
+    next to the owner's own")."""
+
+    def setUp(self):
+        super().setUp()
+        os.environ["AIMOST_CLAUDE_HOME"] = str(self.tmp / "absent")   # a services-only machine: the chain is quiet
+        os.environ["AIMOST_WAKE_LIST"] = str(self.tmp / "wake.list")
+        self.home = self.tmp / "codex-home"
+        self.home.mkdir()
+        os.environ["CODEX_HOME"] = str(self.home)
+        self.codex = self.tmp / "bin" / "codex"
+        self.codex.parent.mkdir()
+        self.features("true")
+        os.environ["AIMOST_CODEX_BIN"] = str(self.codex)
+        shell = self.tmp / "login-shell"
+        shell.write_text("#!/bin/sh\necho /usr/local/bin/aimost\n")
+        shell.chmod(0o755)
+        os.environ["AIMOST_LOGIN_SHELL"] = str(shell)
+        self.addCleanup(os.environ.pop, "AIMOST_LOGIN_SHELL", None)
+
+    def features(self, hooks):
+        self.codex.write_text(f"#!/bin/sh\n[ \"$1 $2\" = 'features list' ] && printf 'apps   stable   true\\n"
+                              f"hooks                stable             {hooks}\\n'\n")
+        self.codex.chmod(0o755)
+
+    def lines(self):
+        from aimost import codex_setup
+        out = []
+        bad = codex_setup.check(out=out.append)
+        return bad, out
+
+    def setup_block(self):
+        from aimost import codex_setup
+        codex_setup.install(out=lambda s: None)
+
+    def hooks(self):
+        return json.loads((self.home / "hooks.json").read_text())
+
+    def test_missing_block(self):
+        bad, out = self.lines()
+        self.assertEqual(bad, 1)
+        self.assertTrue(any("✗" in x and "aimost setup --codex" in x for x in out), out)
+        out2 = []
+        firstrun.check(out=out2.append)
+        self.assertTrue(any("aimost setup --codex" in x for x in out2), "the first-run check carries the Codex lines")
+
+    def test_no_codex(self):
+        os.environ["AIMOST_CODEX_BIN"] = str(self.tmp / "no-codex")
+        os.environ["CODEX_HOME"] = str(self.tmp / "no-codex-home")
+        bad, out = self.lines()
+        self.assertEqual((bad, out), (0, []))
+        out2 = []
+        firstrun.check(out=out2.append)
+        self.assertFalse([x for x in out2 if "codex" in x.lower() and "adapter" not in x], out2)
+
+    def test_codex_home_alone_is_codex(self):
+        os.environ["AIMOST_CODEX_BIN"] = str(self.tmp / "no-codex")
+        bad, out = self.lines()
+        self.assertEqual(bad, 1)
+        self.assertTrue(any("aimost setup --codex" in x for x in out), out)
+
+    def test_current(self):
+        self.setup_block()
+        bad, out = self.lines()
+        self.assertTrue(any("✓" in x and "current" in x for x in out), out)
+        self.assertTrue(any("/hooks" in x and "Settings → Hooks" in x for x in out), out)
+
+    def test_stale(self):
+        self.setup_block()
+        doc = self.hooks()
+        doc["hooks"]["PreToolUse"][1]["matcher"] = "^Bash$"
+        (self.home / "hooks.json").write_text(json.dumps(doc))
+        bad, out = self.lines()
+        self.assertEqual(bad, 1)
+        self.assertTrue(any("stale" in x and "aimost setup --codex" in x for x in out), out)
+
+    def test_partial(self):
+        self.setup_block()
+        doc = self.hooks()
+        del doc["hooks"]["Stop"]
+        (self.home / "hooks.json").write_text(json.dumps(doc))
+        bad, out = self.lines()
+        self.assertEqual(bad, 1)
+        self.assertTrue(any("partly" in x and "Stop" in x and "aimost setup --codex" in x for x in out), out)
+
+    def test_trust_state(self):
+        from aimost import codex_setup
+        self.setup_block()
+        if codex_setup.tomllib() is None:
+            self.skipTest("this Python reads no TOML")
+        bad, out = self.lines()
+        self.assertTrue(any("not trusted" in x and "/hooks" in x for x in out), out)
+        self.assertEqual(bad, 1)
+        keys = [f"{self.home / 'hooks.json'}:{codex_setup.snake(ev)}:{gi}:{hi}"
+                for ev, gi, hi, _ in codex_setup.bridge_positions(self.hooks())]
+        (self.home / "config.toml").write_text("".join(f'[hooks.state."{k}"]\ntrusted_hash = "sha256:x"\n\n'
+                                                       for k in keys))
+        bad, out = self.lines()
+        self.assertEqual(bad, 0, out)
+        self.assertTrue(any("trusted" in x and "not trusted" not in x for x in out), out)
+        (self.home / "config.toml").write_text("".join(f'[hooks.state."{k}"]\ntrusted_hash = "sha256:x"\n\n'
+                                                       for k in keys[1:]))
+        bad, out = self.lines()
+        self.assertTrue(any("1 of 6" in x and "not trusted" in x for x in out), out)
+        with mock.patch.object(codex_setup, "tomllib", return_value=None):
+            bad, out = self.lines()
+        self.assertTrue(any("cannot tell" in x and "/hooks" in x and "Settings → Hooks" in x for x in out), out)
+
+    def test_hand_copied_block_warned(self):
+        self.setup_block()
+        doc = self.hooks()
+        doc["hooks"]["UserPromptSubmit"].insert(0, {"hooks": [
+            {"type": "command", "command": "aimost-hook inbox --harness codex", "timeout": 30}]})
+        (self.home / "hooks.json").write_text(json.dumps(doc))
+        bad, out = self.lines()
+        warn = [x for x in out if "hand-copied" in x]
+        self.assertTrue(warn, out)
+        self.assertIn("both", warn[0])
+        self.assertIn("UserPromptSubmit group 1", warn[0])
+
+    def test_hooks_feature_off(self):
+        self.setup_block()
+        self.features("false")
+        bad, out = self.lines()
+        self.assertEqual(bad, 1)
+        self.assertTrue(any("features.hooks" in x and "codex features enable hooks" in x for x in out), out)
+
+    def test_login_shell(self):
+        self.setup_block()
+        Path(os.environ["AIMOST_LOGIN_SHELL"]).write_text("#!/bin/sh\nexit 1\n")
+        bad, out = self.lines()
+        self.assertEqual(bad, 1)
+        self.assertTrue(any("login shell" in x for x in out), out)
+
+    def test_invalid_json(self):
+        (self.home / "hooks.json").write_text("{")
+        bad, out = self.lines()
+        self.assertEqual(bad, 1)
+        self.assertTrue(any("not valid JSON" in x for x in out), out)

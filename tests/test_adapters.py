@@ -230,10 +230,11 @@ class CodexAdapter(FakeCodex):
         p = self.plan("cx", **self.entry(model="gpt-x"))
         self.assertEqual(p.kind, "launch")
         self.assertFalse(p.live)
-        self.assertEqual(p.argv[:9], [self.exe, "exec", "-C", str(self.work), "-m", "gpt-x", "resume", "sess-aaa",
-                                      p.argv[8]])
-        self.assertIn("cx", p.argv[8])
-        self.assertIn("3 new", p.argv[8])
+        cx = p.argv[p.argv.index(self.exe):]               # run through the wrapper that keeps its stderr (``held``)
+        self.assertEqual(cx, [self.exe, "exec", "-C", str(self.work), "-m", "gpt-x", "resume", "sess-aaa", cx[8]])
+        self.assertIn("cx", cx[8])
+        self.assertIn("3 new", cx[8])
+        self.assertEqual(p.argv[:2], ["/bin/sh", "-c"])
         self.assertEqual(p.cwd, str(self.work))
         silent = self.plan("quiet", **self.entry())       # never hooked, never resumed
         self.assertEqual(silent.kind, "nobody")
@@ -644,11 +645,74 @@ class Shadow(td.DispatchTest):
         self.assertEqual(self.calls(), "", "the turn ended in the transcript, but the adapter says busy")
 
 
+class CodexFacts(SessionTest):
+    """The codex adapter's facts: the turn source read from the bridge's own label, the paths of an ``apply_patch``
+    (authority: "A Codex turn carries its source…", "A Codex file edit is read through the adapter's facts")."""
+
+    # the patch the stand recorded (08.12, codex 0.174.0, gpt-6.2-sol): ``apply_patch`` with the text in ``command``
+    RECORDED = {"command": "*** Begin Patch\n*** Add File: note.txt\n+hello\n*** End Patch"}
+
+    def setUp(self):
+        super().setUp()
+        os.environ["AIMOST_ROLE"] = "cx"
+        from aimost import paths
+        self.marks = paths.private_dir(paths.marks_dir())
+
+    def label(self, turn_id, source):
+        (self.marks / "cx.turn").write_text(json.dumps({"turn_id": turn_id, "source": source}))
+
+    def origin(self, turn_id="t1"):
+        return codex_adapter.turn_origin({"session_id": "s", "turn_id": turn_id}, 0)
+
+    def test_turn_origin_answers_from_the_label(self):
+        for source, answer in (("owner", "owner"), ("chat", "owner_chat"), ("peer", "peer"), ("wake", "unknown")):
+            self.label("t1", source)
+            self.assertEqual(self.origin(), answer, source)
+
+    def test_a_label_of_another_turn_is_unknown(self):
+        self.label("t0", "owner")
+        self.assertEqual(self.origin("t1"), "unknown")
+        self.assertEqual(self.origin(""), "unknown")
+        self.assertEqual(codex_adapter.turn_origin({"session_id": "s"}, 0), "unknown", "no turn id in the input")
+
+    def test_no_label_or_an_unreadable_one_is_unknown(self):
+        self.assertEqual(self.origin(), "unknown")
+        (self.marks / "cx.turn").write_text("{not json")
+        self.assertEqual(self.origin(), "unknown")
+        (self.marks / "cx.turn").write_text(json.dumps(["t1", "owner"]))
+        self.assertEqual(self.origin(), "unknown")
+        self.label("t1", "something-else")
+        self.assertEqual(self.origin(), "unknown")
+        (self.marks / "cx.turn").unlink()
+        (self.marks / "cx.turn").mkdir()
+        self.assertEqual(self.origin(), "unknown")
+        os.environ.pop("AIMOST_ROLE")
+        self.assertEqual(self.origin(), "unknown", "no role")
+
+    def test_the_patch_reader_on_the_recorded_sample(self):
+        read = codex_adapter.WRITE_TOOLS["apply_patch"]
+        self.assertEqual(read(self.RECORDED, "/w"), ["/w/note.txt"])
+
+    def test_the_patch_reader_names_every_path(self):
+        read = codex_adapter.WRITE_TOOLS["apply_patch"]
+        text = ("*** Begin Patch\n*** Update File: src/a.py\n*** Move to: src/b.py\n@@\n-x\n+y\n"
+                "*** Delete File: /abs/c.py\n*** Add File: d/e.md\n+z\n*** End Patch")
+        self.assertEqual(read({"command": text}, "/w"), ["/w/src/a.py", "/w/src/b.py", "/abs/c.py", "/w/d/e.md"])
+        self.assertEqual(read({"command": text}, None), ["src/a.py", "src/b.py", "/abs/c.py", "d/e.md"],
+                         "no cwd: the relative paths stay relative (the guard refuses them)")
+
+    def test_the_patch_reader_answers_none_when_it_cannot_read(self):
+        read = codex_adapter.WRITE_TOOLS["apply_patch"]
+        for ti in ({}, {"command": 5}, {"command": "change it"}, {"command": "*** Begin Patch\n*** End Patch"},
+                   {"command": "*** Begin Patch\n*** Update File: \n*** End Patch"}, "not a dict"):
+            self.assertIsNone(read(ti, "/w"), ti)
+
+
 class BundledDocs(unittest.TestCase):
     """The table of methods by harness in docs/adapters.md keeps step with the bundled modules
     (spec: delivery — "The bundled adapters are peers, shown in one table of methods by harness")."""
 
-    METHODS = ("wake", "live", "find", "hint", "sessions", "nudge")
+    METHODS = ("wake", "live", "find", "hint", "sessions", "nudge", "held")
     DOC = Path(__file__).resolve().parent.parent / "docs" / "adapters.md"
     SECTION = "The bundled adapters, exactly"
 
@@ -826,7 +890,9 @@ class GuardFacts(SessionTest):
 
     def test_the_bundled_codex_names_its_facts(self):
         m = self.facts("codex")
-        self.assertEqual(m.WRITE_TOOLS, {"Bash": "shell"})
+        self.assertEqual(set(m.WRITE_TOOLS), {"Bash", "apply_patch"})
+        self.assertEqual(m.WRITE_TOOLS["Bash"], "shell")
+        self.assertTrue(callable(m.WRITE_TOOLS["apply_patch"]))
         self.assertEqual(tuple(m.READ_TOOLS), ())
         out, err, code = m.refuse("why")
         self.assertEqual((out, err, code), ("", "why\n", 2))

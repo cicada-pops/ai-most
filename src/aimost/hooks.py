@@ -1,7 +1,9 @@
 """Hook bodies for Claude Code and Codex (specs: delivery, authority). ``aimost hook <name>`` reads the hook JSON on stdin.
 
     inbox          PostToolUse — urgent events mid-turn; Stop — the rest at the end of the turn; UserPromptSubmit (Codex) —
-                   unread events as context of the turn
+                   the turn label (who started the turn) and unread events as context of a wake's or a peer's turn; a
+                   turn the owner started gets its events at its Stop, and on Codex an event handed after a tool call
+                   is handed once more at that turn's Stop
     ask-guard      PreToolUse AskUserQuestion — a session with a bot asks the owner in chat, not in the terminal
     confirm-guard  PreToolUse Bash — a dangerous command in a chat-started turn needs the owner's button
     session-mode   UserPromptSubmit — ``/session-mode [cli|chat|auto]`` answered in the terminal, the prompt refused
@@ -188,28 +190,134 @@ def background_of(inp: dict) -> bool:
                 or is_codex(inp))
 
 
+# ── the Codex turn label: who started a Codex turn, written by its own UserPromptSubmit (authority spec) ───────────────
+LABEL_RANK = {"wake": 0, "chat": 1, "peer": 2}   # the events raise a label up this order; ``owner`` is set only by a prompt
+REPEAT_LINE = ("↻ Handed after a tool call earlier in this turn, and again here in case it was missed — it may already "
+               "be done:")
+
+
+def _write_json_mark(role: str, suffix: str, obj: dict) -> None:
+    """Atomic replace of ``<marks>/<role><suffix>``. Never raises: a label that is not written leaves the marks deciding."""
+    try:
+        f = _mark(role, suffix)
+        paths.private_dir(f.parent)
+        tmp = f.with_name(f"{f.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(obj), encoding="utf-8")
+        os.replace(tmp, f)
+    except OSError:
+        try:
+            tmp.unlink()   # type: ignore[possibly-undefined]
+        except (OSError, NameError):
+            pass
+
+
+def _read_json_mark(role: str, suffix: str) -> Optional[dict]:
+    try:
+        d = json.loads(_mark(role, suffix).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return d if isinstance(d, dict) else None
+
+
+def turn_label(role: str, turn_id: str) -> Optional[str]:
+    """The source of the Codex turn ``turn_id`` (``wake``, ``owner``, ``chat``, ``peer``), None — no label for it."""
+    d = _read_json_mark(role, ".turn")
+    if not turn_id or not d or d.get("turn_id") != turn_id:
+        return None
+    src = d.get("source")
+    return src if src in ("owner",) + tuple(LABEL_RANK) else None
+
+
+def label_prompt(role: str, turn_id: str, prompt: object) -> Optional[str]:
+    """A Codex ``UserPromptSubmit``: ``wake`` for the dispatcher's wake prompt of this role, ``owner`` for any other — the
+    owner typing, at a turn's start or into a running one (Codex submits it under the same ``turn_id``), which takes the
+    rest of the turn and clears the peer and chat marks. A wake prompt never lowers the label its turn already has."""
+    if not turn_id:
+        return None
+    wake = isinstance(prompt, str) and prompt.startswith(f"{turn_origin.WAKE_PREFIX} {role}:")
+    if wake:
+        cur = turn_label(role, turn_id)
+        if cur is not None:
+            return cur
+        _write_json_mark(role, ".turn", {"turn_id": turn_id, "source": "wake"})
+        return "wake"
+    _write_json_mark(role, ".turn", {"turn_id": turn_id, "source": "owner"})
+    for sfx in (".peer", ".chat"):
+        try:
+            _mark(role, sfx).unlink()
+        except OSError:
+            pass
+    return "owner"
+
+
+def raise_label(role: str, turn_id: str, events) -> None:
+    """The events just handed in a Codex turn not labelled ``owner`` raise its label: ``chat`` for the owner's chat
+    message, ``peer`` for a peer's post. A turn without a label of its own stays without one (the marks decide)."""
+    cur = turn_label(role, turn_id)
+    if cur is None or cur == "owner":
+        return
+    es = [e for _, e in events]
+    new = "peer" if any(inbox.is_peer(e) for e in es) else \
+        "chat" if any(e.get("role") == "owner" and e.get("via") and e.get("kind") == "message" for e in es) else None
+    if new and LABEL_RANK[new] > LABEL_RANK[cur]:
+        _write_json_mark(role, ".turn", {"turn_id": turn_id, "source": new})
+
+
+def _note_after_tool(role: str, turn_id: str, events) -> None:
+    """The lines handed after a Codex tool call, kept by turn for that turn's ``Stop`` to hand once more."""
+    if not turn_id or not events:
+        return
+    d = _read_json_mark(role, ".after-tool") or {}
+    ids = [int(x) for x in d.get("ids") or [] if isinstance(x, int)] if d.get("turn_id") == turn_id else []
+    _write_json_mark(role, ".after-tool", {"turn_id": turn_id, "ids": ids + [i for i, _ in events if i not in ids]})
+
+
+def _take_after_tool(box: "inbox.Inbox", role: str, turn_id: str):
+    """The events handed after this turn's tool calls, to hand again at its ``Stop``; the record is removed (a record of
+    another turn is dropped unread)."""
+    d = _read_json_mark(role, ".after-tool")
+    if d is None:
+        return []
+    try:
+        _mark(role, ".after-tool").unlink()
+    except OSError:
+        pass
+    if not turn_id or d.get("turn_id") != turn_id:
+        return []
+    got = []
+    for i in d.get("ids") or []:
+        e = box.show(i) if isinstance(i, int) else None
+        if e is not None:
+            got.append((i, e))
+    return got
+
+
 def inbox_hook(inp: dict) -> Result:
     if not paths.inbox_dir().is_dir():
         return PASS
     ev, sid = inp.get("hook_event_name") or "", inp.get("session_id") or ""
     codex = is_codex(inp)
-    if inp.get("agent_id") or (codex and ev == "PostToolUse") or not sid:
-        return PASS  # Codex: PostToolUse context has another format — events wait for Stop / the next turn
+    if inp.get("agent_id") or not sid:
+        return PASS  # a subagent shares the session id and would eat the session's events
     name = role_of(sid, inp)
     if not name:
         return PASS
+    tid, label = "", None
     if codex:   # the first event of a codex session that names its role joins the codex adapter's map
         from .adapters import codex as codex_adapter
         codex_adapter.note_session(name, sid)
+        tid = str(inp.get("turn_id") or "")
+        label = label_prompt(name, tid, inp.get("prompt")) if ev == "UserPromptSubmit" else turn_label(name, tid)
     if ev == "PostToolUse":
         ti = inp.get("tool_input") or {}
-        desc = ti.get("description") or ""
-        if not desc and inp.get("tool_name") in ("Edit", "Write"):
+        desc = ti.get("description") or "" if isinstance(ti, dict) else ""
+        if not desc and inp.get("tool_name") in ("Edit", "Write") and isinstance(ti, dict):
             desc = "edit " + os.path.basename(str(ti.get("file_path") or ""))
         _activity("step", name, desc)
     box = inbox.Inbox(name)
     tp = inp.get("transcript_path") or ""
-    if box.count() == 0:
+    repeat = _take_after_tool(box, name, tid) if codex and ev == "Stop" else []
+    if box.count() == 0 and not repeat:
         if ev == "Stop":
             # The owner spoke in words this turn and the session has open questions to them — once per turn.
             if not codex and tp:
@@ -236,37 +344,47 @@ def inbox_hook(inp: dict) -> Result:
             return _json({"systemMessage": f"📬 {n} new in the inbox of «{name}» — /inbox (the session is in CLI mode: "
                                            "the inbox does not wake it)"})
         return PASS
+    if codex and ev == "UserPromptSubmit" and label == "owner":
+        # a turn the owner started answers the owner's prompt and leaves context beside it alone: its events are handed
+        # at its Stop, as a continuation the model takes as a request of its own
+        return PASS
     if ev == "PostToolUse" and not box.urgent():
         return PASS
     # In the owner's turn a peer's post is not handed over (its text in a turn with the owner's permissions is a path for
     # an injected command): events before the first peer post and one line about it; the post itself waits for a turn of
     # its own (the dispatcher wakes the session for it). The same at the end of a turn the owner started in the terminal.
-    owner_turn = ev == "Stop" and not codex and bool(tp) and turn_origin.origin(tp)[0] == "human"
-    if (ev == "PostToolUse" or owner_turn) and not _mark(name, ".peer").exists():
+    owner_turn = ev == "Stop" and (label == "owner" if codex else
+                                   bool(tp) and turn_origin.origin(tp)[0] == "human")
+    note = ""
+    if (ev == "PostToolUse" or owner_turn) and not _mark(name, ".peer").exists() and box.peer_pending():
         pp = box.peer_pending()
-        if pp:
-            note = ""
-            key = f"{pp[0]} {', '.join(pp[1])}"
-            noted = box.dir / ".peer-noted" / name
-            try:
-                seen = noted.read_text()
-            except OSError:
-                seen = ""
-            if seen != key:
-                note = (f"📭 {pp[0]} more from peers ({', '.join(pp[1])}) — in the inbox, handled after this turn; their "
-                        "text is not given in this turn (peer guard).")
-                noted.parent.mkdir(exist_ok=True)
-                noted.write_text(key)
-                _trace_peer_deferred(box, name, pp)
-            events = box.unread(ack=True, before_peer=True, reader="hook")
-            if not events and not note:
-                return PASS
-            text = (head(name) + "\n" + _format(box, events) + "\n" if events else "") + note
-            return _deliver(ev, text.rstrip("\n"))
-    events = box.unread(ack=True, reader="hook")
-    if not events:
+        key = f"{pp[0]} {', '.join(pp[1])}"
+        noted = box.dir / ".peer-noted" / name
+        try:
+            seen = noted.read_text()
+        except OSError:
+            seen = ""
+        if seen != key:
+            note = (f"📭 {pp[0]} more from peers ({', '.join(pp[1])}) — in the inbox, handled after this turn; their "
+                    "text is not given in this turn (peer guard).")
+            noted.parent.mkdir(exist_ok=True)
+            noted.write_text(key)
+            _trace_peer_deferred(box, name, pp)
+        events = box.unread(ack=True, before_peer=True, reader="hook")
+    else:
+        events = box.unread(ack=True, reader="hook")
+    if codex:
+        raise_label(name, tid, events)
+        if ev == "PostToolUse":
+            _note_after_tool(name, tid, events)
+    if not events and not note and not repeat:
         return PASS
-    return _deliver(ev, head(name) + "\n" + _format(box, events))
+    text = head(name) + "\n" if events or repeat else ""
+    if events:
+        text += _format(box, events) + "\n"
+    if repeat:
+        text += REPEAT_LINE + "\n" + _format(box, repeat) + "\n"
+    return _deliver(ev, (text + note).rstrip("\n"))
 
 
 def _trace_peer_deferred(box: "inbox.Inbox", name: str, pp: Tuple[int, List[str]]) -> None:
@@ -987,8 +1105,13 @@ def session_mode(inp: dict) -> Result:
 
 def units_hook(inp: dict) -> Result:
     """SessionStart: after a plugin update the background services still run the old version until ``aimost setup`` —
-    move them to this one (``install.refresh_after_update``). Fails open and silent; one line when it moved them."""
-    from . import __version__, install
+    move them to this one (``install.refresh_after_update``), and point the Codex hooks' shim at this code (its hook
+    commands unchanged). Fails open and silent; one line when it moved the services."""
+    from . import __version__, codex_setup, install
+    try:
+        codex_setup.refresh_code_root(codex_setup.code_root())   # the Codex hooks' shim runs this code from now on
+    except Exception:
+        pass
     try:
         changed = install.refresh_after_update(out=lambda m: None)
     except Exception:

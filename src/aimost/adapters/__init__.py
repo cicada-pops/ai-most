@@ -15,6 +15,9 @@ An adapter is a module, duck-typed — no base class, no version pin. It may def
                                      An adapter without it is fire-and-forget: absence of liveness is a shape, not a failure.
     find(name) -> str | None         optional; the harness session the role resolves to
     hint(name) -> str                optional; the command that starts the role (the "nobody to wake" DM)
+    held(name) -> str | None         optional, for a fire-and-forget adapter; the session its last launch found held by
+                                     another process (the harness refused a session open elsewhere): a launch not read
+                                     in the check window is then one log line, no wake failure
 
 A launch that runs detached gets the role in ``AIMOST_ROLE`` from the dispatcher, and an adapter's command must keep it
 in the environment of the session it starts, because the session's hook names its role by it.
