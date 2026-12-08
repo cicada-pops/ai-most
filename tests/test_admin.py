@@ -193,6 +193,15 @@ class Flow(World):
         self.assertIn("already rolled back", self.agent(["rollback", res_post]))
         del c2
 
+    def test_a_rollback_is_asked_by_the_askers_bot_only(self):
+        self.ask("sidebar-category", {"team": "t", "name": "Rules", "channels": ["town"], "users": ["ann", "bob"]})
+        self.press()
+        res_post = self.confirm_post()["id"]
+        out = self.agent(["rollback", res_post], by=self.bot_of("bob"))
+        self.assertIn("asked by the bot of the person who asked for the action", out)
+        self.assertNotIn("this is a rollback", self.confirm_post()["message"], "no rollback card for a stranger's bot")
+        self.assertIn("dry run ready", self.agent(["rollback", res_post], by=self.bot_of("ann")))
+
     def test_member_add_and_remove(self):
         carol = self.c.user("carol")
         self.ask("channel-member-add", {"team": "t", "channel": "town", "user": "carol"})
