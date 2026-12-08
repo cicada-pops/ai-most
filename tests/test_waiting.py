@@ -136,7 +136,7 @@ class Real(IsolatedTest):
         out = postmod.Poster(self.asker, via="it", warn=lambda m: None).ask(
             {"context": "", "parts": [{"title": title, "text": "", "options": ["yes", "no"]}]},
             channel=channel, to=to, blocking=blocking, ttl=ttl, sink=sink, ref=ref)
-        pid = out[0].split("post ")[1].rstrip(")")
+        pid = out[0].split("post ")[1].split(")")[0]
         q = out[1].split()[1]
         return q, pid
 

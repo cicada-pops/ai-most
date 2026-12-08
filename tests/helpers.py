@@ -68,6 +68,6 @@ class IsolatedTest(unittest.TestCase):
         fake.chmod(0o755)
         return {"AIMOST_CLAUDE_BIN": str(fake)}
 
-    def aimost(self, *args: str, env: dict = None) -> subprocess.CompletedProcess:
+    def aimost(self, *args: str, env: dict = None, input: str = None) -> subprocess.CompletedProcess:
         e = dict(os.environ, PYTHONPATH=SRC, **(env or {}))
-        return subprocess.run([sys.executable, "-m", "aimost", *args], capture_output=True, text=True, env=e)
+        return subprocess.run([sys.executable, "-m", "aimost", *args], capture_output=True, text=True, env=e, input=input)

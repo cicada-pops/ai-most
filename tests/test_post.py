@@ -99,6 +99,11 @@ class Offline(IsolatedTest):
             r = self.aimost("post", *args, env={"AIMOST_ROLE": "nobody" if args != ["x"] else ""})
             self.assertEqual(r.returncode, code, (args, r.stderr))
 
+    def test_dash_reads_the_text_from_stdin(self):
+        r = self.aimost("post", "--invite", "-", env={"AIMOST_ROLE": "nobody"}, input="   \n")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("standard input is empty", r.stderr)
+
 
 @requires_mattermost
 class Basics(World):
@@ -106,6 +111,13 @@ class Basics(World):
         pid = self.post_id(self.ok("hello owner"))
         p = self.get(pid)
         self.assertEqual((p["message"], p["channel_id"], p["props"]["agent"]), ("hello owner", self.dm_id(), "deployer"))
+
+    def test_text_from_stdin_and_the_link(self):
+        r = self.aimost("post", "--invite", "-", env={"AIMOST_ROLE": self.role}, input="reminder from `a file`\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        pid = self.post_id(r.stdout)
+        self.assertEqual(self.get(pid)["message"].strip(), "reminder from `a file`")
+        self.assertIn(f"/it/pl/{pid}", r.stdout)
 
     def test_dm_with_person_and_thread_channel(self):
         pid = self.post_id(self.ok("--channel", "dm:colleague", "hi"))
@@ -440,7 +452,7 @@ class EdgeAsks(ChatWorld, IsolatedTest):
     def test_a_question_goes_through_the_edge(self):
         out, q = self.ask()
         (card,) = self.cards()
-        self.assertEqual(out[0], f"posted (t, post {card['id']})")
+        self.assertEqual(out[0], f"posted (t, post {card['id']}) http://srv/t/pl/{card['id']}")
         self.assertEqual((card["props"]["aimost_card"]["q"], card["props"]["aimost_card"]["requester"]), (q, self.bot))
         self.assertEqual(card["props"]["aimost_question"], q)
         rec = askstore.asks("deployer")[q]

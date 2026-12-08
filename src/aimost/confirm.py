@@ -555,7 +555,8 @@ def request(role: str, spec: dict, via: str = "", channel: str = "", thread: str
     except cardreq.EdgeDown as e:
         raise ConfirmError(str(e), 3)
     pid, msg = card["id"], card.get("message") or ""
-    log(f"waiting for ✅ (id {cid}, post {pid})")
+    link = conn.get("URL", "").rstrip("/") + "/" + conn.get("TEAM", "") + "/pl/" + pid
+    log(f"waiting for ✅ (id {cid}, post {pid}) {link} — hand the link to whoever presses")
     every = float(os.environ.get("AIMOST_CONFIRM_EVERY_S", "3"))
     deadline = time.time() + timeout
     buttons = [[a["id"], a["name"]] for att in (card.get("props") or {}).get("attachments") or []
