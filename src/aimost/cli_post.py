@@ -1,7 +1,7 @@
 """``aimost post`` — post as the role's bot (specs: text, questions).
 
   aimost post [--via <conn>] [--channel <name>|dm|dm:<login>] [--thread <root_id>|--new-thread] [--file <path>]…
-             [--attach] [--invite] [--plain] ["<text>"]
+             [--attach] [--invite] [--plain] ["<text>"|-]
   aimost post [--via …] [--channel …|--thread …] --ask "<question>" "<option>"… [--rec N]
       an option is a button label, at most 40 characters: the meaning of each stands in the post text above (a numbered
       list), the buttons are "1" "2" "3" and --rec N marks one
@@ -15,7 +15,7 @@
   aimost post [--via …] --conclude <DM thread root> "<outcome>"
   aimost post --open-asks
 
-Text: a ``.md`` file without text is sent as the post's text (long — in parts into the thread), as an attachment only
+Text: ``-`` reads it from standard input (``aimost post … - <<'EOF'``); a ``.md`` file without text is sent as the post's text (long — in parts into the thread), as an attachment only
 with ``--attach``. Two or more questions as text are refused (code 4) — ask with buttons; a quote or a log — ``--plain``.
 A wall of text is refused (code 11): the first line over 200 characters, a paragraph or a line over 350, or over 500 without
 a field, a list or a heading — the point first, fields in bold each on its own line, lists as lists (``--plain``, a ``.md``
@@ -23,6 +23,7 @@ document and a pin are not checked).
 A question in a channel needs ``--to`` (code 2); buttons are accepted only from the addressees, who must be people.
 Unknown logins — code 6, mentioned people not in the channel — code 7 (``--invite`` adds them), the bot not in the
 channel — code 8. Not admitted, no bot, someone else's post — code 3.
+Output: the post's id and its link (``<URL>/<TEAM>/pl/<id>``) — hand the link on to whoever has to find the post.
 Role: ``AIMOST_ROLE`` or the Claude Code session's name. Connection: ``--via`` from the inbox event, else the role's own.
 """
 
@@ -115,6 +116,10 @@ def main(argv: List[str]) -> int:
                 return die(f"--ttl {opts['ttl']!r}: hours, a number above zero")
         if not is_ask and len(a) > 1:
             return die("one text argument (quote it); see --help")
+        if not is_ask and a == ["-"]:
+            a = [sys.stdin.read()]
+            if not a[0].strip():
+                return die("-: the text from standard input is empty — nothing posted")
         role = post.role_name()
         if not role:
             return die("no role name (not in a Claude Code session and no AIMOST_ROLE)")

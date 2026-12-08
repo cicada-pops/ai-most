@@ -32,6 +32,11 @@ from . import askstore, attest, cardreq, connections, inbox, mattermost, paths, 
 from .names import P
 
 
+
+def permalink(conn: dict, post_id: str) -> str:
+    """The post's link a person opens (``<URL>/<TEAM>/pl/<id>``) — printed so a session can hand it on."""
+    return conn.get("URL", "").rstrip("/") + "/" + conn.get("TEAM", "") + "/pl/" + str(post_id)
+
 class PostError(Exception):
     def __init__(self, message: str, code: int = 2):
         super().__init__(message)
@@ -302,7 +307,8 @@ class Poster:
             self.api("POST", "/posts", {"channel_id": cid, "root_id": root, "props": self._props(),
                                         "message": self.sign(ch) + f"\n\n_(part {i} of {len(chunks)})_"})
             self._phone_copy(cid, root, ch)
-        out = [f"posted ({self.conn['NAME']}, post {p['id']}" + (f", {len(chunks)} parts" if len(chunks) > 1 else "") + ")"]
+        out = [f"posted ({self.conn['NAME']}, post {p['id']}" + (f", {len(chunks)} parts" if len(chunks) > 1 else "") + ") "
+               + permalink(self.conn, p["id"])]
         if where["auto_thread"] and post.get("root_id"):
             self.warn(f"into the turn's thread {post['root_id']} (a new post — --new-thread)")
         return out
@@ -382,7 +388,7 @@ class Poster:
                                         **({"ref": ref} if ref else {})})
         if where["auto_thread"] and where["thread"]:
             self.warn(f"into the turn's thread {where['thread']} (a new post — --new-thread)")
-        return [f"posted ({self.conn['NAME']}, post {p['id']})",
+        return [f"posted ({self.conn['NAME']}, post {p['id']}) {permalink(self.conn, p['id'])}",
                 f"question {qid} — the answer comes into the inbox as an answer event" +
                 (f"; deadline {ttl:g} h — unanswered by then, the bridge cancels it" if ttl else
                  f"; lost its point — `aimost post --cancel {qid} \"<why>\"`")]
@@ -465,9 +471,8 @@ class Poster:
         text = self.check(textcheck.Draft(" ".join(text.split()), channel_id=d["channel"])).message
         src = self.api("POST", "/posts", {"channel_id": d["channel"], "root_id": d["thread"], "props": self._props(),
                                           "message": f"💬 Outcome of the discussion with @{d['user']}: {text}"})
-        base = self.conn.get("URL", "").rstrip("/") + "/" + self.conn.get("TEAM", "") + "/pl/"
         self.api("POST", "/posts", {"channel_id": d["dm_channel"], "root_id": dm_root, "props": self._props(),
-                                    "message": f"✅ outcome sent to the original thread — [post]({base}{src['id']})"})
+                                    "message": f"✅ outcome sent to the original thread — [post]({permalink(self.conn, src['id'])})"})
         return [f"discussion outcome posted ({self.conn['NAME']}, post {src['id']})"]
 
 
