@@ -437,3 +437,29 @@ class CardRights(ChatWorld, IsolatedTest):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Units(IsolatedTest):
+    """(delivery) ``aimost setup`` installs the harness daemon's unit under the owner's cap."""
+
+    def install(self, **env):
+        from unittest import mock
+        from aimost import install
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(install.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="", stderr="")):
+            install.install_systemd(start=False, out=lambda s: None)
+        return install.unit_dir() / "aimost-claude-daemon.service"
+
+    def test_the_daemon_unit_carries_the_cap(self):
+        unit = self.install(AIMOST_BG_MEM="32G")
+        text = unit.read_text()
+        self.assertIn("MemoryMax=32G", text)
+        self.assertIn("MemorySwapMax=0", text)
+        self.assertIn("daemon run", text)
+        self.assertIn("Restart=always", text)
+        os.environ.pop("AIMOST_BG_MEM", None)
+        self.assertIn("MemoryMax=50%", self.install().read_text())
+
+    def test_with_the_cap_off_there_is_no_unit(self):
+        self.install()
+        self.assertFalse(self.install(AIMOST_BG_MEM="off").exists())

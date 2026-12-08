@@ -1614,6 +1614,60 @@ class Scope(DispatchTest):
         self.assertNotIn("MemorySwapMax", " ".join(argv))
         self.assertEqual(argv[argv.index("--") + 1:][:2], [os.environ["AIMOST_CLAUDE_BIN"], "--bg"])
 
+    def daemon_calls(self, active_rc=3, start_rc=0, bg_mem=None):
+        """The systemctl calls around one resume of a ``claude`` role, the unit's file in place."""
+        from aimost import bgdaemon, install
+        install.unit_dir().mkdir(parents=True, exist_ok=True)
+        (install.unit_dir() / bgdaemon.UNIT).write_text("[Service]\n")
+        if bg_mem:
+            (paths.config_dir() / "bg-mem").write_text(bg_mem + "\n")
+        self.registry('name = "steward"\nrelaunch = "on"')
+        got = []
+
+        def run(argv, **kw):
+            got.append(list(argv))
+            r = mock.Mock()
+            r.returncode, r.stdout, r.stderr = 0, "", ""
+            if argv[0] == install.systemctl() and "is-active" in argv:
+                r.returncode = active_rc
+            if argv[0] == install.systemctl() and "start" in argv:
+                r.returncode = start_rc
+            return r
+        real = subprocess.run
+        mine = lambda argv, **kw: run(argv, **kw) if argv and argv[0] in ("systemd-run", install.systemctl()) \
+            else real(argv, **kw)  # noqa: E731
+        with mock.patch.object(dispatch, "_scope_available", return_value=True), \
+                mock.patch.object(dispatch.subprocess, "run", mine):
+            self.once()
+        return [a[:1] + [x for x in a[1:] if x != "--user"] for a in got]
+
+    def test_the_daemon_unit_is_started_before_a_hands_off_launch(self):
+        from aimost import bgdaemon, install
+        calls = self.daemon_calls()
+        start = [install.systemctl(), "start", bgdaemon.UNIT]
+        self.assertIn(start, calls)
+        launch = next(i for i, a in enumerate(calls) if a[0] == "systemd-run")
+        self.assertLess(calls.index(start), launch, "the unit first, the launch after")
+
+    def test_an_active_daemon_unit_is_left_alone(self):
+        from aimost import install
+        calls = self.daemon_calls(active_rc=0)
+        self.assertFalse([a for a in calls if a[0] == install.systemctl() and "start" in a])
+        self.assertTrue([a for a in calls if a[0] == "systemd-run"])
+
+    def test_a_failed_daemon_unit_does_not_stop_the_wake(self):
+        from aimost import bgdaemon
+        calls = self.daemon_calls(start_rc=1)
+        self.assertTrue([a for a in calls if a[0] == "systemd-run"], "the role is still resumed")
+        log = (paths.inbox_dir() / "dispatch.log").read_text()
+        self.assertEqual(log.count(bgdaemon.UNIT), 1, log)
+
+    def test_with_the_cap_off_no_unit_is_started(self):
+        from aimost import install
+        calls = self.daemon_calls(bg_mem="off")
+        self.assertFalse([a for a in calls if a[0] == install.systemctl() and ("start" in a or "is-active" in a)])
+        self.assertTrue([a for a in calls if a[0] == "systemd-run"])
+
     def test_a_session_that_is_the_process_keeps_its_cap(self):
         with mock.patch.object(dispatch, "_scope_available", return_value=True), \
                 mock.patch.object(dispatch.subprocess, "run") as run:
@@ -2191,3 +2245,70 @@ class Ambiguous(DispatchTest):
         self.assertEqual(rows["SID-1"]["started_at"], 1796312274)
         self.assertAlmostEqual(rows["SID-1"]["last_active_at"], time.time() - 60, delta=5)
         self.assertAlmostEqual(rows["SID-OLD"]["last_active_at"], time.time() - 7200, delta=5)
+
+
+class BgMem(DispatchTest):
+    """(delivery) the cap of the harness daemon's unit is a setting the owner changes live: ``aimost wake bg-mem``."""
+
+    def setUp(self):
+        super().setUp()
+        from aimost import install
+        self.calls = []
+
+        def run(argv, **kw):
+            self.calls.append([x for x in argv if x != "--user"])
+            r = mock.Mock()
+            r.returncode, r.stderr = 0, ""
+            r.stdout = "MemoryCurrent=1073741824\n" if "show" in argv else ""
+            return r
+        p = mock.patch.object(subprocess, "run", run)
+        p.start()
+        self.addCleanup(p.stop)
+        self.unit = install.unit_dir() / "aimost-claude-daemon.service"
+
+    def cli(self, *args):
+        from aimost import cli
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            try:
+                rc = cli.main(["wake", "bg-mem", *args])
+            except SystemExit as e:
+                rc = e.code
+        return rc or 0, out.getvalue()
+
+    def test_the_default_is_half_the_memory_and_the_env_wins(self):
+        from aimost import bgdaemon
+        self.assertEqual(bgdaemon.setting(), "50%")
+        (paths.config_dir() / "bg-mem").write_text("24G\n")
+        self.assertEqual(bgdaemon.setting(), "24G")
+        with mock.patch.dict(os.environ, {"AIMOST_BG_MEM": "30%"}):
+            self.assertEqual(bgdaemon.setting(), "30%")
+
+    def test_a_new_size_applies_without_a_restart(self):
+        from aimost import install
+        rc, out = self.cli("24G")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual((paths.config_dir() / "bg-mem").read_text().strip(), "24G")
+        self.assertIn("MemoryMax=24G", self.unit.read_text())
+        self.assertIn("MemorySwapMax=0", self.unit.read_text())
+        sc = install.systemctl()
+        self.assertIn([sc, "set-property", "--runtime", "aimost-claude-daemon.service", "MemoryMax=24G"], self.calls)
+        self.assertFalse([a for a in self.calls if a[0] == sc and ("restart" in a or "stop" in a)])
+        self.assertIn("1.0G", out, "the unit's current use is named next to the new size")
+
+    def test_off_and_a_bad_value(self):
+        self.cli("24G")
+        rc, out = self.cli("lots")
+        self.assertEqual(rc, 64, out)
+        self.assertEqual((paths.config_dir() / "bg-mem").read_text().strip(), "24G", "nothing changed")
+        self.assertTrue(self.unit.exists())
+        rc, out = self.cli("off")
+        self.assertEqual(rc, 0, out)
+        self.assertFalse(self.unit.exists())
+        self.assertEqual((paths.config_dir() / "bg-mem").read_text().strip(), "off")
+
+    def test_without_a_value_it_shows_the_setting(self):
+        rc, out = self.cli()
+        self.assertEqual(rc, 0)
+        self.assertIn("50%", out)
+

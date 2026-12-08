@@ -187,10 +187,15 @@ def main(argv: List[str]) -> int:
     r = sub.add_parser("rm", help="remove an entry")
     r.add_argument("name")
     sub.add_parser("migrate", help="convert the old line format in place")
+    b = sub.add_parser("bg-mem", help="show or set the memory cap of the background sessions' daemon (24G, 40%%, off)")
+    b.add_argument("value", nargs="?")
     try:
         a = p.parse_args(_glue(argv))
     except SystemExit as e:
         return 0 if e.code in (0, None) else 2
+    if a.action == "bg-mem":
+        from . import bgdaemon
+        return bgdaemon.set_cap(a.value)
     path = paths.wake_list()
     if a.action == "show":
         return _show(path, a.name)

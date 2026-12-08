@@ -297,6 +297,8 @@ def main(argv: List[str]) -> int:
     bad = check()
     if manager == "systemd":
         bad |= install.units_check()
+        from . import bgdaemon
+        bad |= bgdaemon.check()
     check_mode_files()
     print("first run:")
     bad |= firstrun.check()

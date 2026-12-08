@@ -108,6 +108,9 @@ def install_systemd(start: bool, out: Callable[[str], None] = print,
         if write_if_changed(unit_dir() / name, render(text, vals)):
             out(f"+ {unit_dir() / name}")
             changed.append(name)
+    from . import bgdaemon               # the harness daemon's unit: written for the owner's cap, not enabled
+    if bgdaemon.install_unit(out):
+        changed.append(bgdaemon.UNIT)
     run = lambda *a: subprocess.run([systemctl(), "--user", *a], capture_output=True, text=True)  # noqa: E731
     run("daemon-reload")
     if start:

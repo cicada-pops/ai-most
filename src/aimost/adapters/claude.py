@@ -19,6 +19,8 @@ MODEL_FLAG = "--model"
 PROVIDER_ENV = ("ANTHROPIC_", "CLAUDE_CODE_USE_", "AWS_BEARER_", "CLAUDE_CODE_OAUTH_TOKEN")
 # ``claude --bg`` only hands the session to the harness's daemon and exits: no memory cap on its scope bounds the session.
 HANDS_OFF = True
+# The user unit that hosts that daemon under the owner's memory cap (``bgdaemon``): started before a resume.
+DAEMON_UNIT = "aimost-claude-daemon.service"
 # Session commands the harness's tools print into the pane: they are not the owner typing (see ``turn_origin``).
 LIFECYCLE = ("wake-up", "compact", "self-compact")
 # What a nudge that was not read may mean here: Claude Code holds an inbound inter-session message for review when the

@@ -1089,6 +1089,10 @@ def _one(box: inbox.Inbox, n: int, rows: Optional[list], entry: dict) -> None:
         return
     if plan.live:
         hands_off = getattr(plan.module, "HANDS_OFF", False) is True
+        unit = getattr(plan.module, "DAEMON_UNIT", None)
+        if hands_off and isinstance(unit, str) and unit and _scope_available():
+            from . import bgdaemon
+            bgdaemon.ensure(unit, log)
         rc = wake_run(name, plan.argv, cwd=plan.cwd, timeout=wake_timeout(), env=launch_env(name, {aname: mod}), capped=not hands_off)
         if rc == 0:
             log(f"wake {name} ({n}) — resume ({aname})")
