@@ -49,11 +49,31 @@ def _cache_versions() -> List[str]:
         return []
 
 
+def _admin_leftovers(c) -> List[str]:
+    """Token files of the retired admin relay bot: ``admin``, and the bot an ``ADMIN_BOT`` line names. Admin requests come
+    from the asking role's own bot now (admin spec); these are read by nothing and named by ``--check`` as unused."""
+    names = {"admin", (c.get("ADMIN_BOT") or "").strip()} - {""}
+    return sorted(r for r in connections.bots(c) if r in names)
+
+
 def _role_bots(c) -> List[str]:
-    """The bots of a connection that are roles: all but the admin relay's (``ADMIN_BOT``, default ``admin``), which
-    posts requests for people to press and is no session (docs/admin-relay.md)."""
-    admin = c.get("ADMIN_BOT") or "admin"
-    return sorted(r for r in connections.bots(c) if r != admin)
+    """The bots of a connection that are roles: every bot but a leftover of the retired admin relay (``--check`` names
+    that one as unused instead of asking to admit or wake it)."""
+    gone = set(_admin_leftovers(c))
+    return sorted(r for r in connections.bots(c) if r not in gone)
+
+
+def _leftover_lines(out) -> None:
+    """``!`` lines for what the admin relay left: its token file and the ``ADMIN_BOT`` line, each with its removal."""
+    for name, c in connections.connections().items():
+        for role in _admin_leftovers(c):
+            out(f"  ! {name}: {paths.config_dir() / 'bots' / name / role} is the token of the retired admin relay bot — "
+                f"unused: admin requests go through the asking role's own bot; remove it: "
+                f"aimost bot rm {role} --forget --via {name}")
+        if (c.get("ADMIN_BOT") or "").strip():
+            env = paths.config_dir() / "connections" / f"{name}.env"
+            out(f"  ! {name}: ADMIN_BOT={c['ADMIN_BOT'].strip()} in {env} is unused — admin requests go through the "
+                f"asking role's own bot; remove the line: sed -i '/^ADMIN_BOT=/d' {env}")
 
 
 def machine_roles() -> List[str]:
@@ -82,8 +102,11 @@ def _toml_reader_line(out) -> int:
 
 
 def check(out=print) -> int:
-    """The first-run chain, one line per gap; every ✗ names its fixing command. Then the guards' harness facts."""
-    return _chain(out) | _guard_facts(out)
+    """The first-run chain, one line per gap; every ✗ names its fixing command. Then the guards' harness facts and what
+    the retired admin relay left behind."""
+    bad = _chain(out) | _guard_facts(out)
+    _leftover_lines(out)
+    return bad
 
 
 # What the guards read from an adapter, and what each missing one leaves open: (name, is a gap that leaves the harness

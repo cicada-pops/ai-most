@@ -2,8 +2,9 @@
 # Add the edge to a running test world (called by up.sh; safe to run again): account `edge` — a HUMAN system_admin,
 # the same rule as in production (Mattermost 12.1 refuses bot sessions that manage bots: no POST /bots, no
 # convert_to_bot — so the admin relay would die on the first confirmed create); random keys; the admin relay wired
-# for real (the /admin slash command registered through `aimost commands register --create`, EDGE_ADMIN_* in
-# edge.env); AIMOST_IT_EDGE_* lines in it.env; then (re)start only the edge container. Mattermost data is not touched.
+# for real (`/agent admin` registered through `aimost commands register --create`, EDGE_ADMIN_* in edge.env; a role's
+# own bot asks, no admin bot); AIMOST_IT_EDGE_* lines in it.env; then (re)start only the edge container. Mattermost
+# data is not touched.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 dc() { docker compose -f "$here/compose.yaml" --profile edge "$@"; }
@@ -25,10 +26,10 @@ master=$(rnd); secret=$(rnd); slash=$(rnd); admin_secret=$(rnd)
 [ -n "$(env_get AIMOST_IT_ADMIN_CHANNEL)" ] && \
   rest -X POST "$(env_get AIMOST_IT_URL)/api/v4/channels/$(env_get AIMOST_IT_ADMIN_CHANNEL)/members" \
        -d "{\"user_id\":\"$bid\"}" >/dev/null 2>&1 || true
-# register the slash commands the way the docs tell an operator to — this also yields the command token the edge checks
-cmd_token=$(cd "$here/../.." && PYTHONPATH=src AIMOST_PLUGINS=admin AIMOST_MM_TOKEN=$admin \
+# register the slash commands the way the docs tell an operator to (the URL key is the only credential of a command)
+(cd "$here/../.." && PYTHONPATH=src AIMOST_PLUGINS=admin AIMOST_MM_TOKEN=$admin \
   AIMOST_MM_URL="$(env_get AIMOST_IT_URL)" EDGE_SLASH_SECRET=$slash EDGE_PUBLIC=edge:8767 \
-  python3 -m aimost commands register --team it --create 2>/dev/null | sed -nE 's/^EDGE_ADMIN_CMD_TOKEN=(.+)$/\1/p')
+  python3 -m aimost commands register --team it --create >/dev/null 2>&1)
 umask 077
 cat > "$here/edge.env" <<EOT
 EDGE_BOT_TOKEN=$btok
@@ -37,9 +38,7 @@ EDGE_SECRET=$secret
 EDGE_SLASH_SECRET=$slash
 EDGE_OWNER=owner
 EDGE_ADMIN_SECRET=$admin_secret
-EDGE_ADMIN_CMD_TOKEN=$cmd_token
-EDGE_ADMIN_REQUESTER=$(env_get AIMOST_IT_ADMIN_BOT_ID)
-EDGE_ADMIN_ORIGINS="bot-create=*;user-invite=colleague;posts-delete=colleague"   # any person may order their own bot (/bot add); only colleague invites a person (never *) and asks to delete posts
+EDGE_ADMIN_ORIGINS="bot-create=*;user-invite=colleague;posts-delete=owner|colleague"   # any person may order their own bot (/bot add); only colleague invites a person (never *); owner and colleague ask to delete posts
 EDGE_ADMIN_CONFIRMERS=$(env_get AIMOST_IT_USER_ID_OWNER)
 EDGE_ADMIN_LOG_CHANNEL=$(env_get AIMOST_IT_ADMIN_CHANNEL)
 EDGE_ADMIN_STATE=/edge-data/admin

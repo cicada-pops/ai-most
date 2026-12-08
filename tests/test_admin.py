@@ -17,12 +17,13 @@ from unittest import mock
 import helpers
 from helpers import IsolatedTest
 from fakechat import Chat
+from attested import _WHO, ChatWorld
 
 from aimost import edge as edgemod
 from aimost.names import P
 from aimost_admin import executor, request
 
-ADM, SEC, TOK = "a" * 40, "s" * 40, "cmdtok"
+ADM, SEC = "a" * 40, "s" * 40
 
 
 class World(IsolatedTest):
@@ -32,27 +33,64 @@ class World(IsolatedTest):
         self.team = c.team("t")
         self.ann = c.user("ann")              # the edge owner and the confirmer
         self.bob = c.user("bob")
-        self.req_bot = c.user("ann-admin", bot=True, owner=self.ann)
-        self.log = c.channel(self.team, "admin-log", "P", {self.ann, self.req_bot, c.me})
+        self.req_bot = c.user("ann-ops", bot=True, owner=self.ann)     # a role's own bot: it asks, ann is its bot owner
+        self.log = c.channel(self.team, "admin-log", "P", {self.ann, c.me})
+        self.home = c.channel(self.team, "ops", "O", {self.ann, self.req_bot})    # the role's channel: the status line
         self.pub = c.channel(self.team, "town", "O", {self.ann, self.bob})
         self.priv = c.channel(self.team, "secret", "P", {self.ann, self.bob})
         self.dm = c.channel(self.team, "a__b", "D", {self.ann, self.bob})
         self.env = {"EDGE_BOT_TOKEN": "t" * 26, "EDGE_CARD_SECRET": "c" * 40, "EDGE_SECRET": SEC[:-1] + "x", "EDGE_ADMIN_SECRET": ADM, "EDGE_ADMIN_CONFIRMERS": self.ann,
-                    "EDGE_ADMIN_CMD_TOKEN": TOK, "EDGE_ADMIN_LOG_CHANNEL": self.log, "EDGE_ADMIN_REQUESTER": self.req_bot,
-                    "EDGE_ADMIN_STATE": str(self.tmp / "state"), "EDGE_OWNER": "ann", "EDGE_PUBLIC": "edge:1"}
+                    "EDGE_ADMIN_LOG_CHANNEL": self.log,
+                    "EDGE_ADMIN_STATE": str(self.tmp / "state"), "EDGE_DATA_DIR": str(self.tmp / "edge"),
+                    "EDGE_OWNER": "ann", "EDGE_PUBLIC": "edge:1"}
         self.lines = []
+        self.asking = {"ann": self.req_bot}
         self.make_edge()
 
     def make_edge(self, **env):
         self.e = edgemod.Edge(env=dict(self.env, **env), call=self.c, log=self.lines.append)
         self.adm = executor.Admin(self.e)
 
+    def bot_of(self, origin):
+        """The asking bot of a person: a role's bot whose bot owner is ``origin`` (made once, a member of the role's channel)."""
+        if origin not in self.asking:
+            owner = next((u for u, v in self.c.users.items() if v["username"] == origin), None) or self.c.user(origin)
+            b = self.c.user(f"{origin}-asker", bot=True, owner=owner)
+            self.c.members[self.home].add(b)
+            self.asking[origin] = b
+        return self.asking[origin]
+
+    def edge_dm(self, user):
+        """The direct message of ``user`` with the edge account (made once, as the server makes a DM)."""
+        for cid, ch in self.c.channels.items():
+            if ch["type"] == "D" and self.c.members[cid] == {user, self.c.me}:
+                return cid
+        return self.c.channel(self.team, f"{user}__edge", "D", {user, self.c.me})
+
+    def agent(self, args, by=None, channel=None):
+        """``/agent admin <args>`` as the chat server delivers it: the caller and the channel come from the callback."""
+        from aimost import commands
+        by = by or self.req_bot
+        u = self.c.users[by]
+        call = commands.Call(edge=self.e, name="agent", sub="admin", args=list(args), user_id=by, user_name=u["username"],
+                             team_id=self.team, channel_id=channel or self.edge_dm(by), caller=dict(u),
+                             role="peer" if u["is_bot"] else "person")
+        return self.adm.agent(call)
+
     # the flow as Mattermost runs it
-    def ask(self, action, target, origin="ann", why="tidy up", channel=None, by=None):
-        req = {"action": action, "target": target, "why": why, "origin": origin}
-        pid = self.c.post(channel or self.log, by or self.req_bot, "request", props={P("admin"): req})
-        out = self.adm.command({"user_id": by or self.req_bot, "token": TOK}, [pid])
+    def ask(self, action, target, origin="ann", why="tidy up", channel=None, by=None, place=None, body=None):
+        """A role's bot writes the request into its direct message with the edge account and calls ``/agent admin``.
+        ``origin`` names whose bot asks (the bot owner); the request itself carries no origin."""
+        by = by or self.bot_of(origin)
+        where = channel or self.edge_dm(by)
+        req = dict({"action": action, "target": target, "why": why, "place": place or {"channel_id": self.home}},
+                   **(body or {}))
+        pid = self.c.post(where, by, "request", props={P("admin"): req})
+        out = self.agent([pid], by=by, channel=where)
         return pid, out
+
+    def status_line(self):
+        return [p for p in self.c.posts.values() if (p["props"] or {}).get(P("admin_status"))][-1]
 
     def confirm_post(self):
         return [p for p in self.c.posts.values() if (p["props"] or {}).get(P("admin_confirm"))][-1]
@@ -96,6 +134,34 @@ class Flow(World):
                             if p["channel_id"] == self.log), "a line in the log channel")
         self.assertEqual(self.c.posts[self.confirm_post()["id"]]["props"]["attachments"], [], "the buttons are gone")
 
+    def test_status_line_in_the_thread(self):
+        root = self.c.post(self.home, self.ann, "tidy the town, please")
+        ps = [self.c.post(self.pub, self.bob, f"spam {i}") for i in range(3)]
+        pid, out = self.ask("posts-delete", {"post_ids": ps}, place={"channel_id": self.home, "root_id": root})
+        card = self.confirm_post()
+        self.assertEqual((card["user_id"], card["channel_id"]), (self.c.me, self.log), "the card is the edge's, in the log")
+        self.assertIn(f"request card {card['id']}", out, "the answer names the request card")
+        line = self.status_line()
+        self.assertIn(f"status line {line['id']}", out, "and the status line")
+        self.assertEqual((line["user_id"], line["channel_id"], line["root_id"]), (self.c.me, self.home, root),
+                         "one line of the edge in the request's thread")
+        ctx = card["props"]["attachments"][0]["actions"][0]["integration"]["context"]
+        until = (ctx["at"] + executor.TTL_S) * 1000
+        self.assertEqual(line["props"][P("admin_status")], {"card": card["id"], "result": "waiting", "until": until})
+        hhmm = time.strftime("%H:%M", time.localtime(until / 1000))
+        self.assertEqual(line["message"], f"🛠 posts-delete — waiting for ✅ until {hhmm}: https://chat.test/t/pl/{card['id']}")
+        self.assertIn(pid, self.c.posts, "the edge deletes no post it did not write: the asking bot deletes its own")
+        self.press()
+        line = self.c.posts[line["id"]]
+        self.assertEqual(line["message"], f"🛠 posts-delete — done 3 of 3: https://chat.test/t/pl/{card['id']}")
+        self.assertEqual(line["props"][P("admin_status")]["result"], "done")
+        self.assertEqual(len([p for p in self.c.posts.values() if (p["props"] or {}).get(P("admin_status"))]), 1)
+        p = self.c.post(self.pub, self.bob, "more")
+        self.ask("posts-delete", {"post_ids": [p]})
+        self.press(answer="no")
+        self.assertIn("declined", self.status_line()["message"])
+        self.assertEqual(self.status_line()["props"][P("admin_status")]["result"], "declined")
+
     def test_no_copy_no_delete(self):
         p = self.c.post(self.pub, self.bob, "x")
         self.ask("posts-delete", {"post_ids": [p]})
@@ -117,15 +183,14 @@ class Flow(World):
         self.assertEqual(names, {self.ann: ["Rules"], self.bob: ["Mine", "Rules"]})
         res_post = self.confirm_post()["id"]
         self.c.cats[(self.ann, self.team)][0]["channel_ids"].append(self.priv)   # ann put her own channel there
-        out = self.adm.command({"user_id": self.req_bot, "token": TOK}, ["rollback", res_post])
+        out = self.agent(["rollback", res_post])
         self.assertIn("dry run ready", out)
         self.assertIn("this is a rollback", self.confirm_post()["message"])
         self.press()
         self.assertEqual([c["display_name"] for c in self.c.cats[(self.bob, self.team)]], ["Mine"], "own category stays")
         self.assertEqual([(c["display_name"], c["channel_ids"]) for c in self.c.cats[(self.ann, self.team)]],
                          [("Rules", [self.priv])], "created by the edge, but holds her channel now — kept")
-        self.assertIn("already rolled back", self.adm.command({"user_id": self.req_bot, "token": TOK},
-                                                              ["rollback", res_post]))
+        self.assertIn("already rolled back", self.agent(["rollback", res_post]))
         del c2
 
     def test_member_add_and_remove(self):
@@ -137,7 +202,7 @@ class Flow(World):
         self.assertIn("(private)", self.confirm_post()["message"])
         self.press()
         self.assertNotIn(self.bob, self.c.members[self.priv])
-        out = self.adm.command({"user_id": self.req_bot, "token": TOK}, ["rollback", self.confirm_post()["id"]])
+        out = self.agent(["rollback", self.confirm_post()["id"]])
         self.assertIn("ask a member of that channel", out, "never back into a private channel")
 
     def test_bot_create_and_enable(self):
@@ -170,6 +235,7 @@ class Flow(World):
         undo = json.loads((self.tmp / "state" / "undo" / res["backup"]).read_text())
         self.assertTrue(undo["bot"])
         self.assertEqual(self.journal()[-1]["result"], "error")
+        self.assertEqual(self.status_line()["props"][P("admin_status")]["result"], "error", "the thread learns it")
 
 
 class DeletionRefusal(World):
@@ -278,7 +344,7 @@ class BotDelete(World):
         self.assertTrue(self.c.bots[self.bot_user]["delete_at"], "the server's delete: delete_at set")
         self.assertFalse(self.c.tokens[self.t1]["is_active"] or self.c.tokens[self.t2]["is_active"], "tokens die first")
         self.assertIn(self.post_of_bot, self.c.posts, "the bot's posts stay")
-        out = self.adm.command({"user_id": self.req_bot, "token": TOK}, ["rollback", self.confirm_post()["id"]])
+        out = self.agent(["rollback", self.confirm_post()["id"]])
         self.assertIn("dry run ready", out)
         self.assertIn("its tokens were revoked and stay revoked", self.confirm_post()["message"])
         r = self.press()
@@ -329,14 +395,14 @@ class BotRename(World):
 
     def test_every_answer_a_requester_gets_is_told_apart(self):
         """Drift guard: the texts the executor really gives, through the CLI's reading of them (``request.refusal``)."""
-        said = lambda text: f"admin: request {'p' * 26} in ~log; edge: {text}"
+        said = lambda text: f"admin: request {'p' * 26} by @ann-ops; edge: {text}"
         pid, ok = self.rename()
         self.assertIsNone(request.refusal(said(ok)), "the dry run is the one success")
         _, no = self.rename(old="ann-nobody", new="ann-else")
         self.assertIn("refused", no)
         self.assertIsNotNone(request.refusal(said(no)), "a refusal of a check is one")
-        bad = self.adm.command({"user_id": self.req_bot, "token": "not-" + TOK}, [pid])
-        self.assertEqual(request.refusal(said(bad))[0], 2, "a wrong command token is no success")
+        old = self.adm.command({"user_id": self.req_bot}, [pid])
+        self.assertEqual(request.refusal(said(old))[0], 2, "the old command's answer is no success")
         self.assertEqual(request.refusal(said(request.NO_ANSWER))[0], 3)
         self.assertEqual(request.refusal(said("something else"))[0], 2, "an answer nobody knows is no success")
 
@@ -435,7 +501,7 @@ class BotRename(World):
 
     def test_a_refusal_has_its_exit_code(self):
         """Drift guard: the drop's refusals through the CLI's reading of them (``request.refusal``)."""
-        said = lambda text: f"admin: request {'p' * 26} in ~log; edge: {text}"
+        said = lambda text: f"admin: request {'p' * 26} by @ann-ops; edge: {text}"
         self.relogin("ann-ai-most")
         self.c.user("helper", bot=True, owner=self.ann)
         self.assertEqual(request.refusal(said(self.drop(old="helper", new="h")[1]))[0], 10, "no prefix to drop")
@@ -451,7 +517,7 @@ class BotRename(World):
         self.assertIn("`ann-`", msg)
         self.assertIn("reaches nobody", msg)
         self.assertIn('"shared"', msg, "the directory")
-        self.assertIn("keep the prefix `ann-`: 2", msg, "the count of bots that keep the prefix (ann-docs and ann-admin)")
+        self.assertIn("keep the prefix `ann-`: 2", msg, "the count of bots that keep the prefix (ann-docs and ann-ops)")
         self.assertNotIn("released", msg)
         self.assertIn("aimost bot rename ai-most --drop-prefix --local --apply", msg)
         self.assertIn("Old posts keep the text `@ann-ai-most`", msg)
@@ -480,7 +546,7 @@ class BotRename(World):
         self.c.bots[self.bot_user]["display_name"] = "ann-ai-most"
         self.drop()
         self.press()
-        out = self.adm.command({"user_id": self.req_bot, "token": TOK}, ["rollback", self.confirm_post()["id"]])
+        out = self.agent(["rollback", self.confirm_post()["id"]])
         self.assertIn("dry run ready", out)
         msg = self.confirm_post()["message"]
         self.assertIn("restarted", msg)
@@ -609,7 +675,7 @@ class BotRename(World):
         self.c.bots[self.bot_user]["display_name"] = "ann-ext-ai"
         self.rename()
         self.press()
-        out = self.adm.command({"user_id": self.req_bot, "token": TOK}, ["rollback", self.confirm_post()["id"]])
+        out = self.agent(["rollback", self.confirm_post()["id"]])
         self.assertIn("dry run ready", out)
         self.assertIn("aimost bot rename ann-ai-delegate ann-ext-ai", self.confirm_post()["message"])
         r = self.press()
@@ -623,7 +689,7 @@ class BotRename(World):
         self.make_edge(EDGE_ADMIN_CONFIRMERS=f"{self.ann},{self.bob}")
         self.rename()
         self.press()
-        self.adm.command({"user_id": self.req_bot, "token": TOK}, ["rollback", self.confirm_post()["id"]])
+        self.agent(["rollback", self.confirm_post()["id"]])
         card = self.confirm_post()
         r = self.press(user=self.bob)
         self.assertIn("only its owner rolls back their own rename", r["ephemeral_text"])
@@ -638,7 +704,7 @@ class BotRename(World):
         self.c.bots[self.bot_user]["display_name"] = "Delegate"
         self.rename()
         self.press()
-        self.adm.command({"user_id": self.req_bot, "token": TOK}, ["rollback", self.confirm_post()["id"]])
+        self.agent(["rollback", self.confirm_post()["id"]])
         self.press()
         self.assertEqual(self.patches()[-1][2], {"username": "ann-ext-ai"})
 
@@ -646,7 +712,7 @@ class BotRename(World):
         self.rename()
         self.press()
         self.c.user("ann-ext-ai", bot=True, owner=self.bob)       # another person's bot took the old login
-        out = self.adm.command({"user_id": self.req_bot, "token": TOK}, ["rollback", self.confirm_post()["id"]])
+        out = self.agent(["rollback", self.confirm_post()["id"]])
         self.assertIn("held by a bot of @bob", out, "the holder's owner is read through the list, not 'outside the list'")
 
     def test_rollback_name_taken(self):
@@ -655,7 +721,7 @@ class BotRename(World):
         self.c.user("ann-ext-ai")                # a person took the old login meanwhile
         n = len(self.patches())
         res = self.confirm_post()["id"]
-        out = self.adm.command({"user_id": self.req_bot, "token": TOK}, ["rollback", res])
+        out = self.agent(["rollback", res])
         self.assertIn("refused", out)
         self.assertIn("held by", out)
         self.assertEqual(len(self.patches()), n, "nothing patched")
@@ -836,7 +902,7 @@ class BotPrefixRename(World):
         self.move()
         self.press()
         res = self.cards()[0]["id"]
-        out = self.adm.command({"user_id": self.req_bot, "token": TOK}, ["rollback", res])
+        out = self.agent(["rollback", res])
         self.assertIn("dry run ready", out)
         self.assertIn("aimost bot rename --all pn ep --local --apply", self.cards()[-1]["message"])
         n = len(self.patches())
@@ -851,7 +917,7 @@ class BotPrefixRename(World):
         self.make_edge(EDGE_ADMIN_CONFIRMERS=f"{self.ann},{self.bob}")
         self.move()
         self.press()
-        self.adm.command({"user_id": self.req_bot, "token": TOK}, ["rollback", self.cards()[0]["id"]])
+        self.agent(["rollback", self.cards()[0]["id"]])
         n = len(self.patches())
         r = self.press(self.cards()[-1], user=self.bob)
         self.assertIn("only its owner rolls back their own rename", r["ephemeral_text"])
@@ -862,7 +928,7 @@ class BotPrefixRename(World):
         self.press()
         self.c.user("ep-deploy")                                  # a person took one old login meanwhile
         n = len(self.patches())
-        out = self.adm.command({"user_id": self.req_bot, "token": TOK}, ["rollback", self.cards()[0]["id"]])
+        out = self.agent(["rollback", self.cards()[0]["id"]])
         self.assertIn("refused", out)
         self.assertIn("held by", out)
         self.assertEqual(len(self.patches()), n, "neither bot is patched")
@@ -890,8 +956,9 @@ class AnyPerson(World):
         self.c.user("ann-old", bot=True, owner=self.ann, deleted=True)
         self.assertIn("not enabling someone else's bot", self.ask("bot-enable", {"username": "ann-old"}, origin="bob")[1])
         self.assertIn("is asked only by ann", self.ask("posts-delete", {"post_ids": ["a" * 26]}, origin="bob")[1])
-        self.assertIn("a request comes from a person",
-                      self.ask("bot-enable", {"username": "ann-old"}, origin="ann-admin")[1])
+        sub = self.c.user("ann-ops-sub", bot=True, owner=self.req_bot)      # a bot whose bot owner is a bot
+        self.c.members[self.home].add(sub)
+        self.assertIn("a request comes from a person's bot", self.ask("bot-enable", {"username": "ann-old"}, by=sub)[1])
 
     def test_retire_own_and_foreign(self):
         self.make_edge(EDGE_OWNER="", EDGE_ADMIN_ORIGINS="*=ann;bot-create=*;bot-enable=*;bot-delete=*",
@@ -1209,12 +1276,73 @@ class Refusals(World):
         self.assertIn("is taken", self.ask("bot-create", {"team": "t", "username": "bob", "owner": "ann"})[1])
 
     def test_who_calls_and_where(self):
-        self.assertIn("only by the admin role's bot", self.ask("posts-delete", {"post_ids": ["a" * 26]}, by=self.ann)[1])
-        self.assertIn("only in the admin log channel",
-                      self.ask("posts-delete", {"post_ids": ["a" * 26]}, channel=self.pub)[1])
-        pid = self.c.post(self.log, self.req_bot, "r", props={P("admin"): {}})
-        self.assertIn("token does not match", self.adm.command({"user_id": self.req_bot, "token": "x"}, [pid]))
-        self.assertEqual(self.journal()[-1]["why"], "command token")
+        t = {"post_ids": ["a" * 26]}
+        body = {"action": "posts-delete", "target": t, "why": "w", "place": {"channel_id": self.home}}
+        self.refused(self.ask("posts-delete", t, by=self.ann)[1])
+        self.assertIn("asked by a bot", self.ask("posts-delete", t, by=self.ann)[1])
+        self.assertIn("direct message with the edge account", self.ask("posts-delete", t, channel=self.home)[1],
+                      "a request where people read is refused: it would notify them of a post deleted a second later")
+        dm = self.edge_dm(self.req_bot)
+        pid = self.c.post(dm, self.bob, "r", props={P("admin"): body})
+        self.assertIn("written by another account than the caller", self.agent([pid]))
+        pid = self.c.post(dm, self.req_bot, "r", props={P("admin"): body})
+        self.assertIn("not in the channel of the call", self.agent([pid], channel=self.home))
+        pid = self.c.post(dm, self.req_bot, "r", props={P("admin"): body}, at=int(time.time() * 1000) - 61_000)
+        self.assertIn("older than 60 seconds", self.agent([pid]))
+        self.assertIn("not a member of the request's place", self.ask("posts-delete", t, place={"channel_id": self.priv})[1])
+        self.assertIn("names no place", self.ask("posts-delete", t, body={"place": None})[1])
+        root = self.c.post(self.pub, self.bob, "elsewhere")
+        self.assertIn("not in the place's channel",
+                      self.ask("posts-delete", t, place={"channel_id": self.home, "root_id": root})[1])
+        self.assertFalse([p for p in self.c.posts.values() if (p["props"] or {}).get(P("admin_status"))], "no status line")
+        self.assertTrue(all(j["result"] == "refused" for j in self.journal()), "every refusal is a journal line")
+        p = self.c.post(self.pub, self.bob, "x")
+        pid, out = self.ask("posts-delete", {"post_ids": [p]})
+        self.assertIn("dry run ready", out)
+        self.assertIn("served before", self.agent([pid]), "a request post is served once")
+
+    def test_origin_is_the_bots_owner(self):
+        self.make_edge(EDGE_ADMIN_ORIGINS="bot-delete=ann")
+        self.c.user("ann-old", bot=True, owner=self.ann)
+        out = self.ask("bot-delete", {"username": "ann-old"}, origin="bob", body={"origin": "ann"})[1]
+        self.assertIn("bot-delete is asked only by ann, not `bob`", out, "the origin is bob, whose bot asks")
+        self.refused(out)
+        self.assertEqual((self.journal()[-1]["result"], self.journal()[-1]["origin"]), ("refused", "bob"))
+        sub = self.c.user("ann-ops-sub", bot=True, owner=self.req_bot)       # a bot that belongs to a bot
+        stray = self.c.user("stray", bot=True)                                 # a bot that belongs to nobody
+        for b in (sub, stray):
+            self.c.members[self.home].add(b)
+            self.assertIn("a request comes from a person's bot", self.ask("bot-delete", {"username": "ann-old"}, by=b)[1])
+        self.refused("refused")
+        p = self.c.post(self.pub, self.bob, "x")
+        self.ask("posts-delete", {"post_ids": [p]}, body={"origin": "eve"})
+        self.assertIn("Asks: `ann` · bot @ann-ops", self.confirm_post()["message"], "the server's origin, not the field")
+        logged = self.c.posts[self.confirm_post()["props"][P("admin_confirm")]["post"]]
+        self.assertEqual((logged["user_id"], logged["channel_id"], logged["props"][P("admin")]["origin"]),
+                         (self.c.me, self.log, "ann"), "the edge wrote the request into the log channel itself")
+
+    def test_old_command_names_the_new_one(self):
+        p = self.c.post(self.pub, self.bob, "x")
+        pid = self.c.post(self.log, self.req_bot, "r", props={P("admin"): {
+            "action": "posts-delete", "target": {"post_ids": [p]}, "why": "w", "origin": "ann"}})
+        n = len(self.c.calls)
+        for who in (self.req_bot, self.ann):
+            for args in ([pid], ["rollback", pid], ["claim", pid], []):
+                self.assertIn("go through `/agent admin`", self.adm.command({"user_id": who}, args))
+        self.assertEqual(self.c.calls[n:], [], "the post is not read, nothing is called")
+        self.assertFalse([x for x in self.c.posts.values() if (x["props"] or {}).get(P("admin_confirm"))])
+        self.assertIn(p, self.c.posts)
+
+    def test_claim_only_by_the_asking_bot(self):
+        self.ask("bot-create", {"team": "t", "username": "ann-new", "owner": "ann"})
+        card = self.confirm_post()["id"]
+        self.press()
+        other = self.c.user("ann-docs", bot=True, owner=self.ann)
+        out = self.agent(["claim", card], by=other)
+        self.assertIn("only the bot that asked", out)
+        self.assertEqual((self.journal()[-1]["result"], self.journal()[-1]["target"]), ("refused", card),
+                         "the journal line names the request card, never the value")
+        self.assertIn("```", self.agent(["claim", card]), "the token stays held for the asking bot")
 
     def test_audit_posts_are_not_deleted(self):
         p = self.c.post(self.log, self.ann, "audit")
@@ -1253,14 +1381,13 @@ class Refusals(World):
         p = self.c.post(self.pub, self.bob, "x")
         self.ask("posts-delete", {"post_ids": [p]})
         self.press()
-        self.assertIn("irreversible", self.adm.command({"user_id": self.req_bot, "token": TOK},
-                                                       ["rollback", self.confirm_post()["id"]]))
+        self.assertIn("irreversible", self.agent(["rollback", self.confirm_post()["id"]]))
         self.c.user("dan")
         self.ask("channel-member-add", {"team": "t", "channel": "town", "user": "dan"})
         self.press()
         res = self.c.posts[self.confirm_post()["id"]]
         res["props"][P("admin_result")]["at"] -= 25 * 3600 * 1000
-        self.assertIn("within 24 h", self.adm.command({"user_id": self.req_bot, "token": TOK}, ["rollback", res["id"]]))
+        self.assertIn("within 24 h", self.agent(["rollback", res["id"]]))
 
     def test_secret_must_be_its_own(self):
         self.make_edge(EDGE_ADMIN_SECRET=self.env["EDGE_SECRET"])
@@ -1310,30 +1437,109 @@ class Refusals(World):
         self.assertEqual(executor.parse_origins("", "")["posts-delete"], (), "no owner, no setting — nobody")
 
 
-class Requester(IsolatedTest):
+class Requester(ChatWorld, IsolatedTest):
+    """The bridge's side (admin spec): the asking role's own bot writes the request into its direct message with the edge
+    account and calls `/agent admin`; a real edge stands behind the fake server's `/commands/execute`."""
+
+    def admin_world(self, role="deployer"):
+        """The chat world of ``attested`` with the admin plugin's edge: a log channel, a public channel, ``ann`` presses."""
+        from aimost import commands
+        self.chat_world(role)
+        self.log = self.chat.channel(self.team, "admin-log", "P", {self.ann, self.edge})
+        self.town = self.chat.channel(self.team, "town", "O", {self.ann, self.cathy})
+        self.start_edge(EDGE_ADMIN_SECRET=ADM, EDGE_ADMIN_CONFIRMERS=self.ann, EDGE_ADMIN_LOG_CHANNEL=self.log,
+                        EDGE_ADMIN_STATE=str(self.tmp / "state" / "admin"), EDGE_OWNER="ann",
+                        EDGE_ADMIN_ORIGINS="*=ann;bot-create=*")
+        agent = commands.subcommands("agent")
+        if "admin" not in agent:                    # the plugin's verb, as `AIMOST_PLUGINS=admin` registers it
+            cmd = commands.Command("agent", "admin", "edge", "admin", who=("peer",), handler=executor.agent_handler,
+                                   min_args=1)
+            p = mock.patch.dict(commands._REG["agent"], {"admin": cmd})
+            p.start()
+            self.addCleanup(p.stop)
+        os.environ["AIMOST_ROLE"] = role
+        os.environ["AIMOST_NO_RESTART"] = "1"
+        self.addCleanup(os.environ.pop, "AIMOST_NO_RESTART", None)
+        self.calls = []                             # (who, method, path): who read and wrote what
+
+    def _api(self, conn, method, path, body=None, token=None, timeout=None):
+        with _WHO:
+            made = {t["value"]: t["user_id"] for t in self.chat.tokens.values() if t.get("value")}
+            if token in self.tok or token in made:
+                self.chat.me = self.tok.get(token) or made[token]
+            getattr(self, "calls", []).append((self.chat.me, method, path))
+            return self.chat(method, path, body)
+
+    def cards_in_log(self):
+        return [p for p in self.chat.posts.values() if (p["props"] or {}).get(P("admin_confirm"))]
+
+    def status_line(self):
+        return [p for p in self.chat.posts.values() if (p["props"] or {}).get(P("admin_status"))][-1]
+
+    def press_card(self, answer="yes", late=False):
+        card = self.cards_in_log()[-1]
+        acts = card["props"]["attachments"][0]["actions"]
+        ctx = dict(next(a["integration"]["context"] for a in acts if a["integration"]["context"]["answer"] == answer))
+        adm = executor.admin(self.edge_obj)
+        if late:
+            ctx["at"] -= executor.TTL_S + 60
+            ctx["sig"] = adm.sig(ctx)
+        with _WHO:
+            r = adm.press({"user_id": self.ann, "post_id": card["id"], "context": ctx})
+        if "update" in r:
+            self.chat.posts[card["id"]].update(message=r["update"]["message"], props=r["update"]["props"])
+        return r
+
     def test_form_and_send(self):
+        self.admin_world()
         with self.assertRaises(request.RequestError):
             request.normalize({"action": "x"})
-        req = request.normalize({"action": "posts-delete", "target": {"post_ids": ["b" * 26, "b" * 26]}, "why": " w ",
-                                 "origin": "ann"})
-        self.assertEqual(req["target"], {"post_ids": ["b" * 26]})
-        calls = []
-
-        def api(conn, method, path, body=None, token=None):
-            calls.append((method, path, body, token))
-            return {"id": "p" * 26} if path == "/posts" else {"id": "i" * 26, "text": "admin: dry run ready"}
-        with mock.patch.object(request.connections, "bot", return_value="T"), mock.patch.object(request.mattermost, "api", api):
-            out = request.send({"NAME": "c", "TEAM": "t", "ADMIN_CHANNEL": "log"}, req)
+        spam = self.chat.post(self.town, self.cathy, "spam")
+        req = request.normalize({"action": "posts-delete", "target": {"post_ids": [spam, spam]}, "why": " w ",
+                                 "origin": "eve"})
+        self.assertEqual(req, {"action": "posts-delete", "target": {"post_ids": [spam]}, "why": "w"},
+                         "no origin travels: the edge takes it from the server")
+        out, ids = request.send(self.conn(), req, ids=True)
         self.assertIn("dry run ready", out)
-        self.assertEqual(calls[2][2]["props"][P("admin")], req)
-        self.assertEqual(calls[3][2]["command"], f"/admin {'p' * 26}")
-        self.assertTrue(all(c[3] == "T" for c in calls), "the admin role's bot token")
+        (seen,) = self.commands_seen
+        self.assertEqual(seen["command"], f"/agent admin {ids['request']}")
+        self.assertEqual((seen["caller"], self.chat.members[seen["channel_id"]]), (self.bot, {self.bot, self.edge}),
+                         "the role's own bot calls, in its direct message with the edge account")
+        wrote = [(who, path) for who, m, path in self.calls if m == "POST" and path == "/posts"]
+        self.assertEqual(wrote, [(self.bot, "/posts")], "one post of the role's bot: the request, nobody else's")
+        self.assertNotIn(ids["request"], self.chat.posts, "the bot deleted its request once the edge answered")
+        card = self.chat.posts[ids["card"]]
+        self.assertEqual((card["user_id"], card["channel_id"]), (self.edge, self.log))
+        self.assertIn("Asks: `ann` · bot @ann-deployer", card["message"], "the bot owner of the calling bot")
+        line = self.chat.posts[ids["status"]]
+        self.assertEqual((line["user_id"], line["channel_id"]), (self.edge, self.dm),
+                         "the status line in the role's place: the bot's direct message with the owner")
+        self.assertIn(spam, self.chat.posts, "nothing is executed on the owner's machine")
+
+    def test_no_bot_names_bot_add(self):
+        from aimost import cli_admin, cli_bot
+        self.admin_world()
+        os.environ["AIMOST_ROLE"] = "scout"          # a session whose role has no bot on the connection
+        n = len(self.chat.writes)
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err):
+            self.assertEqual(cli_bot.main(["add", "janitor", "--desc", "cleans", "--wait", "--via", "t"]), 2)
+        self.assertIn('`/bot add scout "<purpose>"`', err.getvalue(), "the way to the first bot, in the chat")
+        spec = self.tmp / "r.json"
+        spec.write_text(json.dumps({"action": "posts-delete", "target": {"post_ids": ["b" * 26]}, "why": "w"}))
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err):
+            self.assertEqual(cli_admin.main(["request", "--spec", str(spec), "--via", "t"]), 2)
+        self.assertIn("/bot add", err.getvalue())
+        self.assertEqual(self.chat.writes[n:], [], "nothing is posted")
+        self.assertFalse((self.tmp / "config" / "bots" / "t" / "janitor").exists())
 
     def test_bot_request_rename(self):
         conn = {"TEAM": "t", "OWNER": "ann"}
         req = request.bot_request(conn, "ann-ext-ai", "ann", "", (), False, rename="ann-ai-delegate")
-        self.assertEqual((req["action"], req["origin"], req["target"]),
-                         ("bot-rename", "ann", {"username": "ann-ext-ai", "new_username": "ann-ai-delegate"}))
+        self.assertEqual((req["action"], req["target"]),
+                         ("bot-rename", {"username": "ann-ext-ai", "new_username": "ann-ai-delegate"}))
+        self.assertNotIn("origin", req, "who asks is the server's to say")
         self.assertEqual(request.normalize(req)["target"], req["target"], "the requester's form is the executor's")
         self.assertEqual(request.bot_request(conn, "ann-x", "ann", "", (), False, delete=True)["action"], "bot-delete")
 
@@ -1349,8 +1555,8 @@ class Requester(IsolatedTest):
                 mock.patch.object(connections, "bot", lambda c, n: None), \
                 mock.patch("sys.stdout") as out:
             self.assertEqual(cli_bot.main(["rename", "ext-ai", "ai-delegate", "--apply", "--via", "c"]), 0)
-        self.assertEqual([(r["action"], r["origin"], r["target"]) for r in sent],
-                         [("bot-rename", "ann", {"username": "ann-ext-ai", "new_username": "ann-ai-delegate"})])
+        self.assertEqual([(r["action"], r["target"]) for r in sent],
+                         [("bot-rename", {"username": "ann-ext-ai", "new_username": "ann-ai-delegate"})])
         text = "".join(c.args[0] for c in out.write.call_args_list)
         self.assertIn("aimost bot rename ext-ai ai-delegate --local --apply", text)
 
@@ -1370,16 +1576,16 @@ class Requester(IsolatedTest):
                 mock.patch.object(connections, "bot", lambda c, n: None), \
                 mock.patch("sys.stdout") as out:
             self.assertEqual(cli_bot.main(["rename", "ai-most", "--drop-prefix", "--apply", "--via", "c"]), 0)
-        self.assertEqual([(r["action"], r["origin"], r["target"]) for r in sent],
-                         [("bot-rename", "ann", {"username": "ann-ai-most", "new_username": "ai-most", "drop_prefix": True})])
+        self.assertEqual([(r["action"], r["target"]) for r in sent],
+                         [("bot-rename", {"username": "ann-ai-most", "new_username": "ai-most", "drop_prefix": True})])
         text = "".join(c.args[0] for c in out.write.call_args_list)
         self.assertIn("aimost bot rename ai-most --drop-prefix --local --apply", text)
 
     def test_bot_prefix_rename_asks(self):
         conn = {"TEAM": "t", "OWNER": "ann"}
         req = request.bot_request(conn, "", "ann", "", (), False, prefix_rename=("ep", "pn"))
-        self.assertEqual((req["action"], req["origin"], req["target"]),
-                         ("bot-prefix-rename", "ann", {"owner": "ann", "prefix": "ep", "new_prefix": "pn"}))
+        self.assertEqual((req["action"], req["target"]),
+                         ("bot-prefix-rename", {"owner": "ann", "prefix": "ep", "new_prefix": "pn"}))
         self.assertEqual(request.normalize(req)["target"], req["target"], "the requester's form is the executor's")
         with self.assertRaises(request.RequestError):
             request.normalize(dict(req, target={"owner": "ann", "prefix": "ep", "new_prefix": "ep"}))
@@ -1395,8 +1601,8 @@ class Requester(IsolatedTest):
                 mock.patch.object(connections, "bot", lambda c, n: None), \
                 mock.patch("sys.stdout") as out:
             self.assertEqual(cli_bot.main(["rename", "--all", "ep", "pn", "--apply", "--via", "c"]), 0)
-        self.assertEqual([(r["action"], r["origin"], r["target"]) for r in sent],
-                         [("bot-prefix-rename", "ann", {"owner": "ann", "prefix": "ep", "new_prefix": "pn"})],
+        self.assertEqual([(r["action"], r["target"]) for r in sent],
+                         [("bot-prefix-rename", {"owner": "ann", "prefix": "ep", "new_prefix": "pn"})],
                          "one request for the whole batch")
         text = "".join(c.args[0] for c in out.write.call_args_list)
         self.assertIn("aimost bot rename --all ep pn --local --apply", text)
@@ -1415,7 +1621,7 @@ class Requester(IsolatedTest):
                 ("@ann owns no bot named `ep-…` — no bot to move", 10, ["rename", "--all", "ep", "pn"]),
                 ("@ann is not ann: not moving someone else's bots", 7, ["rename", "--all", "ep", "pn"]))
         for why, code, argv in rows:
-            line = f"admin: request {'p' * 26} in ~log; edge: admin: refused — {why}"
+            line = f"admin: request {'p' * 26} by @x; edge: admin: refused — {why}"
             err = io.StringIO()
             with mock.patch.object(request, "send", lambda conn, req, **kw: line), \
                     mock.patch.object(dispatch, "agents_list", lambda: []), mock.patch.object(services, "served", lambda: {}), \
@@ -1425,33 +1631,6 @@ class Requester(IsolatedTest):
             said = "".join(c.args[0] for c in out.write.call_args_list) + err.getvalue()
             self.assertNotIn("--local", said, why)
             self.assertIn(why, said)
-
-    def test_no_admin_bot_names_bot_add(self):
-        # the dead end of task 3: a person whose machine has no admin-role bot is pointed at the chat command
-        req = request.normalize({"action": "bot-create", "target": {"team": "t", "username": "ann-x", "owner": "ann"},
-                                 "why": "w", "origin": "ann"})
-        with mock.patch.object(request.connections, "bot", return_value=None):
-            with self.assertRaises(request.RequestError) as x:
-                request.send({"NAME": "c", "TEAM": "t", "ADMIN_CHANNEL": "log"}, req)
-        self.assertEqual(x.exception.code, 2)
-        self.assertIn("`/bot add <role> \"<purpose>\"`", str(x.exception))
-
-    def test_send_and_claim_use_the_connection_admin_command(self):
-        # a server whose admin command is not named “admin” (chat-admin): the connection says so, the request must
-        # call it by that name — the process env is the edge's knob, this machine reads the connection file.
-        req = request.normalize({"action": "posts-delete", "target": {"post_ids": ["b" * 26]}, "why": "w",
-                                 "origin": "ann"})
-        calls = []
-
-        def api(conn, method, path, body=None, token=None):
-            calls.append((method, path, body))
-            return {"id": "p" * 26} if path == "/posts" else {"id": "i" * 26, "text": "ready"}
-        conn = {"NAME": "c", "TEAM": "t", "ADMIN_CHANNEL": "log", "AIMOST_ADMIN_COMMAND": "chat-admin"}
-        with mock.patch.object(request.connections, "bot", return_value="T"), mock.patch.object(request.mattermost, "api", api):
-            request.send(conn, req)
-            request.claim(conn, "p" * 26)
-        self.assertEqual(calls[3][2]["command"], f"/chat-admin {'p' * 26}")
-        self.assertEqual(calls[-1][2]["command"], f"/chat-admin claim {'p' * 26}")
 
     def test_cli_dry_and_actions(self):
         r = self.aimost("admin", "actions")
@@ -1493,91 +1672,62 @@ class Requester(IsolatedTest):
         self.assertFalse(tok.exists(), "--forget takes the token file")
         self.assertEqual(cli_bot.main(["rm", "dev", "--forget", "--via", "c"]), 0, "safe twice")
 
-    def _wait_env(self):
-        cfg = self.tmp / "config" / "connections"
-        cfg.mkdir(parents=True)
-        (cfg / "c.env").write_text("URL=http://x\nTEAM=t\nOWNER=ann\n")
-        os.environ["AIMOST_NO_RESTART"] = "1"
-        self.addCleanup(os.environ.pop, "AIMOST_NO_RESTART", None)
+    def wait_run(self, on_poll, timeout="60", role="janitor"):
+        """``aimost bot add <role> --wait`` as the session's role's bot; ``on_poll`` runs instead of each sleep."""
         from aimost import cli_bot
-        return cfg, cli_bot
+        err, out = io.StringIO(), io.StringIO()
+        with mock.patch.object(cli_bot.time, "sleep", lambda s: on_poll()), \
+                mock.patch("sys.stderr", err), mock.patch("sys.stdout", out):
+            rc = cli_bot.main(["add", role, "--desc", "cleans", "--via", "t", "--wait", "--timeout", timeout])
+        return rc, out.getvalue() + err.getvalue()
 
     def test_wait_claims_and_self_configures(self):
-        cfg, cli_bot = self._wait_env()
-        rid, cid, secret = "r" * 26, "c" * 26, "t" * 26
-        polls = {"n": 0}
-
-        def api(conn, method, path, body=None, token=None):
-            if path == f"/posts/{cid}":
-                polls["n"] += 1
-                if polls["n"] == 1:
-                    return {"id": cid, "message": "🛠 waiting for a press", "props": {}}
-                return {"id": cid, "message": "✅ done 1 of 1",
-                        "props": {P("admin_result"): {"result": "done"}}}
-            if path == "/users/me":
-                return {"username": "ann-dev"}
-            return {"id": "i" * 26}
-
-        claims = []
-
-        def claim(conn, request_id):
-            claims.append(request_id)
-            return f"held — one time. The file goes in 0600:\n```\n{secret}\n```"
-        with mock.patch.object(request, "send", lambda conn, req, ids=False:
-                               ("asked", {"request": rid, "confirm": cid}) if ids else "asked"), \
-                mock.patch.object(request, "claim", claim), \
-                mock.patch.object(cli_bot.mattermost, "api", api), \
-                mock.patch.object(cli_bot.connections, "bot", return_value="T"), \
-                mock.patch.object(cli_bot.time, "sleep", lambda s: None):
-            self.assertEqual(cli_bot.main(["add", "dev", "--desc", "builds", "--via", "c", "--wait",
-                                           "--timeout", "60"]), 0)
-        self.assertEqual(claims, [rid], "claimed by the request post id")
-        tokf = self.tmp / "config" / "bots" / "c" / "dev"
-        self.assertEqual(tokf.read_text(), secret, "the token went straight into the file")
+        self.admin_world()
+        pressed = []
+        rc, said = self.wait_run(lambda: pressed or pressed.append(self.press_card()))
+        self.assertEqual(rc, 0, said)
+        bot = next(b for b in self.chat.bots.values() if b["username"] == "ann-janitor")
+        tok = next(t for t in self.chat.tokens.values() if t["user_id"] == bot["user_id"])
+        tokf = self.tmp / "config" / "bots" / "t" / "janitor"
+        self.assertEqual(tokf.read_text(), tok["value"], "the token went straight into the file")
         self.assertEqual(oct(tokf.stat().st_mode)[-3:], "600")
-        self.assertIn("dev", (cfg / "c.env").read_text(), "the role is admitted into SESSIONS")
+        self.assertNotIn(tok["value"], said, "the value is never printed")
+        self.assertIn("janitor", (self.tmp / "config" / "connections" / "t.env").read_text(), "admitted into SESSIONS")
+        claims = [c for c in self.commands_seen if "claim" in c["command"]]
+        self.assertEqual([(c["caller"], c["command"]) for c in claims],
+                         [(self.bot, f"/agent admin claim {self.cards_in_log()[-1]['id']}")], "claimed as the same bot")
+        self.assertEqual(self.status_line()["props"][P("admin_status")]["result"], "done")
+        card = self.cards_in_log()[-1]["id"]
+        read = [(who, path) for who, m, path in self.calls if who == self.bot and m == "GET"
+                and (path == f"/posts/{card}" or path.startswith(f"/channels/{self.log}"))]
+        self.assertEqual(read, [], "--wait reads the status line, never the log channel")
 
     def test_wait_expired_writes_nothing(self):
-        cfg, cli_bot = self._wait_env()
-        rid, cid = "r" * 26, "c" * 26
-        claims = []
-        sent = []
-
-        def api(post):
-            def call(conn, method, path, body=None, token=None):
-                return post if path == f"/posts/{cid}" else {"id": "i" * 26}
-            return call
-
-        def run(post, timeout="30"):
-            def claim(conn, request_id):
-                claims.append(request_id)
-                return "no"
-            with mock.patch.object(request, "send", lambda conn, req, ids=False:
-                                   sent.append(req) or ("asked", {"request": rid, "confirm": cid})), \
-                    mock.patch.object(request, "claim", claim), \
-                    mock.patch.object(cli_bot.mattermost, "api", api(post)), \
-                    mock.patch.object(cli_bot.connections, "bot", return_value="T"):
-                return cli_bot.main(["add", "dev", "--desc", "builds", "--via", "c", "--wait",
-                                     "--timeout", timeout])
-        rc = run({"id": cid, "message": "⌛ the deadline has passed — the buttons are off, ask again", "props": {}})
-        self.assertEqual(rc, 2, "the window on the server passed")
-        rc = run({"id": cid, "message": "❌ declined by @ann", "props": {}})
-        self.assertEqual(rc, 1, "a decline is not an expiry")
+        self.admin_world()
+        tokf = self.tmp / "config" / "bots" / "t" / "janitor"
+        rc, said = self.wait_run(lambda: self.press_card(answer="no"), role="janitor")
+        self.assertEqual(rc, 1, "a decline is not an expiry: " + said)
+        self.assertIn("declined", said)
+        rc, said = self.wait_run(lambda: self.press_card(late=True), role="janitor")
+        self.assertEqual(rc, 2, "the window on the server passed: " + said)
+        self.assertEqual(self.status_line()["props"][P("admin_status")]["result"], "expired")
         clock = {"t": 0.0}
-        with mock.patch.object(cli_bot.time, "monotonic", lambda: clock["t"]), \
-                mock.patch.object(cli_bot.time, "sleep", lambda s: clock.update(t=clock["t"] + s)):
-            rc = run({"id": cid, "message": "🛠 waiting for a press", "props": {}}, timeout="9")
-        self.assertEqual(rc, 2, "our own deadline")
-        self.assertEqual(claims, [], "nothing was claimed — there was nothing to claim")
-        self.assertFalse((self.tmp / "config" / "bots" / "c" / "dev").exists(), "nothing half-written")
-        self.assertNotIn("dev", (cfg / "c.env").read_text(), "not admitted")
+        from aimost import cli_bot
+        with mock.patch.object(cli_bot.time, "monotonic", lambda: clock["t"]):
+            rc, said = self.wait_run(lambda: clock.update(t=clock["t"] + 5), timeout="9", role="janitor")
+        self.assertEqual(rc, 2, "our own deadline: " + said)
+        self.assertEqual([c for c in self.commands_seen if "claim" in c["command"]], [], "nothing was claimed")
+        self.assertFalse(tokf.exists(), "nothing half-written")
+        self.assertNotIn("janitor", (self.tmp / "config" / "connections" / "t.env").read_text(), "not admitted")
+        self.assertFalse([b for b in self.chat.bots.values() if b["username"] == "ann-janitor"], "nothing was made")
 
 
 class Switch(IsolatedTest):
     def test_off_unless_listed(self):
         self.assertNotIn("/admin", self.aimost("commands", "list").stdout)
         r = self.aimost("commands", "list", env={"AIMOST_PLUGINS": "admin"})
-        self.assertIn("/admin <request post id>", r.stdout)
+        self.assertIn("/agent admin <request post id> | claim <request card id>", r.stdout)
+        self.assertIn("admin requests go through /agent admin now", r.stdout, "the old command only names the new one")
         r = self.aimost("commands", "list", env={"AIMOST_PLUGINS": "admin", "AIMOST_ADMIN_COMMAND": "chat-admin"})
         self.assertIn("/chat-admin", r.stdout, "the command's name is a setting")
 
@@ -1628,13 +1778,13 @@ class TwoStep(World):
         uid = json.loads((self.tmp / "state" / "undo" / res["props"][P("admin_result")]["backup"]).read_text())["user"]
         self.assertIn(uid, self.c.users)
         self.assertNotIn(uid, self.c.bots)
-        self.adm.command({"user_id": self.req_bot, "token": TOK}, ["rollback", res["id"]])
+        self.agent(["rollback", res["id"]])
         self.assertIn("half-made account", self.confirm_post()["message"])
         self.press()
         self.assertNotIn(uid, self.c.users)
         self.assertEqual(self.journal()[-1]["result"], "done")
 
-    def test_press_after_the_window_marks_the_post(self):
+    def test_expired_press(self):
         self.ask("bot-create", {"team": "t", "username": "ann-late", "owner": "ann"})
         post = self.confirm_post()
         acts = post["props"]["attachments"][0]["actions"]
@@ -1648,6 +1798,9 @@ class TwoStep(World):
         self.assertNotIn("attachments", fresh["props"])
         self.assertIn((P("admin_confirm") in fresh["props"]), (True,))
         self.assertEqual(self.journal()[-1]["result"], "refused")
+        line = self.status_line()
+        self.assertEqual(line["props"][P("admin_status")]["result"], "expired")
+        self.assertTrue(line["message"].startswith("🛠 bot-create — expired"), line["message"])
 
     def test_startup_check_proves_manage_system(self):
         self.c.config_forbidden = True
@@ -1663,21 +1816,23 @@ class TwoStep(World):
 
 
 class Claim(World):
-    """A confirmed self-create holds the new bot's token for the requester once (admin spec): the claim answers once,
-    only to the bot that posted the request, only inside the window; the value stays out of posts and of the journal."""
+    """A confirmed self-create holds the new bot's token for the requester once (admin spec): the claim names the request
+    card and answers once, only to the bot that called `/agent admin` for it, only inside the hold time; the value stays
+    out of posts and of the journal."""
 
     def hold_a_bot(self, username):
-        pid, _ = self.ask("bot-create", {"team": "t", "username": username, "owner": "ann"})
+        self.ask("bot-create", {"team": "t", "username": username, "owner": "ann"})
+        card = self.confirm_post()
         r = self.press()
-        self.assertIn(f"token held for the requester, once: `/admin claim {pid}`", r["update"]["message"])
+        self.assertIn(f"token held for the requester, once: `/agent admin claim {card['id']}`", r["update"]["message"])
         bot = next(b for b in self.c.bots.values() if b["username"] == username)
         tok = next(t for t in self.c.tokens.values() if t["user_id"] == bot["user_id"])
-        return pid, bot, tok
+        held = self.tmp / "state" / "held" / f"{card['props'][P('admin_confirm')]['post']}.json"
+        return card["id"], held, tok
 
     def test_held_once_for_the_requester(self):
-        pid, bot, tok = self.hold_a_bot("ann-held")
+        card, f, tok = self.hold_a_bot("ann-held")
         self.assertTrue(tok["is_active"], "issued, not revoked")
-        f = self.tmp / "state" / "held" / f"{pid}.json"
         self.assertEqual(json.loads(f.read_text())["token"], tok["value"])
         self.assertEqual(oct(os.stat(f).st_mode)[-3:], "600", "the hold is a secret file")
         blob = "\n".join(p["message"] for p in self.c.posts.values()) + \
@@ -1686,37 +1841,36 @@ class Claim(World):
         self.assertIn("held", [j["result"] for j in self.journal()])
 
     def test_claim_once_and_author(self):
-        pid, bot, tok = self.hold_a_bot("ann-own")
-        out = self.adm.command({"user_id": self.req_bot, "token": TOK}, ["claim", pid])
+        card, f, tok = self.hold_a_bot("ann-own")
+        out = self.agent(["claim", card], by=self.ann)
+        self.assertIn("refused", out, "a person typing the command is just another caller")
+        self.assertTrue(f.exists())
+        out = self.agent(["claim", card])
         self.assertIn(tok["value"], out, "the value answers to the requester's bot only")
-        self.assertFalse((self.tmp / "state" / "held" / f"{pid}.json").exists(), "gone before the answer")
+        self.assertFalse(f.exists(), "gone before the answer")
         self.assertEqual(self.journal()[-1]["result"], "claimed")
         self.assertNotIn(tok["value"], json.dumps(self.journal()[-1]), "the journal names the bot, never the value")
-        out = self.adm.command({"user_id": self.req_bot, "token": TOK}, ["claim", pid])
+        out = self.agent(["claim", card])
         self.assertIn("nothing is held", out, "once")
-        out = self.adm.command({"user_id": self.ann, "token": TOK}, ["claim", pid])
-        self.assertIn("only by the admin role's bot", out, "a person typing the command is just another caller")
 
-    def test_only_the_bot_that_posted_the_request(self):
-        pid, bot, tok = self.hold_a_bot("ann-other")
-        other = self.c.user("bob-admin", bot=True, owner=self.bob)
-        self.make_edge(EDGE_ADMIN_REQUESTER=other)      # another machine's admin bot calls
-        out = self.adm.command({"user_id": other, "token": TOK}, ["claim", pid])
-        self.assertIn("only the requester's bot", out)
+    def test_only_the_bot_that_asked(self):
+        card, f, tok = self.hold_a_bot("ann-other")
+        other = self.c.user("ann-docs", bot=True, owner=self.ann)      # the same bot owner, another bot
+        out = self.agent(["claim", card], by=other)
+        self.assertIn("only the bot that asked", out)
         self.assertTrue(tok["is_active"], "a refusal does not burn the hold")
-        self.make_edge()                                # back to this machine's admin bot
-        out = self.adm.command({"user_id": self.req_bot, "token": TOK}, ["claim", pid])
+        self.assertTrue(f.exists())
+        out = self.agent(["claim", card])
         self.assertIn(tok["value"], out, "and the real requester can still claim")
 
     def test_late_claim_revokes(self):
-        pid, bot, tok = self.hold_a_bot("ann-waited")
-        f = self.tmp / "state" / "held" / f"{pid}.json"
+        card, f, tok = self.hold_a_bot("ann-waited")
         d = json.loads(f.read_text())
-        d["at"] = 1                                     # older than the window
+        d["at"] = 1                                     # older than the hold time
         f.write_text(json.dumps(d))
-        out = self.adm.command({"user_id": self.req_bot, "token": TOK}, ["claim", pid])
+        out = self.agent(["claim", card])
         self.assertIn("expired", out)
-        self.assertFalse(tok["is_active"], "the held token is revoked once the window passed")
+        self.assertFalse(tok["is_active"], "the held token is revoked once the hold time passed")
         self.assertFalse(f.exists())
 
 
@@ -1773,15 +1927,13 @@ class UserInvite(World):
         return [j for j in self.journal() if j.get("result") == "refused"]
 
     def test_only_the_edge_forms_it(self):
-        # a session of the admin role posts the request itself and calls the command
+        # a role's bot posts the request itself and calls `/agent admin`
         out = self.ask("user-invite", self.target(), origin="carol")[1]
         self.assertIn("refused — a person is invited from `/user invite` in the chat", out)
         self.assertEqual(self.cards(), [], "no card, no buttons")
         self.assertEqual(len(self.refusals()), 1)
         # the same with the field a command sets: only the edge's own post counts
-        req = {"action": "user-invite", "origin": "carol", "why": "x", "target": self.target(), "via": "command"}
-        pid = self.c.post(self.log, self.req_bot, "request", props={P("admin"): req})
-        out = self.adm.command({"user_id": self.req_bot, "token": TOK}, [pid])
+        out = self.ask("user-invite", self.target(), origin="carol", body={"via": "command"})[1]
         self.assertIn("a person is invited from `/user invite`", out)
         self.assertEqual(self.cards(), [])
         # a card the edge made, whose request post is then replaced by a session's: the press re-checks the author
@@ -1916,7 +2068,7 @@ class UserInvite(World):
         <post id>`` masked that address in its lines."""
         self.invite()
         self.assertTrue(self.adm.addrs, "the invitation's address is masked while it is handled")
-        self.adm.command({"user_id": self.req_bot, "token": TOK}, ["help"])
+        self.agent(["help"])
         self.assertEqual((self.adm.addrs, self.adm.secrets), (set(), set()))
         self.adm.addrs.add("stale@example.test")
         pid, _ = self.ask("channel-member-add", {"team": "t", "channel": "town", "user": "bob"})

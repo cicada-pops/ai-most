@@ -289,17 +289,23 @@ def _serve(edge: "Edge", call: "Call") -> str:
     body = (req.get("props") or {}).get(attest.CARD_REQUEST)
     if not isinstance(body, dict) or body.get("kind") not in KINDS:
         raise Refused("the post is not a card request")
-    d = _load(edge)
-    if rid in d["served"]:
-        raise Refused("the request was served before")
-    d["served"][rid] = int(time.time() * 1000)
-    _save(edge, d)
+    serve_once(edge, rid)
     bot = call.caller
     if body["kind"] == "confirm":
         return _confirm(edge, req, body, bot)
     if body["kind"] == "ask":
         return _ask(edge, req, body, bot)
     return _change(edge, body, bot)
+
+
+def serve_once(edge: "Edge", rid: str) -> None:
+    """Mark a request post served; ``Refused`` when it was served before (the ids are kept a day). Shared with the admin
+    plugin's ``/agent admin``: a post is one request, whichever verb it was sent with."""
+    d = _load(edge)
+    if rid in d["served"]:
+        raise Refused("the request was served before")
+    d["served"][rid] = int(time.time() * 1000)
+    _save(edge, d)
 
 
 def _publish(edge: "Edge", req: dict, message: str, props: dict) -> str:

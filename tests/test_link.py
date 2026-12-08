@@ -1030,12 +1030,6 @@ class PrefixSuggestBotToken(PrefixWorld):
 
     ADMIN = False
 
-    def setUp(self):
-        super().setUp()
-        self.admin_bot = self.chat.user("ann-admin", bot=True, owner=self.ann)       # the admin role's bot: it sends the request
-        self.tok["tok-admin"] = self.admin_bot
-        (self.tmp / "config" / "bots" / "t" / "admin").write_text("tok-admin")
-
     def test_without_a_memory_and_an_admin_token_the_person_owner_answers_as_is_the_owner(self):
         """Design D18: such a bridge cannot tell a stranger who took the stale login from the owner, and takes the person
         OWNER answers as, as before the login-change work."""
@@ -1044,29 +1038,25 @@ class PrefixSuggestBotToken(PrefixWorld):
         x = self.link()
         self.assertEqual(x.owner, stranger)
 
-    def test_without_an_admin_token_and_an_admin_role_bot_the_card_has_no_button(self):
-        """The press would run a command that cannot send its request (`request.send` needs the admin role's bot, exit 2):
-        the card says what is missing and offers no button — and the real `request.send` agrees with it."""
-        (self.tmp / "config" / "bots" / "t" / "admin").unlink()
-        x = self.link()
-        prefixsuggest.tick(x)
-        self.assertEqual(self.cards(), [], "no card with buttons")
-        (card,) = [q for q in self.chat.posts.values() if "Your login changed" in q["message"]]
-        self.assertEqual(card["props"].get("attachments", []), [])
-        self.assertIn("neither an admin token nor a bot of the admin role", card["message"])
-        with self.assertRaises(request.RequestError) as e:                  # the command of the button: no way to send
-            request.send(self.conn(), request.bot_request(self.conn(), "", self.ann, "", (), False, origin=self.ann,
-                                                           prefix_rename=("ann", "anna")))
-        self.assertIn("no bot of the admin role", str(e.exception))
-        prefixsuggest.tick(x, now=1000.0 + prefixsuggest.CHECK_S + 1)
-        self.assertEqual(len(self.chat.posts), 1, "the hourly check does not post it again while the mark stands")
-
-    def test_the_admin_role_bot_alone_gives_the_card_its_button(self):
+    def test_the_cards_bot_alone_gives_the_card_its_button(self):
+        """No admin token and no admin bot: the press's command sends its one request as the card's bot (admin spec — a
+        role's own bot asks), so the card offers the button."""
         x = self.link()
         prefixsuggest.tick(x)
         (card,) = self.cards()
         self.assertEqual([a["name"] for att in card["props"]["attachments"] for a in att.get("actions", [])][:2],
                          ["✅ Rename", "❌ Not now"])
+
+    def test_the_unit_runs_the_command_as_the_cards_role(self):
+        x = self.link()
+        prefixsuggest.tick(x)
+        self.press(x, self.ann, 1)
+        (unit, argv), = self.launched
+        done = types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        with mock.patch.object(prefixsuggest.subprocess, "run", return_value=done) as run:
+            prefixsuggest.main(argv[argv.index("-m") + 2:])
+        self.assertEqual(run.call_args.kwargs["env"]["AIMOST_ROLE"], argv[argv.index("--role") + 1],
+                         "the request goes as the bot that posted the card")
 
     def test_the_stale_login_is_not_the_owners(self):
         stranger = self.chat.user("ann")                       # another person takes the login the connection still names

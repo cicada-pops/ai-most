@@ -1,11 +1,16 @@
 """``aimost admin`` — ask for an admin action in the chat (the optional ``admin`` plugin, admin spec).
 
   aimost admin request --spec <request.json>|- [--channel <name>] [--thread <root id>] [--dry] [--via <conn>]
-      request: {"action": "...", "target": {...}, "why": "...", "origin": "<who asked first>"}
+      request: {"action": "...", "target": {...}, "why": "..."} — who asks is not a field: the edge takes it from the
+      server (the person who owns the asking bot)
+      sent by this session's role's own bot (``AIMOST_ROLE`` or the session's name) into its direct message with the
+      edge account; the edge's status line goes into the running chat turn's thread, else the bot's direct message with
+      ``OWNER`` — or into ``--channel`` / ``--thread``
       --dry — check the form only and print the normalized request (does not go to the chat)
   aimost admin actions     the actions and their fields
 
-Exit codes: 0 — the request is posted (or --dry: the form is right), 2 — wrong form / no connection or bot, 3 — the chat refused.
+Exit codes: 0 — the request is posted (or --dry: the form is right), 2 — wrong form / no connection / the asking role has
+no bot (a machine without one orders its first bot in the chat with ``/bot add``), 3 — the chat refused.
 """
 
 from __future__ import annotations
