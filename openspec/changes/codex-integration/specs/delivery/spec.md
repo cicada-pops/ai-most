@@ -1,13 +1,18 @@
 ## MODIFIED Requirements
 
 ### Requirement: Codex uses the same inboxes
-For Codex (hook input with `turn_id`) the role name SHALL come from `AIMOST_ROLE`, and the inbox SHALL be handed over at the start of the turn (UserPromptSubmit), after a tool call where the urgent events of the delivery rule apply (PostToolUse), and at its end (Stop).
+For Codex (hook input with `turn_id`) the role name SHALL come from `AIMOST_ROLE`, and the inbox SHALL be handed over at the start of the turn (UserPromptSubmit) — except in a turn the *owner*'s own prompt started (*[turn label](../../../../../docs/glossary.md#turn-label)* `owner`), whose events SHALL wait for that turn's `Stop` and be handed there as a continuation, so the model takes them as a request of their own and not as context beside the *owner*'s prompt — after a tool call where the urgent events of the delivery rule apply (PostToolUse), and at its end (Stop).
 After a tool call the hook SHALL answer in the shape the probe recorded Codex hands to the model (`hookSpecificOutput.additionalContext`); whether the model acts on it is the model's, so an event handed there SHALL be handed once more at the same turn's `Stop`, under a line saying it came after a tool call; because handing moves the read cursor, the hook SHALL keep the ids it handed after the turn's tool calls, by `turn_id`, and drop a record of another turn unread.
 The hook input of a subagent's tool call (`agent_id` in the input) is passed over, as it is on Claude Code.
 
 An agent outside Claude Code SHALL be woken through the *[wake registry](../../../../../docs/glossary.md#wake-registry)*: by a *[harness adapter](../../../../../docs/glossary.md#adapter)* that names its harness — the bundled `codex` one — or by its own `cmd` entry (which gets the role, the number of events and a prompt) where the *bridge* ships no *adapter* for the harness.
 Where the hook format differs, events MUST NOT be swallowed silently.
 A resume that Codex refuses because another process holds the session ("active writer" — an open terminal or app keeps it through `codex app-server`) SHALL be read by the codex *adapter* as a live session: the events stay unread, the dispatcher logs one line naming the session as held, and it does not count as a failed wake.
+
+#### Scenario: the owner's own turn on Codex
+- **WHEN** the *owner* types a prompt into a Codex session while a chat event waits in its inbox
+- **THEN** the turn's `UserPromptSubmit` hands nothing, the model answers the *owner*, and the turn's `Stop` is blocked with the event, which the model then answers as a request of its own
+Test: `tests/test_hooks.py` (CodexInbox.test_the_owners_turn_gets_its_events_at_stop) — NEW
 
 #### Scenario: a Codex turn starts
 - **WHEN** a role runs on Codex and starts a turn

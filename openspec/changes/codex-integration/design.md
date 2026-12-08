@@ -28,7 +28,7 @@ What only a model turn can show is a probe question (P1–P10), answered by grou
   `aimost setup --codex` checks that `aimost` resolves in a login shell (`bash -lc 'command -v aimost'`) and names the fix where it does not.
 
 - In the desktop app (its Codex view, `gpt-6.2-sol`), once the hooks were trusted, a turn the person started with an unrelated prompt received the waiting chat event as developer context, and the model answered the person and left the event alone; the post still got ✅.
-  A Stop continuation reaches the model as a prompt (P2), which a wake-by-prompt already shows the model acts on; whether the inbox hook should hand events of an *owner*'s turn on `Stop` rather than on `UserPromptSubmit` for Codex is open question Q4.
+  A Stop continuation reaches the model as a prompt (P2), which a wake-by-prompt already shows the model acts on; so the inbox hook hands the events of an *owner*'s turn on `Stop`, not on `UserPromptSubmit` (Q4).
 
 - Codex 0.174 runs an interactive session through a background `codex app-server` daemon that outlives the TUI and holds the session: `codex exec resume` of that session then fails with "thread … already has an active writer" until the daemon stops.
   A wake by resume therefore fails for a session the person opened in the terminal or the app not long ago; the *adapter* has to read that failure as a live session, and a nudge to it goes through the daemon (the `app-server` path), which this change leaves out.
@@ -172,4 +172,6 @@ Decided 07.12: a turn the dispatcher's wake prompt started is labelled `wake`, w
 
 ### Q4. Where are the events of a turn the *owner* started handed on Codex?
 
-Open (the stand, 08.12): in a turn the *owner* started, Codex may answer the prompt and leave the events handed on `UserPromptSubmit` alone; handing them on that turn's `Stop` instead, as a continuation the model reads as a prompt, would make them a request of their own — at the cost of one more model step per such turn.
+Decided (the *owner*, 8 December): on that turn's `Stop`.
+In a turn the *owner* started, Codex answered the prompt and left the events handed on `UserPromptSubmit` alone (the stand, 08.12); handed on `Stop`, as a continuation the model reads as a prompt, they are a request of their own, at the cost of one more model step per such turn.
+A wake turn and a peer's turn keep `UserPromptSubmit`: their prompt is about the inbox.
