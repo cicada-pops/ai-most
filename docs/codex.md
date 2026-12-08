@@ -49,6 +49,7 @@ The app writes its trust into `$CODEX_HOME/config.toml` (`hooks.state`), the fil
 ## 3. Check
 
 `aimost setup --check` reports the Codex block wherever `codex` is on `PATH` or `$CODEX_HOME` exists: current, stale, partly there or missing, each with `aimost setup --codex` as the fix.
+A missing block is no fault while no role of the wake list runs on Codex (and `AIMOST_DEFAULT_ADAPTER` is not `codex`): the check says the hooks are not needed yet.
 On Python 3.11 and later it reads `hooks.state` and says which of the block's handlers have no trust entry; on an older Python it says it cannot tell.
 A trust entry is read as trusted once: the *bridge* cannot recompute Codex's hash, so after an edit trust the block again.
 It also fails when `codex features list` shows `hooks` off (`codex features enable hooks`) or `aimost` is out of a login shell's reach.

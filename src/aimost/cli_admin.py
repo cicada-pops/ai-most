@@ -55,7 +55,8 @@ def main(argv: List[str]) -> int:
         if dry:
             print(json.dumps(request.normalize(req), ensure_ascii=False, indent=1))
             return 0
-        via = opts.get("via") or connections.default_name() or ""
+        from . import inbox
+        via = opts.get("via") or connections.asking_name(inbox.session_name()) or ""
         conn = connections.connections().get(via)
         if not conn:
             raise request.RequestError(f"no connection {via!r}")

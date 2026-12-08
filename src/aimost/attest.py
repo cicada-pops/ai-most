@@ -41,6 +41,7 @@ from .names import P
 PRESS = P("press")
 PRESSES = P("presses")              # a card's own list of press records (EDGE_PRESS_POSTS=off)
 CARD = P("card")                    # props of a card the edge account published (below)
+ADMIN_STATUS = P("admin_status")    # props of the edge's status line of an admin request (aimost_admin)
 CARD_REQUEST = P("card_request")    # props of the post a bot writes to ask the edge for a card
 _CACHE: Dict[tuple, str] = {}        # (connection, login, remembered id) → the id the server confirmed; this process only
 UNREACHABLE = "chat unreachable, retry later"
@@ -185,10 +186,16 @@ def is_card(post: dict, edge: str, requester: str, kind: str = "") -> bool:
     return bool(card and requester and card["requester"] == requester and (not kind or card.get("kind") == kind))
 
 
+def is_status_post(post: dict, edge: str) -> bool:
+    """The edge's status line of an admin request: the edge account (its id) wrote it with ``<prefix>_admin_status``. The
+    asking bot reads it through the API; it is the edge's service line, not a message to any role."""
+    return bool(edge) and post.get("user_id") == edge and isinstance((post.get("props") or {}).get(ADMIN_STATUS), dict)
+
+
 def is_edge_post(post: dict, edge: str) -> bool:
-    """A post the edge account wrote about a press or a card (a record, or a card): neither is a person taking part in a
-    thread, nor a bot's post."""
-    return is_press_post(post, edge) or card_of(post, edge) is not None
+    """A post the edge account wrote about a press, a card or an admin request (a record, a card, a status line): none is
+    a person taking part in a thread, nor a bot's post."""
+    return is_press_post(post, edge) or card_of(post, edge) is not None or is_status_post(post, edge)
 
 
 def by_reader(conn: dict, token: str, timeout: float = TIMEOUT_S) -> Callable[..., object]:

@@ -2086,11 +2086,13 @@ class Admin:
     def _status_post(self, request_id: str, action: str, place: dict, card: str, until: int) -> Optional[str]:
         """One line of the edge in the request's place; recorded by the request post id for the edit at the end."""
         link = self._link(card)
-        hhmm = time.strftime("%H:%M", time.localtime(until / 1000))
+        # the edge's clock is often a container's UTC: the reader's own zone is unknown, so the term is said both ways
+        mins = max(1, round((until / 1000 - time.time()) / 60))
+        hhmm = time.strftime("%H:%M", time.gmtime(until / 1000))
         self.action = None
         try:
             p = self.api("POST", "/posts", {"channel_id": place["channel_id"], "root_id": place.get("root_id") or "",
-                                            "message": f"🛠 {action} — waiting for ✅ until {hhmm}: {link}",
+                                            "message": f"🛠 {action} — waiting for ✅ for {mins} min (until {hhmm} UTC): {link}",
                                             "props": {STATUS: {"card": card, "result": "waiting", "until": until}}})
             os.makedirs(os.path.dirname(self._status_file(request_id)), exist_ok=True)
             with open(self._status_file(request_id), "w", encoding="utf-8") as f:

@@ -803,6 +803,8 @@ class Link:
                 except Exception as e:
                     log(f"[{self.name}] {who}: a question about card {str(rec.get('post'))[:6]} not read: {e}")
             return                       # the edge's record of a press (read by the readers of presses), not a message
+        if attest.is_status_post(p, edge):
+            return                       # the edge's status line of an admin request (read by the asking bot), not a message
         card = attest.card_of(p, edge)
         if card:
             # a card the edge drew: its requester's own question or confirmation, never a message to any role; one that

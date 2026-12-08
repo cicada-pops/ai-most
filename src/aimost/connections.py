@@ -227,6 +227,20 @@ def bot(conn: Connection, role: str) -> Optional[str]:
     return bots(conn)[emp] if emp else None
 
 
+def asking_name(role: Optional[str]) -> Optional[str]:
+    """The connection a role's request goes through without ``--via``: the default one when the role has its bot there,
+    else the first connection where it has one, else the default — a machine with several servers must not send the
+    request through a server where the asking role has no bot."""
+    d = default_name()
+    if not role:
+        return d
+    conns = connections()
+    for name in ([d] if d in conns else []) + sorted(k for k in conns if k != d):
+        if bot(conns[name], role):
+            return name
+    return d
+
+
 def has_bot(role: str) -> bool:
     c = own_connection(role)
     return bool(c and bot(c, role))

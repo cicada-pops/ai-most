@@ -77,6 +77,17 @@ def codex_present() -> bool:
     return bool(shutil.which(codex.codex_bin())) or codex_home().is_dir()
 
 
+def codex_roles() -> Optional[List[str]]:
+    """The roles of the wake list that run on Codex (their own ``adapter``, or ``AIMOST_DEFAULT_ADAPTER``); None — the
+    list does not read, so the caller cannot tell."""
+    from . import paths, wake_registry
+    default = (os.environ.get("AIMOST_DEFAULT_ADAPTER") or "").strip() or "claude"
+    r = wake_registry.load(paths.wake_list(), {"adapter": default, "relaunch": "warn"})
+    if r.error:
+        return None
+    return sorted(n for n, e in r.entries.items() if e.get("adapter") == "codex")
+
+
 # ── the block ──────────────────────────────────────────────────────────────────────────────────────────────────────────
 def _handler(name: str, **extra: object) -> dict:
     h = {"type": "command", "command": f"{shlex.quote(str(shim_path()))} {name} --harness codex", "timeout": TIMEOUT_S,
@@ -493,6 +504,11 @@ def check(out: Out = print) -> int:
         out(f"  ✗ Codex: {e}")
         return 1
     st, evs = state(doc)
+    if st == "missing" and not inline_hooks() and codex_roles() == [] \
+            and (os.environ.get("AIMOST_DEFAULT_ADAPTER") or "").strip() != "codex":
+        out("  ✓ Codex: installed, but no role of the wake list runs on it — its hooks are not needed yet "
+            "(aimost setup --codex before the first Codex role)")
+        return 0
     if st == "current":
         out(f"  ✓ Codex: the bridge's hooks in {f} are current")
     elif st == "missing":
