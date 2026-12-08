@@ -44,7 +44,7 @@ Verify: `AIMOST_IT=0 python3 -m unittest discover -s tests -t tests -k test_hook
 
 Verify: `AIMOST_IT=0 python3 -m unittest discover -s tests -t tests -k test_hooks` — the check must catch: an urgent event that waits for `Stop` on Codex, a peer's post text in an owner's turn after a tool call, plain stdout used where `additionalContext` is required, and a `PostToolUse` handler written without the context limit lifted.
 
-## 5. Documentation
+## 5. Documents
 
 - [ ] `docs/codex.md`: what the block holds, the `/hooks` trust step, how the turn label, the patch guard and mid-turn delivery work, how to remove, the probe and when to run it again (a new Codex release).
 - [ ] The Codex rows of `docs/authority.md` section 6 and the Codex gaps in section 7, `docs/harnesses.md`, `docs/adapters.md` (the codex facts) and the README paragraph on Codex now point at `aimost setup --codex`.
