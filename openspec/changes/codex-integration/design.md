@@ -21,6 +21,12 @@ What only a model turn can show is a probe question (P1–P10), answered by grou
 - A wake through the Codex desktop app's queue (the app hands a queued message to the open session) with an open tab produced one turn, was read in about ten seconds, and got one reply.
 - `PreToolUse` was configured for `Bash` only, so `apply_patch` was not seen by the guard: the gap D5 closes is real.
 
+## Seen on the stand (08.12, codex 0.174.0, `gpt-6-luna`, the hooks of the README pasted by hand)
+
+- One full round works today: a post of the *owner* to the role's *[bot](../../../docs/glossary.md#bot)* was read (📬 → 👀), the dispatcher resumed the mapped session with `codex exec resume`, the `UserPromptSubmit` hook handed the event as plain stdout, the session answered in the thread, asked with buttons, and the *owner*'s press woke it again with the answer, which it carried out.
+- Codex runs its commands through a login shell, which rebuilds `PATH`: a `PATH` set only in the environment of the Codex process does not reach the session's commands, and the first answer failed with `aimost: command not found` until `aimost` stood in a directory of the login `PATH`.
+  `aimost setup --codex` checks that `aimost` resolves in a login shell (`bash -lc 'command -v aimost'`) and names the fix where it does not.
+
 ## What the seam already gives
 
 The facts the guards read — `WRITE_TOOLS`, `READ_TOOLS`, `role_of`, `turn_origin`, `refuse` — live in `src/aimost/adapters/codex.py`, the hook command takes `--harness`, the peer guard runs on every tool and refuses an unlisted one in a peer turn, and the *owner* extends the read list in `<config>/peer-tools`.
