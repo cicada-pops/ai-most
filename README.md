@@ -10,7 +10,7 @@ A bridge between coding-agent sessions (Claude Code, Codex) and a Mattermost ser
 
 **Status: 0.2.3.** Ported from a version that runs daily in a private setup; every module is tested, also against a real disposable Mattermost.
 Behaviour is specified in [openspec/specs](openspec/specs); why it is built this way — [docs/decisions.md](docs/decisions.md).
-Wiring a chat server end to end (edge, admin relay, bot lifecycle) is nine ordered steps with copy-paste commands — [docs/admin-relay.md](docs/admin-relay.md).
+Wiring a chat server end to end (edge, admin relay, bot lifecycle) is eight ordered steps with copy-paste commands — [docs/admin-relay.md](docs/admin-relay.md).
 Waking a closed session of any harness — the adapter interface, the wake registry and a worked tmux example — [docs/adapters.md](docs/adapters.md).
 What the contract asks of a harness, and why — [docs/harnesses.md](docs/harnesses.md).
 How the bridge decides who may make a session act — the weight of words, the read-only peer turn, buttons before dangerous commands — [docs/authority.md](docs/authority.md).
@@ -56,8 +56,9 @@ Needs Python ≥ 3.8 (no dependencies), a Mattermost server, and a bot per agent
 
 2. **Connect.** Copy `src/aimost/data/config/connection.env.example` to `~/.config/aimost/connections/<name>.env` (mode 0600) and fill it in.
    Put each role's bot token into `~/.config/aimost/bots/<name>/<role>` (0600) — take it with `/bot-token <bot>` in the chat, or let a chat admin run `aimost bot add <role> --desc "…"`.
-   Where the admin relay is set up (`docs/admin-relay.md`), a session asks for its own bot straight from the chat — `/new-bot <role> — <what it does>` posts the request card to the admins and, once one presses ✅, the same command claims the token and admits the role itself; the token never appears in a post.
-   A person with no machine and no bot yet starts earlier, and needs no credential to start: `/bot add <role> "<purpose>"` orders a bot named `@<login>-<role>` (the server vouches for who asks), and once a confirmer presses ✅ the bot is theirs — the edge says so in a DM, and `/bot-token <bot>` gives the key.
+   Where the admin relay is set up (`docs/admin-relay.md`), a session that has a bot asks for another one itself — `/new-bot <role> — <what it does>` sends the request as the session's own bot, the edge posts the [request card](docs/glossary.md#request-card) to the admins and a status line into the session's thread, and once one presses ✅ the same command claims the token and admits the role itself; the token never appears in a post.
+   No separate admin bot is made by hand: who asks is the person who owns the asking bot, as the server says.
+   A machine's first bot — or a person's with no machine — starts earlier, and needs no credential to start: `/bot add <role> "<purpose>"` orders a bot named `@<login>-<role>` (the server vouches for who asks), and once a confirmer presses ✅ the bot is theirs — the edge says so in a DM, and `/bot-token <bot>` gives the key.
    The bot joins no channel; adding it to one is the owner's own step.
    A shorter name than the login is a [bot prefix](docs/glossary.md#bot-prefix) claimed, not typed: `/bot prefix <short>` forms the same request card a bot order forms, and while the holder owns a live bot named `@<short>-…` that person's later orders are named `@<short>-<role>` — a claim never renames a live bot and frees when its last bot is gone (`/bot prefix status` lists the claims).
    A person named for it in the edge's `EDGE_ADMIN_ORIGINS` asks to delete posts — anyone's, by link — with `/post delete <link>… "<why>"`; a confirmer's ✅ deletes them for good.

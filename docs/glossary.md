@@ -98,7 +98,7 @@ The generated password of an account the edge made for an invited person: it is 
 Defined in: [`openspec/specs/admin/spec.md`](../openspec/specs/admin/spec.md).
 
 ### origin
-Whose request an admin action is, as the edge recorded it at formation — for command-formed requests it is the server-verified callback user, never a client-sent field.
+Whose request an admin action is, as the edge takes it from the server and never from a client-sent field: for a request a role's bot sends through `/agent admin` it is the bot owner of the calling bot, for a command-formed request the callback user.
 Defined in: [`openspec/specs/admin/spec.md`](../openspec/specs/admin/spec.md).
 
 ### owner
@@ -114,7 +114,7 @@ The policy of one wake registry entry for a role whose session is closed: `on` r
 Defined in: [`openspec/specs/delivery/spec.md`](../openspec/specs/delivery/spec.md).
 
 ### request card
-The post the edge puts in the admin log describing one pending admin action; the buttons on it are what the confirmer presses.
+The post the edge puts in the private admin log describing one pending admin action, as its own account next to the request it copied there; the buttons on it are what the confirmer presses, and its id is what the edge answers the asking bot and what a claim names.
 Defined in: [`openspec/specs/admin/spec.md`](../openspec/specs/admin/spec.md).
 
 ### resume
