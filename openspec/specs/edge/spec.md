@@ -8,7 +8,9 @@ It only records the choice in the properties of the post itself; what counts is 
 ## Requirements
 
 ### Requirement: The edge records presses next to the server
-The *[edge](../../../docs/glossary.md#edge)* SHALL record a choice in the properties of the question or confirmation *card* (`props.aimost_answers`), for display, and SHALL also post a record of the press as the *[edge account](../../../docs/glossary.md#edge-account)* in the *card*'s thread, carrying the pressed *card*, the answer, the pressing user's id taken from the chat server's callback, the hash of the *card*'s text, the *[bot](../../../docs/glossary.md#bot)* that requested the *card* (`requester`, read from the *card*'s `aimost_card`) and, for a confirmation, the command block the *[owner](../../../docs/glossary.md#owner)* saw verbatim and its `merges` line, all read from the server at press time and never from the button's context.
+The *[edge](../../../docs/glossary.md#edge)* SHALL record a choice in the properties of the question or confirmation *[card](../../../docs/glossary.md#card)* (`props.aimost_answers`), for display, and SHALL also keep a record of the press, carrying the pressed *card*, the answer, the pressing user's id taken from the chat server's callback, the hash of the *card*'s text, the *[bot](../../../docs/glossary.md#bot)* that requested the *card* (`requester`, read from the *card*'s `aimost_card`) and, for a confirmation, the command block the *[owner](../../../docs/glossary.md#owner)* saw verbatim and its `merges` line, all read from the server at press time and never from the button's context.
+The record SHALL be a post of the *[edge account](../../../docs/glossary.md#edge-account)* in the *card*'s thread, and, when the *edge*'s setting `EDGE_PRESS_POSTS` is `off`, an entry of the *card*'s own list `aimost_presses`, written in the same call that displays the choice, with no post; a press on a *bot*'s post (the pin's buttons) SHALL always be recorded by a post.
+An entry in a *card* SHALL carry the same fields as a record post, its id `<card post id>:<n>` (`n` counted from 1 in the list) and its time from the *edge*'s clock.
 A press on a confirmation or question *card* MUST be recorded only when the *card*'s author is the *edge account* itself and the *card*'s `edit_at` is the one the *edge*'s own last write left; a press on a *card* a *bot* drew, or on a *card* someone else edited, MUST NOT be recorded.
 The *edge* SHALL write every change to its own *card*, including the choice it displays, through the posts API and keep the `edit_at` that call returns.
 It SHALL take the addressees from the *card* and MUST NOT record a press by a non-addressee.
@@ -29,6 +31,16 @@ Test: NEW — `tests/test_edge.py` (EdgeCards.test_a_press_on_a_bot_drawn_card_i
 - **WHEN** the *edge*'s *card* has an `edit_at` later than the one the *edge* wrote last, and the *owner* presses
 - **THEN** the *edge* records nothing
 Test: NEW — `tests/test_edge.py` (EdgeCards.test_a_card_edited_by_another_is_not_pressed)
+
+#### Scenario: the posts are switched off
+- **WHEN** `EDGE_PRESS_POSTS` is `off` and an addressee presses option 1 of a question *card*
+- **THEN** the *card* shows the choice and carries one entry in `aimost_presses` naming the presser's user id, no post appears in the thread, and the *bridge* puts an `answer` into the asking session's inbox
+Test: NEW `tests/test_edge.py` (PressRecords.test_a_record_in_the_card_when_posts_are_off), `tests/test_edge_it.py` (RealEdge.test_a_press_without_a_record_post)
+
+#### Scenario: the pin's press keeps its post
+- **WHEN** `EDGE_PRESS_POSTS` is `off` and the *owner* presses "drop" on the pin "Waiting for you"
+- **THEN** the *edge* posts a record in the pin's thread as before
+Test: NEW `tests/test_edge.py` (PressRecords.test_a_pin_press_is_posted_with_posts_off)
 
 ### Requirement: Buttons are signed with the bot owner's key
 Every button context SHALL carry the key of the bots' owner (`EDGE_SECRET`, identified by `EDGE_KEY_ID`).
@@ -78,32 +90,50 @@ Without `EDGE_BOT_TOKEN` (admin) the watcher is off.
 NEW. Test: `tests/test_edge.py` (Offline)
 
 ### Requirement: The edge publishes a card on its bot's request
-A *[card](../../../docs/glossary.md#card)* — a confirmation or a question with buttons — SHALL be published by the *edge account*, never by a role's *bot*.
-A *bot* SHALL ask for it with a request post (`aimost_card_request`, kind `confirm`, `ask`, `close` or `redraw`) and the command `/agent card <request post id>` called with the same *bot* in the request's channel.
-The *edge* SHALL serve the request only when the callback's caller is a *bot*, the request post's author is that caller, the post is in the channel of the call, not deleted, at most 60 seconds old by the server's time and not served before, and its content passes the *bridge*'s own checks (`confirm_spec.check`, `questions.check`); the addressees MUST be people, not *bots*.
-For `confirm` and `ask` it SHALL draw the *card* with its own template and its own buttons, signed with a key only the *edge* holds (never `EDGE_SECRET`), publish it as the *edge account* in the request's channel and thread read from the server, with a first line that names the *bot* that asks, with `aimost_card` = {kind, id or q, requester, request, agent, nonce, at}, and answer `card <post id>`.
+A *[card](../../../docs/glossary.md#card)* — a confirmation or a question with buttons — SHALL be published by the *[edge account](../../../docs/glossary.md#edge-account)*, never by a role's *[bot](../../../docs/glossary.md#bot)*.
+A *bot* SHALL ask for it with a request post (`aimost_card_request`, kind `confirm`, `ask`, `close` or `redraw`) written into its own direct message with the *edge account*, and the command `/agent card <request post id>` called with the same *bot* in that direct message; the request SHALL name where the *card* goes — `place` = {`channel_id`, `root_id`?} — for `confirm` and `ask`.
+The request post SHALL NOT be written where a person reads: a post there notifies them, and the request is deleted a second later, so the notification would lead to a post that no longer exists.
+The *[edge](../../../docs/glossary.md#edge)* SHALL serve the request only when the callback's caller is a *bot*, the request post's author is that caller, the post is in the channel of the call, not deleted, at most 60 seconds old by the server's time and not served before, and its content passes the *[bridge](../../../docs/glossary.md#bridge)*'s own checks (`confirm_spec.check`, `questions.check`); the addressees MUST be people, not *bots*.
+When the call comes from the caller's direct message with the *edge account*, the *card*'s channel SHALL be `place.channel_id`, where the caller MUST be a member, and its thread `place.root_id`, which MUST be a post of that channel; a request without a `place`, or with a place the caller is not a member of, SHALL be refused.
+A request post written in the *card*'s own channel, by a *bridge* older than this rule, SHALL still be served there, as before.
+For `confirm` and `ask` it SHALL draw the *card* with its own template and its own buttons, signed with a key only the *edge* holds (never `EDGE_SECRET`), publish it as the *edge account* in that channel and thread, with a first line that names the *bot* that asks, with `aimost_card` = {kind, id or q, requester, request, agent, nonce, at}, and answer `card <post id>`.
 For `close` and `redraw` it SHALL act only on its own *card* whose `requester` is the caller, and write the *card* itself.
 A refused request SHALL get an answer naming the reason and no *card*.
 
 #### Scenario: a role asks for a confirmation card
-- **WHEN** a role's *bot* posts a request of kind `confirm` and calls `/agent card <its id>`
-- **THEN** a *card* by the *edge account* appears in the same thread with "✅ Confirm" and "❌ Cancel", its first line names that *bot*, its `requester` is that *bot*, and the *bot* gets `card <post id>` in the command's answer
-Test: NEW — `tests/test_edge.py` (EdgeCards.test_a_bot_request_becomes_an_edge_card), `tests/test_edge_it.py` (EdgeCardsOnTheServer.test_a_bot_asks_and_the_edge_publishes)
+- **WHEN** a role's *bot* posts a request of kind `confirm` with the place of a thread into its direct message with the *edge account* and calls `/agent card <its id>` there
+- **THEN** a *card* by the *edge account* appears in that thread with "✅ Confirm" and "❌ Cancel", its first line names that *bot*, its `requester` is that *bot*, and the *bot* gets `card <post id>` in the command's answer
+Test: `tests/test_edge.py` (EdgeCards.test_a_bot_request_becomes_an_edge_card), `tests/test_edge_it.py` (EdgeCardsOnTheServer.test_a_bot_asks_and_the_edge_publishes)
+
+#### Scenario: nobody is notified of the request
+- **WHEN** a role's *bot* asks the *[owner](../../../docs/glossary.md#owner)* a question in their direct message
+- **THEN** the *owner*'s mention count of that direct message grows by one, for the *card*, and no notification points to the deleted request
+Test: `tests/test_edge_it.py` (EdgeCardsOnTheServer.test_the_request_notifies_nobody) — NEW
+
+#### Scenario: a place the bot is not in
+- **WHEN** a *bot* asks for a *card* with `place.channel_id` of a channel it is not a member of, or a `root_id` of another channel
+- **THEN** refused, no *card*
+Test: `tests/test_edge.py` (EdgeCards.test_the_place_must_be_the_bots) — NEW
+
+#### Scenario: a bridge older than the rule
+- **WHEN** a *bot* writes the request into the thread itself and calls `/agent card` there, as before
+- **THEN** the *card* appears in that thread, as before
+Test: `tests/test_edge.py` (EdgeCards.test_a_request_in_the_place_itself_is_still_served) — NEW
 
 #### Scenario: a bot asks with another bot's request
 - **WHEN** *bot* A calls `/agent card` with the id of a request post that *bot* B wrote
 - **THEN** refused, no *card*
-Test: NEW — `tests/test_edge.py` (EdgeCards.test_a_request_of_another_author_is_refused)
+Test: `tests/test_edge.py` (EdgeCards.test_a_request_of_another_author_is_refused)
 
 #### Scenario: a request served twice, or too old
 - **WHEN** the same request id is sent a second time, or a request post is 2 minutes old
 - **THEN** refused, no second *card*
-Test: NEW — `tests/test_edge.py` (EdgeCards.test_a_request_is_served_once_and_fresh)
+Test: `tests/test_edge.py` (EdgeCards.test_a_request_is_served_once_and_fresh)
 
 #### Scenario: an honest "Cancel"
 - **WHEN** the *owner* presses "❌ Cancel" on the *edge*'s confirmation *card*
 - **THEN** the *edge*'s record says `no`, whatever the role put into its request
-Test: NEW — `tests/test_edge.py` (EdgeCards.test_cancel_is_no), `tests/test_edge_it.py` (EdgeCardsOnTheServer.test_cancel_is_no)
+Test: `tests/test_edge.py` (EdgeCards.test_cancel_is_no), `tests/test_edge_it.py` (EdgeCardsOnTheServer.test_cancel_is_no)
 
 ### Requirement: No role's bot can change a card
 No role's *bot* SHALL hold the permission to edit or delete another account's post (`edit_others_posts`, `delete_others_posts`) on the server, in a team, or in a channel where its *cards* go.

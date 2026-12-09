@@ -186,7 +186,11 @@ An option of a `--ask` question, from the command line or from a `.json` spec, S
 A question with a longer option MUST NOT be sent (exit code 4, nothing is posted), the same code as for a question over 300 characters.
 The message SHALL name the offending option by its number and the beginning of its text, say the limit, say that the details of the options belong in the post text above the buttons and that the button carries a short label or the option's number, and show the good shape: a numbered list of the options in the post text, the buttons "1", "2", "3", the label "(Recommended)" on the recommended option in the list and `--rec N` for its button.
 There SHALL be no exception and no override: `--plain` does not apply to a question, and a text post without `--ask` has no options and is not checked.
-The buttons the bridge adds itself and the star on the recommended one are outside the limit.
+The buttons the *[bridge](../../../docs/glossary.md#bridge)* adds itself and the star on the recommended one are outside the limit.
+An option that is a bare label — a number or a single letter, optionally followed by "."
+or ")" — SHALL have its meaning on the *[card](../../../docs/glossary.md#card)* itself: the question's context or the item's text SHALL hold a line that starts with that label (for example "1. Merge as it is (Recommended) — …").
+A question with a bare label whose meaning is not on the *card* MUST NOT be sent (exit code 4, nothing is posted); the message SHALL say that the meaning of a numbered button belongs in the *card* and show a `.json` spec with the numbered list in `context`, and on the command line, which has no field for the list, it SHALL say to use that spec.
+The good shape the messages show SHALL put the numbered list into `context` of a `.json` spec, never into a separate post.
 
 #### Scenario: a sentence with consequences as an option
 - **WHEN** an option of 200 characters ("Yes (Recommended): I will do A, then B, because …") is passed to `--ask`
@@ -227,6 +231,22 @@ Test: `tests/test_post.py` (Asks.test_a_plain_post_has_no_option_rule)
 - **WHEN** the second of three options is over the limit
 - **THEN** the message says "option 2", shows its beginning cut with an ellipsis and says "at most 40"
 Test: `tests/test_questions.py` (OptionLength.test_the_message_names_the_option_and_the_limit)
+
+#### Scenario: numbered buttons without their meaning on the card
+- **WHEN** a session runs `aimost post --ask "What do we do with repo!58?"
+  "1" "2" "3" --rec 1`
+- **THEN** exit code 4, nothing is posted, and the message shows a `.json` spec with "1. …", "2. …", "3. …" in `context`
+Test: `tests/test_questions.py` (OptionMeaning.test_bare_labels_without_meaning_are_refused), `tests/test_post.py` (EdgeAsks.test_numbered_buttons_without_meaning_post_nothing)
+
+#### Scenario: numbered buttons with the list in the card
+- **WHEN** a `.json` spec has `context` "1. Merge as it is (Recommended)\n2. Ask for changes\n3. Close" and the options "1", "2", "3"
+- **THEN** the question is posted, the list stands above the buttons
+Test: `tests/test_questions.py` (OptionMeaning.test_the_list_in_context_or_text_passes)
+
+#### Scenario: word options need no list
+- **WHEN** a question has the options "Merge" and "Wait" and no context
+- **THEN** the question is posted
+Test: `tests/test_questions.py` (OptionMeaning.test_word_options_are_not_checked)
 
 ### Requirement: A question card is published by the edge
 `aimost post --ask` SHALL ask the *[edge](../../../docs/glossary.md#edge)* for the question *[card](../../../docs/glossary.md#card)* (*edge* spec, "The *edge* publishes a *card* on its *[bot](../../../docs/glossary.md#bot)*'s request") and SHALL record the *card*'s id, not a post of its *bot*, in the registry of questions.

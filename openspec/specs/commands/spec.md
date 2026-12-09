@@ -264,15 +264,45 @@ Test: `tests/test_link.py` (Trace.test_the_edges_own_command_post_runs, Trace.te
 
 ### Requirement: `/agent card` carries a bot's card request to the edge
 The registry SHALL have `/agent card <request post id>`, an `edge` command open to `peer` only, so that a *[person](../../../docs/glossary.md#person)*'s `/agent help` does not list it; its handler is the *[card](../../../docs/glossary.md#card)* request of the *[edge](../../../docs/glossary.md#edge)* spec.
-The *[bridge](../../../docs/glossary.md#bridge)* SHALL call it with the role's *[bot](../../../docs/glossary.md#bot)* through the chat server's command API, naming the team, in the channel of the request post, and SHALL read the *card*'s id from the command's answer.
+The *[bridge](../../../docs/glossary.md#bridge)* SHALL write the request post into the direct message of the role's *[bot](../../../docs/glossary.md#bot)* with the *[edge account](../../../docs/glossary.md#edge-account)*, with the place of the *card* in it, call the command there with that *bot* through the chat server's command API, naming the team, read the *card*'s id from the command's answer, and delete the request post.
 No slash command is registered anew: the subcommand belongs to the existing `/agent`.
 
 #### Scenario: a person calls it
 - **WHEN** a person calls `/agent card <some post id>`
 - **THEN** refused as not open to them, no *card*
-Test: NEW — `tests/test_commands.py` (Registry.test_agent_card_is_for_bots_only)
+Test: `tests/test_commands.py` (Registry.test_agent_card_is_for_bots_only)
 
-#### Scenario: a bot calls it from its direct message
-- **WHEN** a role's *bot* calls `/agent card <id>` in its direct message with the *[owner](../../../docs/glossary.md#owner)*, naming the team
-- **THEN** the chat server calls the *edge*, and the *bot* gets `card <post id>` back
-Test: NEW — `tests/test_edge_it.py` (EdgeCardsOnTheServer.test_a_bot_asks_and_the_edge_publishes)
+#### Scenario: a bot asks from its direct message with the edge account
+- **WHEN** a role's *bot* writes a request with the place of its direct message with the *[owner](../../../docs/glossary.md#owner)* into its direct message with the *edge account* and calls `/agent card <id>` there, naming the team
+- **THEN** the chat server calls the *edge*, the *card* appears in the direct message with the *owner*, and the *bot* gets `card <post id>` back
+Test: `tests/test_edge_it.py` (EdgeCardsOnTheServer.test_a_bot_asks_and_the_edge_publishes)
+
+### Requirement: `/post delete` is an edge command that forms an admin request
+`/post delete <post> [<post>…] "<why>"` SHALL be an `edge` *[command kind](../../../docs/glossary.md#command-kind)* of the *[trigger](../../../docs/glossary.md#trigger)* `post`, open to `owner` and `person`, whose handler forms a `posts-delete` *[admin action](../../../docs/glossary.md#admin-action)* request itself: the *[origin](../../../docs/glossary.md#origin)* is the user the callback carried, and the answer to the caller says "recorded", the request's post id and that a *[confirmer](../../../docs/glossary.md#confirmer)* has 15 minutes.
+A `<post>` SHALL be a permalink of a post of this server (`…/<team>/pl/<post id>`) or a bare post id; the same post named twice SHALL count once; at most 100 posts.
+The last argument SHALL be the reason, in quotes, and SHALL NOT be empty; a command without a reason, without a post, with more than 100 posts, or with a link to another server SHALL be answered with the usage line and record nothing.
+The asker SHALL be a member of the channel of every named post; a post that does not exist, or whose channel the asker is not a member of, SHALL be refused with the same answer, "post <n> is not found or not visible to you", which names its position in the command and nothing of its content, and record nothing.
+A caller who is a *[bot](../../../docs/glossary.md#bot)* SHALL be refused; a caller whom the `posts-delete` entry of `EDGE_ADMIN_ORIGINS` does not name SHALL be answered that deleting posts is not open to them.
+Without the admin plugin the command SHALL answer that deleting posts is not set up on this server.
+A well-formed command the executor refuses (a post in a direct or group message, a post of the log channel or of the *[edge](../../../docs/glossary.md#edge)*, post deletion through the API switched off on the server) SHALL be answered with the reason and leave a `refused` journal line of the asker.
+`/post help` and `/post delete help` SHALL show the usage and say who may ask.
+
+#### Scenario: an admin asks to delete two posts
+- **WHEN** alice, named for `posts-delete` in `EDGE_ADMIN_ORIGINS` and a member of `it-ops`, types `/post delete https://chat.example.org/it/pl/<a> <b> "a password pasted by mistake"`, both posts being in `it-ops`
+- **THEN** an ephemeral "recorded — request <id>", a *[request card](../../../docs/glossary.md#request-card)* in the log channel naming alice as the asker and listing both posts with their authors, marked **irreversible**, and nothing deleted yet; after a *confirmer*'s ✅ both posts are gone and the *request card* says "done 2 of 2"
+Test: `tests/test_commands.py` (PostDelete.test_the_command_forms_the_request) — NEW, `tests/test_admin_it.py` (PostDelete.test_deletion_on_a_real_server) — NEW
+
+#### Scenario: a post the asker cannot read
+- **WHEN** alice names a post of a private channel alice is not a member of, or an id that does not exist
+- **THEN** "post 1 is not found or not visible to you", the same words in both cases, no request recorded
+Test: `tests/test_commands.py` (PostDelete.test_an_unreadable_post_is_not_described) — NEW
+
+#### Scenario: a malformed command
+- **WHEN** a caller types `/post delete <id>` with no reason, or `/post delete "why"` with no post, or 101 posts, or a link of another server
+- **THEN** the usage line, no request recorded
+Test: `tests/test_commands.py` (PostDelete.test_usage) — NEW
+
+#### Scenario: a caller the list does not name, or a bot
+- **WHEN** bob, not named for `posts-delete`, types a well-formed command, or a *bot* calls it through the slash command endpoint
+- **THEN** bob is answered that deleting posts is not open to them, the *bot* that a request comes from a person; no *request card*
+Test: `tests/test_commands.py` (PostDelete.test_who_may_ask) — NEW

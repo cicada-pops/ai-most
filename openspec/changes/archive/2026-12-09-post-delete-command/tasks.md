@@ -10,7 +10,7 @@
 - Verify: `AIMOST_IT=0 python3 -m unittest discover -s tests -t tests` — green.
 
 ## 3. Over a real server
-- [ ] `tests/test_admin_it.py` (PostDelete): on the disposable Mattermost a person named in `EDGE_ADMIN_ORIGINS` asks for two posts of a channel they are in, a confirmer presses, both posts are gone; a post of a channel they are not in is refused.
+- [x] `tests/test_admin_it.py` (PostDelete): on the disposable Mattermost a person named in `EDGE_ADMIN_ORIGINS` asks for two posts of a channel they are in, a confirmer presses, both posts are gone; a post of a channel they are not in is refused.
 - Verify: `AIMOST_IT=1 python3 -m unittest tests.test_admin_it` — green.
 
 ## 4. Documents

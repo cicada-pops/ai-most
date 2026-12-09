@@ -91,30 +91,36 @@ Test: `tests/test_hooks.py` (GuardSeam.test_unreadable_paths_are_refused)
 Test: `tests/test_hooks.py` (GuardSeam.test_a_shadowing_adapter_is_not_asked)
 
 ### Requirement: The owner's words in the terminal clear the peer mark
-A message the owner types into the session's terminal in the middle of a peer turn SHALL clear the mark: the rest of the turn is the owner's.
-Who started the turn is a fact of the harness, answered by the bundled adapter of the harness whose hook asks — its function `turn_origin(hook_input, since)`, read without calling a discovered adapter: `owner` (the owner's words started the turn, or were typed into it, at or after `since`), `owner_chat` (the owner's chat message started it), `peer` (a peer's post started it) or `unknown`.
-The bridge's marks decide when the answer is `unknown` or the adapter has no such function, exactly as they do for a turn without a record; an answer `peer` MUST hold the guard even when the peer mark is gone, and an answer `owner` MUST clear the mark.
+A message the *owner* types into the session's terminal in the middle of a peer turn SHALL clear the *[peer mark](../../../docs/glossary.md#peer-mark)*: the rest of the turn is the *owner*'s.
+Who started the turn is a fact of the harness, answered by the bundled *[adapter](../../../docs/glossary.md#adapter)* of the harness whose hook asks — its function `turn_origin(hook_input, since)`, read without calling a discovered *adapter*: `owner` (the *owner*'s words started the turn, or were typed into it, at or after `since`), `owner_chat` (the *owner*'s chat message started it), `peer` (a peer's post started it) or `unknown`.
+The *[bridge](../../../docs/glossary.md#bridge)*'s marks decide when the answer is `unknown` or the *adapter* has no such function, exactly as they do for a turn without a record; an answer `peer` MUST hold the guard even when the *peer mark* is gone, and an answer `owner` MUST clear the mark.
+For Codex the record is a label of the turn that the *bridge*'s own prompt hook writes at the turn's start (the next requirement), and the bundled `codex` *adapter* answers from the label whose `turn_id` equals the input's.
 Messages from other sessions MUST NOT clear it.
 
 #### Scenario: the owner types into the terminal mid-turn
-- **WHEN** the peer mark is set, and the owner types into the session's terminal
+- **WHEN** the *peer mark* is set, and the *owner* types into the session's terminal
 - **THEN** the mark is cleared, a writing command goes through
 Test: `tests/test_hooks.py` (PeerGuard: owner typing, owner turn after the mark), `tests/test_turn_origin.py`
 
 #### Scenario: the adapter answers who started the turn
-- **WHEN** the adapter of a harness answers `peer` for a turn whose peer mark was cleared by something else, and the session calls a writing command
+- **WHEN** the *adapter* of a harness answers `peer` for a turn whose *peer mark* was cleared by something else, and the session calls a writing command
 - **THEN** refused as in a peer turn
 Test: `tests/test_hooks.py` (GuardSeam.test_the_origin_answer_holds_the_guard_without_the_mark)
 
 #### Scenario: an adapter that cannot tell
-- **WHEN** the adapter answers `unknown` for a turn whose peer mark is set
+- **WHEN** the *adapter* answers `unknown` for a turn whose *peer mark* is set
 - **THEN** the mark decides: a writing command is refused
 Test: `tests/test_hooks.py` (GuardSeam.test_unknown_origin_falls_back_on_the_marks)
 
 #### Scenario: a Claude Code chat-started turn stays on its mark
-- **WHEN** the bundled `claude` adapter's `turn_origin` is asked for a transcript of a chat-started turn
+- **WHEN** the bundled `claude` *adapter*'s `turn_origin` is asked for a transcript of a chat-started turn
 - **THEN** it never answers `owner_chat`; the `.chat` mark is the source for Claude Code
 Test: `tests/test_adapters.py` (GuardFacts.test_claude_never_answers_owner_chat)
+
+#### Scenario: the owner types after a peer's Codex turn
+- **WHEN** a Codex role's last turn was started by a peer's post, its *peer mark* is still set, and the *owner* types a prompt in the terminal
+- **THEN** the turn is labelled `owner` with its `turn_id`, the *adapter* answers `owner`, the *peer mark* is gone, and `git commit` in that turn passes the peer guard
+Test: `tests/test_hooks.py` (CodexTurnSource.test_owner_prompt_clears_peer_mark)
 
 ### Requirement: Dangerous actions in a chat-started turn need a button
 In a turn started by the owner's chat message, a command matching `confirm-patterns` MUST go through only with the prefix of a fresh (at most 15 minutes old) unused confirmation; a command matching `confirm-deny` MUST NOT go through at all.
@@ -231,28 +237,39 @@ Test: `tests/test_turn_origin.py` (TypedInTurn)
 Test: `tests/test_turn_origin.py` (TypedInTurn)
 
 ### Requirement: The owner's word comes only from what the chat server attests
-The bridge SHALL accept a confirmation, an answer, a command or any other word as the [owner](../../../docs/glossary.md#owner)'s only when the chat server attests who gave it: a post authored by the owner's human account, a reaction by the owner's account, or a post authored by the edge account that relays a button press.
-The words counted as the owner's are those of the owner and, within their role, of the role's co-owners, as the canon of this spec already says; a press on a confirmation also counts from the role's confirmers, and a press on a question from its addressees, each by the user id the edge's record carries and checked against the allowed set (owner, co-owners, confirmers), never against a login string or a property of the post.
-The edge account's id SHALL be what the chat server says belongs to the `EDGE_ACCOUNT` login (the remembered id is a hint that the server confirms, and a session can write the file that holds it); the owner SHALL be identified by the account id the connection remembers, never by a login string; a [bot](../../../docs/glossary.md#bot) SHALL be any account the server flags as a bot or that the connection lists among its bots, other than the [edge account](../../../docs/glossary.md#edge-account), which the connection names by `EDGE_ACCOUNT` and the bridge identifies by the id it resolved once, whichever kind the account is.
-The bridge MUST NOT take as proof the properties of a post a bot authored, a signature made with a secret the session can read, a file in the state directory, or the session's own inbox.
-A bot's post, edit or file is never evidence of the owner.
+The *[bridge](../../../docs/glossary.md#bridge)* SHALL accept a confirmation, an answer, a command or any other word as the *[owner](../../../docs/glossary.md#owner)*'s only when the chat server attests who gave it: a post authored by the *owner*'s human account, a reaction by the *owner*'s account, or a record of a button press by the *edge account* — a post it authored, or an entry of `aimost_presses` in a *[card](../../../docs/glossary.md#card)* it authored.
+The words counted as the *owner*'s are those of the *owner* and, within their role, of the role's *[co-owners](../../../docs/glossary.md#co-owner)*, as the canon of this spec already says; a press on a confirmation also counts from the role's *[confirmers](../../../docs/glossary.md#confirmer)*, and a press on a question from its addressees, each by the user id the *[edge](../../../docs/glossary.md#edge)*'s record carries and checked against the allowed set (*owner*, *co-owners*, *confirmers*), never against a login string or a property of the post.
+The *edge account*'s id SHALL be what the chat server says belongs to the `EDGE_ACCOUNT` login (the remembered id is a hint that the server confirms, and a session can write the file that holds it); the *owner* SHALL be identified by the account id the connection remembers, never by a login string; a *[bot](../../../docs/glossary.md#bot)* SHALL be any account the server flags as a *bot* or that the connection lists among its *bots*, other than the *[edge account](../../../docs/glossary.md#edge-account)*, which the connection names by `EDGE_ACCOUNT` and the *bridge* identifies by the id it resolved once, whichever kind the account is.
+An `aimost_presses` list on a post of any author other than the *edge account* MUST NOT count as a record.
+The *bridge* MUST NOT take as proof the properties of a post a *bot* authored, a signature made with a secret the session can read, a file in the state directory, or the session's own inbox.
+A *bot*'s post, edit or file is never evidence of the *owner*.
 
 #### Scenario: a bot patches its own confirmation
-- **WHEN** a session edits its confirmation post so that the recorded press names the owner's user id
+- **WHEN** a session edits its confirmation post so that the recorded press names the *owner*'s user id
 - **THEN** the confirmation does not count and nothing is spent
 Test: `tests/test_confirm.py` (RequestAttested.test_a_bot_patches_its_confirmation_to_name_the_owner)
 
-A confirmation of a dangerous action SHALL count only through the edge's record of a button press; a typed `yes` or a reaction MUST NOT confirm it, and a `yes` said for another question counts for nothing.
-A typed answer or a reaction counts as the owner's word only for a question that allows free text or a reaction.
+A confirmation of a dangerous action SHALL count only through the *edge*'s record of a button press; a typed `yes` or a reaction MUST NOT confirm it, and a `yes` said for another question counts for nothing.
+A typed answer or a reaction counts as the *owner*'s word only for a question that allows free text or a reaction.
 
 #### Scenario: the owner answers
-- **WHEN** the owner presses a button, types an answer to a question that allows text, or reacts where the post asks for a reaction
-- **THEN** the answer counts as the owner's, through the edge's record, the owner's post or the owner's reaction
+- **WHEN** the *owner* presses a button, types an answer to a question that allows text, or reacts where the post asks for a reaction
+- **THEN** the answer counts as the *owner*'s, through the *edge*'s record, the *owner*'s post or the *owner*'s reaction
 
 #### Scenario: a typed yes does not confirm
-- **WHEN** the owner types `yes` in the thread of a confirmation
+- **WHEN** the *owner* types `yes` in the thread of a confirmation
 - **THEN** the confirmation does not count; only the button does
 Test: `tests/test_confirm.py` (RequestAttested.test_a_typed_yes_and_a_yes_for_another_question_confirm_nothing); the owner's typed answer and reaction: `tests/test_link.py` (Trace.test_the_owners_typed_answer_and_reaction_count_as_the_owners_word)
+
+#### Scenario: a bot writes a press list into its own post
+- **WHEN** a role's *bot* posts a message whose `aimost_presses` names the *owner*'s user id pressing "yes" on a confirmation
+- **THEN** no confirmation counts and nothing is spent
+Test: NEW `tests/test_attest.py` (Records.test_a_press_list_on_a_bot_post_is_not_a_record)
+
+#### Scenario: a confirmation recorded in its card
+- **WHEN** `EDGE_PRESS_POSTS` is `off` and the *owner* presses "✅ Confirm" on the *edge*'s confirmation *card*
+- **THEN** `aimost confirm` returns 0 and the confirmation is spent once, as with a record post
+Test: NEW `tests/test_confirm.py` (RequestAttested.test_a_record_in_the_card_confirms)
 
 ### Requirement: A confirmation mark names its attested record
 A confirmation mark SHALL carry the id of the attested record that granted it and the id of the *[card](../../../docs/glossary.md#card)* it was pressed on, and spending the mark SHALL check both against the chat server: the record's author is the *[edge account](../../../docs/glossary.md#edge-account)*, the *card*'s author is the *edge account* and its `requester` is the role's *[bot](../../../docs/glossary.md#bot)*, the record names that *card*, the pressing user is allowed, the confirmation id matches, the record is at most 15 minutes old, and the command has not already run under it according to a per-command ledger in the *[bridge](../../../docs/glossary.md#bridge)*'s state, keyed by the record id and the command, that a reset of the marks file does not undo.
@@ -316,3 +333,81 @@ Test: NEW — `tests/test_confirm.py` (EdgeCard.test_a_press_on_the_edge_card_co
 - **WHEN** a role asks a confirmation, and the command `/agent card` fails
 - **THEN** exit code 3, the request post is deleted, and no *card* is in the thread
 Test: NEW — `tests/test_confirm.py` (EdgeCard.test_the_edge_down_refuses)
+
+### Requirement: A confirmation tells who pressed
+`aimost confirm --json` SHALL print on stdout one JSON object naming the press that ended the wait: on a "yes" (exit code 0) the fields `id`, `answer` (`yes`), `by` (the presser's login), `user_id` and `record` (the id of the *[edge account](../../../docs/glossary.md#edge-account)*'s record), on a "no" (exit code 1) the fields `id`, `answer` (`no`), `by` and `user_id`.
+`by` and `user_id` SHALL come from the *edge account*'s record of the press and MUST NOT come from the *[card](../../../docs/glossary.md#card)*'s text, its properties or the caller's arguments.
+Without `--json` the output SHALL stay as it was: the id on a "yes", nothing on stdout on a "no".
+On an expiry or a refusal (exit codes 2, 3 and 4) `--json` SHALL print nothing on stdout.
+`--to` SHALL stay a mention: a "yes" of any allowed presser — the *[owner](../../../docs/glossary.md#owner)*, a co-*owner* or a *[confirmer](../../../docs/glossary.md#confirmer)* — returns exit code 0 whatever `--to` named, and a caller that needs a particular person compares `by`.
+
+#### Scenario: a confirmer presses "yes"
+- **WHEN** a role runs `aimost confirm --json --to xoma --spec step.json`, and `xoma`, a *confirmer* of the role, presses "✅ Confirm"
+- **THEN** exit code 0 and stdout is `{"id": "<id>", "answer": "yes", "by": "xoma", "user_id": "<his id>", "record": "<record id>"}`
+Test: `tests/test_confirm.py` (Json.test_yes_names_the_presser)
+
+#### Scenario: the owner presses "no"
+- **WHEN** the same confirmation is cancelled by the *owner* with "❌ Cancel"
+- **THEN** exit code 1 and stdout is `{"id": "<id>", "answer": "no", "by": "<owner>", "user_id": "<owner's id>"}`
+Test: `tests/test_confirm.py` (Json.test_no_names_the_presser)
+
+#### Scenario: without the flag
+- **WHEN** a role runs `aimost confirm --spec step.json` and the *owner* presses "✅ Confirm"
+- **THEN** stdout is the id alone, as before
+Test: `tests/test_confirm.py` (Json.test_without_the_flag_the_id_alone)
+
+### Requirement: A Codex turn carries its source from the bridge's own prompt hook
+On a Codex `UserPromptSubmit` the inbox hook SHALL label the turn, before it hands any event, in the *[turn label](../../../docs/glossary.md#turn-label)* `<marks>/<role>.turn` with the input's `turn_id`: `wake` when the prompt starts with the dispatcher's wake prefix for this role, and `owner` for any other prompt.
+A continuation after the hook blocked `Stop` fires no `UserPromptSubmit` and keeps its `turn_id`, so it keeps the turn's label.
+The events handed in a turn not labelled `owner` — at its start, after a tool call, or on a blocked `Stop` — SHALL raise its label: `chat` for the *[owner](../../../docs/glossary.md#owner)*'s chat message, `peer` for a peer's post.
+A label MUST NOT go down within a turn, with one exception the canon already makes for Claude Code: a prompt the *owner* types into the running turn (Codex fires `UserPromptSubmit` for it under the same `turn_id`) labels the rest of the turn `owner` and clears the marks.
+An `owner` turn SHALL clear the peer and chat marks set before it, and a peer's post text MUST NOT be handed into it: only the events before the first peer post and one line about the rest, the post itself waiting for a turn of its own.
+The bundled `codex` *adapter*'s `turn_origin` SHALL answer `owner`, `owner_chat` or `peer` from the label whose `turn_id` equals the input's, and `unknown` for a `wake` label, for no label, for a label of another turn and for a label it cannot read; the guards then decide on the marks as for any `unknown`. Test: `tests/test_hooks.py` (CodexTurnSource), `tests/test_adapters.py` (CodexFacts) — NEW
+
+#### Scenario: a wake with a peer's post
+- **WHEN** the dispatcher resumes a Codex role with its wake prompt and the batch holds a peer's post
+- **THEN** the turn is labelled `wake`, then `peer` once the post is handed, and `git push` in it is refused with the hint to `aimost confirm`
+Test: `tests/test_hooks.py` (CodexTurnSource.test_wake_raised_to_peer) — NEW
+
+#### Scenario: the owner's chat message starts a turn
+- **WHEN** the batch of a wake holds the *owner*'s chat message and no peer post
+- **THEN** the label becomes `chat`, the *adapter* answers `owner_chat`, and a command matching `confirm-patterns` needs the *owner*'s button
+Test: `tests/test_hooks.py` (CodexTurnSource.test_chat_message_makes_an_owner_chat_turn) — NEW
+
+#### Scenario: the bridge's own continuation
+- **WHEN** the inbox hook blocks `Stop` with a batch holding a peer's post, and Codex continues the turn under the same `turn_id` with no `UserPromptSubmit`
+- **THEN** the label of that turn is `peer` from the `Stop` on, and a writing command in the continuation is refused
+Test: `tests/test_hooks.py` (CodexTurnSource.test_a_blocked_stop_raises_the_label) — NEW
+
+#### Scenario: the owner types into a running peer turn
+- **WHEN** a Codex turn is labelled `peer`, and the *owner* types a message into it, which Codex submits after the next tool call as `UserPromptSubmit` with the same `turn_id`
+- **THEN** the label of that turn becomes `owner`, the *peer mark* is cleared, and the next `git commit` in the turn passes the peer guard
+Test: `tests/test_hooks.py` (CodexTurnSource.test_owner_typing_mid_turn_takes_the_turn) — NEW
+
+#### Scenario: no peer text in the owner's turn
+- **WHEN** the *owner* types a prompt while the inbox holds the *owner*'s chat message and then a peer's post
+- **THEN** the turn gets the *owner*'s message and one line naming the peer's post as waiting; the post's text is not in the turn
+Test: `tests/test_hooks.py` (CodexTurnSource.test_owner_turn_gets_no_peer_text) — NEW
+
+#### Scenario: no label for this turn
+- **WHEN** the label holds another `turn_id`, or there is none, and the *peer mark* is set
+- **THEN** the *adapter* answers `unknown` and the peer guard refuses a write as it does today
+Test: `tests/test_hooks.py` (CodexTurnSource.test_no_label_falls_back_on_marks), `tests/test_adapters.py` (CodexFacts.test_a_label_of_another_turn_is_unknown) — NEW
+
+### Requirement: A Codex file edit is read through the adapter's facts
+The bundled `codex` *adapter* SHALL list `apply_patch` in `WRITE_TOOLS` with a reader that answers every path the patch adds, updates, deletes or moves to, resolved against the input's `cwd`, and `None` for a patch it cannot read; the peer guard's rules for a listed writing tool then apply: in a peer turn every path MUST be inside the *[scratch directories](../../../docs/glossary.md#scratch-directory)*, and a patch whose paths cannot be read MUST be refused. Test: `tests/test_hooks.py` (CodexPatchGuard), `tests/test_adapters.py` (CodexFacts) — NEW
+
+#### Scenario: a peer's turn patches the repository
+- **WHEN** a Codex turn is labelled `peer` and the session calls `apply_patch` updating `src/app.py` of its repository
+- **THEN** refused with exit code 2 and the reason naming the scratch directories; the same patch into `/tmp/x.py` passes, and in a turn labelled `owner` both pass
+Test: `tests/test_hooks.py` (CodexPatchGuard.test_patch_outside_scratch_refused) — NEW
+
+#### Scenario: a move out of scratch
+- **WHEN** in a peer turn a patch updates `/tmp/x.py` with `*** Move to: src/x.py`
+- **THEN** refused, because the move target is outside the scratch directories
+Test: `tests/test_hooks.py` (CodexPatchGuard.test_move_out_of_scratch_refused) — NEW
+
+#### Scenario: a patch that cannot be read
+- **WHEN** in a peer turn `apply_patch` arrives with an input the reader cannot parse
+- **THEN** refused: no path known, no write allowed
+Test: `tests/test_hooks.py` (CodexPatchGuard.test_unreadable_patch_refused) — NEW
