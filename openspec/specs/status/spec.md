@@ -26,15 +26,6 @@ The dispatcher MUST NOT wake such a role nor tell the owner "nobody to wake": th
 - **THEN** the bot @argus has no custom status; an unread event of argus wakes nobody and posts nothing to the owner
 NEW. Test: `tests/test_activity.py` (Offline.test_role_served_by_a_service), `tests/test_dispatch.py` (Wake.test_role_served_by_a_service_is_not_woken)
 
-### Requirement: A session waiting for a permission is visible to the owner
-A session stopped on a permission prompt SHALL be shown as a separate state ✋, and after 120 s — with one direct message to the owner (repeated at most every 30 minutes).
-A waiting session MUST NOT be shown as "not running"; the notice MUST NOT go to a shared channel.
-
-#### Scenario: the session stopped on a prompt
-- **WHEN** the session waits for a permission for more than 120 seconds
-- **THEN** the owner gets one direct message; the same wait is not reported again
-Test: `tests/test_activity.py`
-
 ### Requirement: Bridge heartbeat
 The bridge SHALL write a heartbeat at least once a minute into a place the edge can read without the owner's machine: the preference `aimost_heartbeat/state` of each role bot, written with that bot's own token (a bot may not patch its own user props, but may write its own preferences; the edge's admin bot reads them, other people cannot), a JSON value with `seen` — time, `state` — running / idle / waiting / not running, `role`, unread count, last turn time, `hours` — open, next opening, exception end — and `tz`, the owner's UTC offset.
 A missing heartbeat MUST NOT change the bots' visible status by itself; the edge interprets its age.
