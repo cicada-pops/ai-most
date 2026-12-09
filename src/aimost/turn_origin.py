@@ -37,6 +37,9 @@ _NOISE = {"queue-operation", "pr-link", "file-history-snapshot", "file-history-d
           "cost-state", "ai-title"}
 
 
+_TURN_TYPES = {"user", "assistant", "system", "attachment"}
+
+
 def ts(rec: dict) -> int:
     """Unix time of a record's ``timestamp`` (UTC, ISO 8601); 0 if absent or broken."""
     v = str(rec.get("timestamp") or "")
@@ -185,13 +188,31 @@ def last_typed(path: str, harness: str = "claude") -> int:
     return max([_typed(r, harness) for r in tail(path)] or [0])
 
 
+def quiet_for(path: str, now: Optional[float] = None) -> Optional[int]:
+    """Seconds since the last record of the conversation itself (user, assistant, system, attachment) — not the file's
+    mtime: background agents keep appending bookkeeping records, so the file never goes quiet while they run, and a turn
+    that ended with an empty reply (no end-of-turn record) stays "busy" with the owner's message unread. None — no such
+    record with a time in the tail."""
+    last = None
+    for r in tail(path, lines=2000):
+        if r.get("type") in _NOISE or r.get("type") not in _TURN_TYPES:
+            continue
+        last = r
+    if not last or not ts(last):
+        return None
+    return int((time.time() if now is None else now) - ts(last))
+
+
 def turn_ended(path: str) -> bool:
     """The session's turn is over: the last meaningful record is the end-of-turn system record. ``claude agents`` keeps
     a session "busy" while background work runs after the turn, and that work's queue records keep the transcript
     changing — they are skipped."""
     last = None
     for r in tail(path, lines=2000):
-        if r.get("type") in _NOISE:
+        # Claude Code keeps adding bookkeeping record types ("tools-used", "api-request-route" after the turn's end); a
+        # list of them is always one release behind, and the turn then never looks ended. Only the records that make or
+        # start a turn count: user, assistant, system and attachment.
+        if r.get("type") in _NOISE or r.get("type") not in _TURN_TYPES:
             continue
         last = r
     return bool(last) and last.get("type") == "system" and last.get("subtype") in ("turn_duration", "stop_hook_summary")
