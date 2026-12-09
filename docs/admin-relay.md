@@ -214,7 +214,8 @@ A failure mid-execution journals a copy (`backup/…json`) — `/agent admin rol
 Before this version a separate `admin` bot asked for everyone, with its own command token.
 Update the edge and the bridges together, run one `aimost bot add <probe> --desc "probe" --wait`, then:
 
-* retire the `admin` bot on the server: `mmctl bot disable <its login>` (or a `bot-delete` request through the edge, which does the same) disables it; it can be enabled again for 24 hours, after that a system admin erases it for good with `mmctl user delete <its login> --confirm`, and its old posts in the log channel go with it — the edge's journal keeps who asked and what was done. Do not reach for `mmctl bot delete` to retire it: where a server's mmctl has that command, it erases the bot at once;
+* retire the `admin` bot on the server: `mmctl bot disable <its login>` (or a `bot-delete` request through the edge, which does the same) disables it; it can be enabled again for 24 hours, after that a system admin erases it for good with `mmctl user delete <its login> --confirm`, and its old posts in the log channel go with it — the edge's journal keeps who asked and what was done.
+  Do not reach for `mmctl bot delete` to retire it: where a server's mmctl has that command, it erases the bot at once;
 * remove `EDGE_ADMIN_REQUESTER` and `EDGE_ADMIN_CMD_TOKEN` from the edge's environment: nothing reads them;
 * on each machine, `aimost setup --check` names a leftover `admin` token file or `ADMIN_BOT` line as unused, with the command that removes it.
 
