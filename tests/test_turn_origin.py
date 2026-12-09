@@ -4,6 +4,7 @@ Oracle: upstream chat-peer-guard.test.sh (turn_origin part), chat-dispatch-turn.
 from __future__ import annotations
 
 import json
+import time
 import unittest
 
 from fakes import SessionTest
@@ -85,6 +86,22 @@ class TurnEnded(SessionTest):
         self.assertFalse(self.ended({"type": "user"}, {"type": "assistant"}), "turn running")
         self.assertFalse(self.ended(self.A, self.S2, self.Q, {"type": "queue-operation", "operation": "dequeue"},
                                     {"type": "user"}), "queue handed into a turn")
+
+    def test_unknown_bookkeeping_after_the_end_does_not_reopen_the_turn(self):
+        self.assertTrue(self.ended(self.A, self.S1, self.S2, {"type": "tools-used"}, {"type": "api-request-route"},
+                                   {"type": "some-record-of-a-later-release"}),
+                        "a record type that is neither user, assistant, system nor attachment is bookkeeping")
+        self.assertFalse(self.ended(self.A, self.S2, {"type": "attachment"}), "an attachment belongs to a turn")
+
+    def test_quiet_for_counts_the_conversation_not_the_bookkeeping(self):
+        iso = lambda ago: time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() - ago))
+        p = self.tmp / "q.jsonl"
+        recs = [{"type": "user", "timestamp": iso(600)}] + \
+            [{"type": "data-flow-records", "timestamp": iso(s)} for s in (30, 10, 1)] + [{"type": "tools-used"}]
+        p.write_text("".join(json.dumps(r) + "\n" for r in recs))
+        self.assertTrue(590 <= to.quiet_for(str(p)) <= 610, "silent since the user record, whatever came after")
+        p.write_text(json.dumps({"type": "user"}) + "\n")
+        self.assertIsNone(to.quiet_for(str(p)), "no time on the record: the caller falls back to the file")
 
     def test_broken_tail_does_not_crash(self):
         p = self.tmp / "b.jsonl"

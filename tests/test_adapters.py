@@ -505,6 +505,17 @@ class ClaudeAdapter(AdapterTest):
         os.environ["AIMOST_BUSY_QUIET_S"] = "1000"
         self.assertEqual(mod.live("a"), "busy", "the window is the owner's AIMOST_BUSY_QUIET_S")
 
+    def test_live_busy_with_background_bookkeeping_is_idle_after_the_window(self):
+        iso = lambda ago: time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() - ago))
+        self.fake_claude([{"name": "a", "status": "busy", "sessionId": "SID-A"}])
+        self.session("a", sid="SID-A")
+        self.append("SID-A", {"type": "user", "timestamp": iso(600)},
+                    *({"type": "data-flow-records", "timestamp": iso(s)} for s in (20, 5, 1)))
+        mod = adapters.load("claude")
+        self.assertEqual(mod.live("a"), "idle", "a turn that ended without its end record, background agents writing")
+        self.append("SID-A", {"type": "assistant", "timestamp": iso(2)})
+        self.assertEqual(mod.live("a"), "busy", "the conversation itself moved a moment ago")
+
     def test_one_list_serves_every_live_of_the_ttl(self):
         self.fake_claude([{"name": "a", "status": "idle"}, {"name": "b", "status": "waiting"}])
         n = self.agents_calls

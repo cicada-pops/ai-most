@@ -177,6 +177,10 @@ def live(name: str) -> Optional[str]:
     sid = str((dispatch.live(lst, name) or [{}])[0].get("sessionId") or "")
     tp = claude_store.transcript_of(sid)
     age = int(time.time()) - int(tp.stat().st_mtime) if tp else 0
+    if tp:   # the conversation's own silence, not the file's: background agents keep the file changing
+        q = turn_origin.quiet_for(str(tp))
+        if q is not None:
+            age = q
     if tp and turn_origin.turn_ended(str(tp)):
         dispatch.log(f"{name}: busy, but the turn has ended — waking by message")
         return "idle"
